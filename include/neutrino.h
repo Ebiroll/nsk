@@ -55,6 +55,9 @@ enum {
     __KER_NSK_KILL,
     __KER_NSK_LOG,
     __KER_NSK_DEBUG,
+    __KER_NSK_RUN_IMAGE,
+    __KER_NSK_RUNMASK,
+    __KER_NSK_CPU,
     __KER_NCALLS
 };
 
@@ -235,6 +238,15 @@ static inline int SchedSet(int pid, int tid, int policy, int priority)
 static inline int SchedGet(int pid, int tid, struct sched_param *param)
 { (void)pid; return (int)__kercall(__KER_SCHED_GET, tid, (long)param, 0, 0, 0); }
 
+/* A bit per logical CPU. Return the previous mask; zero only queries it.
+ * New threads inherit the creator's mask. A new process starts unrestricted. */
+static inline int nsk_runmask(unsigned mask)
+{ return (int)__kercall(__KER_NSK_RUNMASK, mask, 0, 0, 0, 0); }
+
+/* CPU on which this call was handled. Pin the caller for a stable CPU ID. */
+static inline int nsk_cpu(void)
+{ return (int)__kercall(__KER_NSK_CPU, 0, 0, 0, 0, 0); }
+
 /* --- time --------------------------------------------------------------- */
 static inline uint64_t ClockTime(void)          /* ns since boot */
 { return (uint64_t)__kercall(__KER_CLOCK_TIME, 0, 0, 0, 0, 0); }
@@ -389,6 +401,19 @@ struct nsk_dbg_regs {
 };
 static inline long nsk_debug(int op, int pid, long a, long b, long c)
 { return __kercall(__KER_NSK_DEBUG, op, pid, a, b, c); }
+
+/* Start a program from an ELF image in the caller's memory, for programs
+ * that are not in the image filesystem: the shell reads a file from the SD
+ * card and hands it over. `name` is what ps shows. Flags as for nsk_run_on. */
+struct nsk_run_image {
+    const void *image;
+    size_t      size;               /* at most 2 MiB */
+    const char *name;
+    long        arg0, arg1;
+    int         flags;
+};
+static inline int nsk_run_image(const struct nsk_run_image *r)
+{ return (int)__kercall(__KER_NSK_RUN_IMAGE, (long)r, 0, 0, 0, 0); }
 
 /* The stdio device this process was started on. */
 static inline int nsk_stdio_path(char *buf, size_t len)

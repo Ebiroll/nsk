@@ -21,7 +21,7 @@
  * and the mmio macros go through it.
  *
  * Not done yet: ASIDs (the TLB is flushed on every address-space switch),
- * cache invalidation before enabling (real hardware may want it), SMP.
+ * cache invalidation before enabling on platforms that require it.
  */
 #include "kernel.h"
 
@@ -55,9 +55,10 @@ uint64_t kva_off;
 #define NTABLES         16
 static uint64_t tables[NTABLES][512] __attribute__((aligned(4096)));
 static int ntables;
-static uint64_t *kl1;           /* kernel half */
-static uint64_t *boot_l1;       /* identity map while booting, then the empty lower half */
-static uint64_t cur_ttbr0;
+/* PC-relative references give physical roots before the jump high on every CPU. */
+static uint64_t kl1[512] __attribute__((aligned(4096)));
+static uint64_t boot_l1[512] __attribute__((aligned(4096)));
+static uint64_t empty_l1[512] __attribute__((aligned(4096)));
 
 extern char __image_start[], __text_end[], __rodata_end[], __heap_start[], __heap_end[];
 
@@ -128,7 +129,7 @@ static void map_device(uint64_t pa)
         map(kl1, KERNEL_BASE + pa, pa, MB2, MEM_DEVICE, 0);
 }
 
-int mmu_tables_used(void) { return ntables; }
+int mmu_tables_used(void) { return ntables + 3; }  /* includes the three roots */
 
 /* Called from boot.S with the MMU off. Everything here is physical. */
 void mmu_init(void)
@@ -139,7 +140,6 @@ void mmu_init(void)
     uint64_t ram_end = RAM_BASE + RAM_SIZE;
     const uint64_t K = KERNEL_BASE;
 
-    kl1 = new_table(0);
     if (text > RAM_BASE)                            /* firmware data, maybe the DTB */
         map(kl1, K + RAM_BASE, RAM_BASE, text - RAM_BASE, MEM_RO, 0);
     map(kl1, K + text, text, text_end - text, MEM_RX, 0);
@@ -152,9 +152,14 @@ void mmu_init(void)
     map_device(GICC_BASE);
 
     /* One-to-one map of the GiB we are running in, until kmain drops it. */
-    boot_l1 = new_table(0);
     boot_l1[(text >> 30) & 511] = (text & ~(GB - 1)) | MEM_BOOT | DESC_BLOCK;
 
+    kva_off = K;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void mmu_enable(void)
+{
     uint64_t mmfr0;
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
     uint64_t ips = mmfr0 & 0xf;                     /* physical address size */
@@ -169,41 +174,33 @@ void mmu_init(void)
     __asm__ volatile("msr mair_el1, %0" :: "r"(mair));
     __asm__ volatile("msr tcr_el1, %0" :: "r"(tcr));
     __asm__ volatile("msr ttbr1_el1, %0" :: "r"(kl1));
-    __asm__ volatile("msr ttbr0_el1, %0" :: "r"(boot_l1));
+    __asm__ volatile("dsb ishst; msr ttbr0_el1, %0" :: "r"(boot_l1));
     __asm__ volatile("isb; tlbi vmalle1; dsb nsh; isb");
 
     uint64_t sctlr;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1UL << 0) | (1UL << 2) | (1UL << 12); /* MMU, data cache, instruction cache */
-    __asm__ volatile("msr sctlr_el1, %0; isb" :: "r"(sctlr));
-
-    /* Pointers kept from now on must be kernel virtual addresses. */
-    cur_ttbr0 = (uint64_t)boot_l1;
-    kl1 = (uint64_t *)((uint64_t)kl1 + K);
-    boot_l1 = (uint64_t *)((uint64_t)boot_l1 + K);
-    kva_off = K;
+    __asm__ volatile("msr sctlr_el1, %0; isb" :: "r"(sctlr) : "memory");
 }
 
 static void load_ttbr0(uint64_t pa)
 {
-    if (pa == cur_ttbr0)
+    if (pa == this_cpu()->ttbr0)
         return;
-    __asm__ volatile("msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb nsh; isb" :: "r"(pa));
-    cur_ttbr0 = pa;
+    __asm__ volatile("dsb ishst; msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb nsh; isb" :: "r"(pa) : "memory");
+    this_cpu()->ttbr0 = pa;
 }
 
 /* Called from kmain, now running high: drop the one-to-one boot mapping. */
 void mmu_drop_identity(void)
 {
-    memset(boot_l1, 0, PAGE_SIZE);
-    cur_ttbr0 = 0;
-    load_ttbr0(V2P(boot_l1));
+    load_ttbr0(V2P(empty_l1));
 }
 
 /* Lower half of `p`, or the empty one for kernel threads (p == NULL). */
 void mmu_user_switch(struct process *p)
 {
-    load_ttbr0(p ? V2P(p->l1) : V2P(boot_l1));
+    load_ttbr0(p ? V2P(p->l1) : V2P(empty_l1));
 }
 
 /* The 4 KiB entry for a kernel va, whether or not it is currently valid. */
@@ -226,12 +223,13 @@ void mmu_guard(void *page, int on)
     if (!e)
         mmu_panic("guard page is not a 4K mapping", va);
     *e = on ? 0 : (V2P(va) | MEM_RW | DESC_PAGE);
-    __asm__ volatile("dsb ishst; tlbi vaae1, %0; dsb ish; isb" :: "r"((va >> 12) & 0xfffffffffffUL));
+    __asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" :: "r"((va >> 12) & 0xfffffffffffUL) : "memory");
 }
 
 /* ------------------------------------------------------------ page pool */
 
 static uint64_t pool_next, pool_end;    /* physical; never-used pages */
+static uint64_t hole_start, hole_end;   /* inside the pool but not ours: the device tree */
 static void *pool_free;                 /* freed pages, linked through their first word */
 static size_t pool_nfree, pool_total;
 
@@ -240,6 +238,30 @@ void page_init(uint64_t start, uint64_t end)
     pool_next = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     pool_end = end & ~(PAGE_SIZE - 1);
     pool_nfree = pool_total = (pool_end - pool_next) / PAGE_SIZE;
+    hole_start = hole_end = 0;
+}
+
+/* Keep [start, end) out of the pool: something the firmware left in RAM.
+ * One such range, and only before the first allocation. */
+void page_reserve(uint64_t start, uint64_t end)
+{
+    start &= ~(PAGE_SIZE - 1);
+    end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (start < pool_next) start = pool_next;
+    if (end > pool_end) end = pool_end;
+    if (start >= end)
+        return;
+    hole_start = start;
+    hole_end = end;
+    pool_nfree -= (end - start) / PAGE_SIZE;
+    pool_total -= (end - start) / PAGE_SIZE;
+}
+
+/* The never-used part of the pool jumps over the hole. */
+static void skip_hole(uint64_t bytes)
+{
+    if (pool_next < hole_end && pool_next + bytes > hole_start)
+        pool_next = hole_end;
 }
 
 size_t page_total_count(void)
@@ -253,7 +275,7 @@ void *page_alloc(void)                  /* zeroed, kernel virtual address */
     if (pool_free) {
         p = pool_free;
         pool_free = *(void **)p;
-    } else if (pool_next < pool_end) {
+    } else if (skip_hole(PAGE_SIZE), pool_next < pool_end) {
         p = P2V(pool_next);
         pool_next += PAGE_SIZE;
     } else {
@@ -270,7 +292,8 @@ void *page_alloc(void)                  /* zeroed, kernel virtual address */
 void *page_alloc_contig(size_t pages)
 {
     uint64_t bytes = pages * PAGE_SIZE;
-    if (!pages || pool_end - pool_next < bytes)
+    skip_hole(bytes);                   /* (the pages before the hole are then not used) */
+    if (!pages || pool_next >= pool_end || pool_end - pool_next < bytes)
         return 0;
     uint8_t *p = P2V(pool_next);
     pool_next += bytes;
@@ -299,6 +322,7 @@ static uint64_t *user_next(uint64_t *entry, int alloc)
         void *t = alloc ? page_alloc() : 0;
         if (!t)
             return 0;
+        __asm__ volatile("dsb ishst" ::: "memory");    /* publish the zeroed child first */
         *entry = V2P(t) | DESC_TABLE;
     }
     return P2V(*entry & ADDR_MASK);
@@ -322,6 +346,7 @@ int mmu_user_map(struct process *p, uint64_t va, void *page, int writable, int e
     if (*e & 1)
         return -EINVAL;                 /* already mapped */
     *e = V2P(page) | MEM_USER | (writable ? 0 : AP_RO) | (executable ? 0 : UXN) | DESC_PAGE;
+    __asm__ volatile("dsb ishst" ::: "memory");
     return 0;
 }
 
@@ -334,6 +359,7 @@ int mmu_user_map_device(struct process *p, uint64_t va, uint64_t pa)
     if (*e & 1)
         return -EINVAL;
     *e = pa | ATTR_IDX(0) | AF | NG | AP_USER | PXN | UXN | SW_DEVICE | DESC_PAGE;
+    __asm__ volatile("dsb ishst" ::: "memory");
     return 0;
 }
 
@@ -348,6 +374,7 @@ int mmu_user_map_dma(struct process *p, uint64_t va, void *page)
     if (*e & 1)
         return -EINVAL;
     *e = V2P(page) | ATTR_IDX(2) | AF | SH_INNER | NG | AP_USER | PXN | UXN | SW_DMA | DESC_PAGE;
+    __asm__ volatile("dsb ishst" ::: "memory");
     return 0;
 }
 
@@ -368,12 +395,15 @@ void mmu_user_unmap(struct process *p, uint64_t va, size_t pages)
     for (; pages; pages--, va += PAGE_SIZE) {
         uint64_t *e = user_pte(p, va, 0);
         if (e && (*e & 1)) {
-            page_free(P2V(*e & ADDR_MASK));
+            uint64_t old = *e;
             *e = 0;
+            /* No CPU may use the old translation once the page enters the pool. */
+            __asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
+                             :: "r"(va >> 12) : "memory");
+            if (!(old & SW_DEVICE))
+                page_free(P2V(old & ADDR_MASK));
         }
     }
-    if (cur_ttbr0 == V2P(p->l1))
-        __asm__ volatile("dsb ishst; tlbi vmalle1; dsb nsh; isb");
 }
 
 /* The first mapped page of ordinary memory at or after va, or ~0 if there
@@ -399,7 +429,7 @@ uint64_t mmu_user_next(struct process *p, uint64_t va)
 /* Free every page and table of a process's lower half. */
 void mmu_user_destroy(struct process *p)
 {
-    if (cur_ttbr0 == V2P(p->l1))
+    if (this_cpu()->ttbr0 == V2P(p->l1))
         mmu_user_switch(0);
     for (int i = 0; i < 512; i++) {
         if (!(p->l1[i] & 1))
@@ -428,12 +458,12 @@ void mmu_user_destroy(struct process *p)
 void mmu_sync_code(void *p, size_t len)
 {
     for (uint64_t a = (uint64_t)p & ~63UL; a < (uint64_t)p + len; a += 64)
-        __asm__ volatile("dc cvau, %0" :: "r"(a));
-    __asm__ volatile("dsb ish");
+        __asm__ volatile("dc cvau, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
 }
 
 /* New instructions were written through the kernel's view of user pages. */
 void mmu_flush_icache(void)
 {
-    __asm__ volatile("ic iallu; dsb nsh; isb");
+    __asm__ volatile("ic ialluis; dsb ish; isb" ::: "memory");
 }

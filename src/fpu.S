@@ -1,7 +1,5 @@
 /*
- * FP/SIMD context save and restore. Only called by the kernel when it
- * switches between two threads that both own an FP context; threads that
- * use general registers only never pay for this.
+ * Save live FP/SIMD state on switch-out and restore it on switch-in.
  * Layout: struct fpctx in include/kernel.h (q0..q31, fpcr, fpsr).
  */
     .text

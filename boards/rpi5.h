@@ -11,3 +11,4 @@
 #define RAM_BASE          0x0UL
 #define GEM_BASE          0x1F00100000UL /* Ethernet MAC in RP1; needs pciex4_reset=0 */
 #define RAM_SIZE          0x40000000UL  /* the first GiB is mapped */
+#define POOL_END          0x38000000UL  /* 896 MiB of it for processes */

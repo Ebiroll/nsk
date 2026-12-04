@@ -6,10 +6,11 @@
 #include "board.h"
 #include "neutrino.h"
 #include "sync.h"
+#include "smp.h"
 
-#define NSK_VERSION     "0.13"
+#define NSK_VERSION     "0.14"
 
-#define MAX_THREADS     32
+#define MAX_THREADS     96          /* an idle system on four cores uses 26 */
 #define MAX_CHANNELS    32
 #define MAX_CONNECTS    64
 #define MAX_NAMES       16
@@ -28,7 +29,8 @@
 #define USER_STACK_SIZE (64 * 1024UL)
 #define USER_MMAP_BASE  0x0000001000000000UL    /* anonymous memory: mmap(), malloc() */
 #define USER_DEV_BASE   0x0000004000000000UL    /* device mappings of a process */
-#define POOL_SIZE       (64UL << 20)            /* page pool ends this far into RAM */
+/* The page pool runs from the end of the kernel image to POOL_END, which
+ * each board header sets to RAM it is sure of. */
 extern uint64_t kva_off;                        /* 0 until the MMU is on, then KERNEL_BASE */
 #define P2V(pa)         ((void *)((uint64_t)(pa) + kva_off))
 #define V2P(va)         ((uint64_t)(va) - kva_off)
@@ -118,7 +120,7 @@ struct uthread_args {
 };
 
 struct thread {
-    struct frame    frame;          /* saved registers; SP_EL1 points past it while running */
+    _Alignas(16) struct frame frame;          /* saved registers; SP_EL1 points past it while running */
     struct frame   *ctx;            /* = &frame */
     int             tid;
     uint8_t         prio;           /* effective priority */
@@ -126,6 +128,8 @@ struct thread {
     uint8_t         run_prio;       /* base, or a client's while serving its message */
     uint8_t         policy;
     uint8_t         state;
+    unsigned        runmask;
+    uint8_t         cpu;            /* where it runs, or last ran */
     int             slice;          /* RR ticks left */
     int             yield;          /* go to the tail of the ready queue */
     char            name[THREAD_NAME_LEN];
@@ -180,7 +184,7 @@ struct channel {
     int             p_head, p_count;
 };
 
-extern struct thread *current;
+
 extern volatile uint64_t ticks;
 
 /* kernel.c */
@@ -195,6 +199,7 @@ void  exc_kernel(struct frame *f);
 
 /* mmu.c */
 void  mmu_init(void);
+void  mmu_enable(void);
 void  mmu_drop_identity(void);
 void  mmu_user_switch(struct process *p);
 int   mmu_user_map(struct process *p, uint64_t va, void *page, int writable, int executable);
@@ -204,10 +209,11 @@ void *page_alloc_contig(size_t pages);
 void *mmu_user_ptr(struct process *p, uint64_t va, int write);
 void  mmu_user_destroy(struct process *p);
 void  mmu_user_unmap(struct process *p, uint64_t va, size_t pages);
-extern int fault_expected;      /* faults the self tests are about to cause */
+extern _Atomic int fault_expected;      /* faults the self tests are about to cause */
 struct process *proc_by_pid(int pid);
 uint64_t mmu_user_next(struct process *p, uint64_t va);
 size_t page_total_count(void);
+void  page_reserve(uint64_t start, uint64_t end);
 void  klog_add(const char *s, size_t n);
 long  klog_read(uint64_t *pos, char *buf, size_t len);
 void  mmu_flush_icache(void);
@@ -219,6 +225,8 @@ size_t page_free_count(void);
 
 /* proc.c */
 int   proc_spawn(const char *path, long arg0, long arg1, int io, const char *stdio);
+int   proc_spawn_image(const uint8_t *image, size_t size, const char *path, long arg0, long arg1,
+                       int io, const char *stdio);
 long  proc_mmap_dma(struct process *p, size_t len, uint64_t *phys);
 long  proc_mmap_anon(struct process *p, size_t len);
 long  proc_munmap(struct process *p, uint64_t va, size_t len);
@@ -275,6 +283,8 @@ void  uart_putc(char c);
 
 /* gic.c */
 void  gic_init(void);
+void  gic_cpu_init(void);
+void  gic_resched(unsigned targets);
 void  gic_enable(int intid);
 void  gic_set_edge(int intid, int edge);
 void  gic_disable(int intid);
@@ -284,6 +294,7 @@ int   gic_num_irqs(void);
 
 /* timer.c */
 void  timer_init(void);
+void  timer_cpu_init(void);
 void  timer_rearm(void);
 uint64_t timer_ns(void);
 uint64_t timer_ticks(void);

@@ -11,20 +11,28 @@
  *
  * Threads are either kernel threads (EL1t, in the kernel's address space,
  * stack in the kernel heap with a guard page below it) or the thread of a
- * process (EL0, in that process's lower-half address space). The kernel runs in EL1h on one kernel stack; it
- * never blocks and never nests (interrupts stay masked inside it).
- *
- * What a context switch saves:
- *  - always: x0-x30, SP_EL0, ELR, SPSR (struct thread.frame) and TPIDR_EL0
- *  - FP/SIMD (q0-q31, FPCR, FPSR): only when switching between two threads
- *    that both own an FP context. While a general-registers-only thread
- *    runs, FP access is trapped (CPACR_EL1.FPEN = 0) and the last FP
- *    thread's registers simply stay in the CPU.
+ * process (EL0, in that process's lower-half address space). Exceptions run
+ * on a per-CPU EL1h stack with interrupts masked and a shared ticket lock.
+ * An outgoing FP thread saves its live registers before it can migrate.
  */
 #include "kernel.h"
 #include "nskinfo.h"
 
-struct thread *current;
+#define current (this_cpu()->running)
+static unsigned next_ticket, serving;
+
+void kernel_lock(void)
+{
+    unsigned ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_RELAXED);
+    while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != ticket)
+        __asm__ volatile("yield");
+}
+
+void kernel_unlock(void)
+{
+    __atomic_store_n(&serving, __atomic_load_n(&serving, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+}
+
 volatile uint64_t ticks;
 
 static struct thread threads[MAX_THREADS];
@@ -39,9 +47,6 @@ static struct process *irq_owner[MAX_IRQS];
 static void release_process(struct process *p);
 static struct { char path[NAME_LEN]; int chid; } names[MAX_NAMES];      /* path manager */
 
-static struct thread *tp_thread;            /* whose TPIDR_EL0 is in the CPU */
-static struct thread *fp_owner;             /* whose FP registers are in the CPU */
-static int fp_on = -1;                      /* CPACR_EL1.FPEN state */
 static uint64_t fp_switches, ctx_switches;
 
 extern char __tdata_start[], __tdata_end[], __tbss_start[], __tbss_end[];
@@ -49,7 +54,7 @@ extern char __tdata_start[], __tdata_end[], __tbss_start[], __tbss_end[];
 #define ALIGN16(x) (((x) + 15) & ~(size_t)15)
 
 static const char *const state_names[] = {
-    "DEAD", "RUNNING", "READY", "SEND", "REPLY", "RECEIVE", "NANOSLEEP", "JOIN", "ZOMBIE", "MUTEX", "CONDVAR", "SEM",
+    "DEAD", "RUNNING", "READY", "SEND", "REPLY", "RECEIVE", "NANOSLEEP", "JOIN", "ZOMBIE", "MUTEX", "CONDVAR", "SEM", "STOPPED",
 };
 
 /* ---------------------------------------------------------------- ready queue */
@@ -82,12 +87,34 @@ static void rq_remove(struct thread *t)
         rq_bits[p / 64] &= ~(1ULL << (p % 64));
 }
 
-static int rq_top(void)
+static struct thread *rq_best(unsigned cpu)
 {
-    for (int i = NPRIO / 64 - 1; i >= 0; i--)
-        if (rq_bits[i])
-            return i * 64 + 63 - __builtin_clzll(rq_bits[i]);
-    return -1;
+    for (int i = NPRIO / 64 - 1; i >= 0; i--) {
+        uint64_t bits = rq_bits[i];
+        while (bits) {
+            int bit = 63 - __builtin_clzll(bits);
+            for (struct thread *t = rq_head[i * 64 + bit]; t; t = t->rq_next)
+                if (t->runmask & (1u << cpu))
+                    return t;
+            bits &= ~(1ULL << bit);
+        }
+    }
+    return 0;
+}
+
+/* Once this CPU has chosen its thread, kick peers which can improve on
+ * their current priority. GIC target bits come from each banked interface. */
+static void notify_peers(void)
+{
+    unsigned targets = 0;
+    for (unsigned i = 0; i < MAX_CPUS; i++) {
+        struct thread *r = cpus[i].running;
+        if (i == cpu_id() || !r) continue;
+        struct thread *best = rq_best(i);
+        if (best && best->prio > r->prio)
+            targets |= cpus[i].gic_target;
+    }
+    if (targets) gic_resched(targets);
 }
 
 static void make_ready(struct thread *t)
@@ -126,14 +153,65 @@ static void update_prio(struct thread *t)
     set_prio(t, p);
 }
 
+/* Direct hand-off, QNX's fast path for messages. A thread that a message
+ * has just made runnable (the server a client sent to, the client a server
+ * replied to) is not put on the ready queue: this CPU runs it next, with
+ * what is left of the time slice of the thread that woke it. The data it
+ * needs is in this CPU's cache, no other CPU has to be woken, and nobody
+ * of the same priority gets in between. A thread that may not run on this
+ * CPU, or whose process is stopped, goes the ordinary way. */
+static void hand_off(struct thread *t)
+{
+    struct cpu *cpu = this_cpu();
+    if (cpu->handoff || !(t->runmask & (1u << cpu_id())) || (t->proc && t->proc->stopped)) {
+        make_ready(t);
+        return;
+    }
+    t->state = STATE_READY;                     /* ready, but held here, not in the queue */
+    t->slice = current->slice;
+    cpu->handoff = t;
+}
+
 /* Pick who runs next. Called on the way out of every exception. */
 static void reschedule(void)
 {
     struct thread *c = current;
-    int top = rq_top();
+    struct thread *n = rq_best(cpu_id());
+    struct cpu *cpu = this_cpu();
+    struct thread *h = cpu->handoff;
+
+    cpu->handoff = 0;
+    cpu->quiet = 0;
+    if (h) {
+        /* It runs now unless something more urgent is waiting, or the
+         * thread that woke it is still running and outranks it. */
+        int beaten = (n && n->prio > h->prio) ||
+                     (c && c->state == STATE_RUNNING && c->prio > h->prio);
+        if (h->state != STATE_READY) {
+            h = 0;                              /* killed or stopped in the meantime */
+        } else if (beaten) {
+            rq_insert(h, 1);                    /* the ordinary way, at the head */
+            n = rq_best(cpu_id());
+            h = 0;
+        } else {
+            if (c && c->state == STATE_RUNNING) {   /* a reply: the server steps aside */
+                c->state = STATE_READY;
+                rq_insert(c, 1);
+                c->yield = 0;
+            }
+            h->state = STATE_RUNNING;
+            h->cpu = (uint8_t)cpu_id();
+            if (h->slice <= 0)
+                h->slice = RR_TICKS;
+            current = h;
+            cpu->quiet = 1;
+            return;
+        }
+    }
 
     if (c && c->state == STATE_RUNNING) {
-        if (top < c->prio || (top == c->prio && !c->yield)) {
+        if ((c->runmask & (1u << cpu_id())) &&
+            (!n || n->prio < c->prio || (n->prio == c->prio && !c->yield))) {
             c->yield = 0;                       /* nobody to yield to */
             if (c->slice <= 0)
                 c->slice = RR_TICKS;
@@ -142,11 +220,12 @@ static void reschedule(void)
         c->state = STATE_READY;
         rq_insert(c, !c->yield);                /* preempted: head; yielded: tail */
         c->yield = 0;
-        top = rq_top();
+        n = rq_best(cpu_id());
     }
-    struct thread *n = rq_head[top];            /* idle guarantees top >= 0 */
+    /* There is a pinned idle thread for each online CPU. */
     rq_remove(n);
     n->state = STATE_RUNNING;
+    n->cpu = (uint8_t)cpu_id();
     if (n->slice <= 0)
         n->slice = RR_TICKS;
     current = n;
@@ -156,37 +235,54 @@ static void reschedule(void)
 
 static void set_fp(int on)
 {
-    if (on == fp_on)
-        return;
-    uint64_t v = on ? (3UL << 20) : 0;          /* CPACR_EL1.FPEN */
+    uint64_t v = on ? (3UL << 20) : 0;
     __asm__ volatile("msr cpacr_el1, %0; isb" :: "r"(v));
-    fp_on = on;
 }
 
-/* Load the TLS pointer and FP state of `current` into the CPU. */
-static void arch_switch(void)
+/* The caller owns this CPU's register file until it releases the lock, or
+ * acknowledges an explicit request to quiesce the current process. */
+static void save_registers(struct thread *t)
+{
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(t->tpidr));
+    if (this_cpu()->fp_loaded)
+        fp_save(t->fp);
+}
+
+static void arch_switch(struct thread *old)
 {
     struct thread *n = current;
-
-    mmu_user_switch(n->proc);                   /* lower half: the process's, or empty */
-    if (tp_thread != n) {
-        if (tp_thread)
-            __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp_thread->tpidr));
+    if (old != n) {
+        if (old && old->state != STATE_DEAD && old->state != STATE_ZOMBIE)
+            save_registers(old);
         __asm__ volatile("msr tpidr_el0, %0" :: "r"(n->tpidr));
-        tp_thread = n;
+        mmu_user_switch(n->proc);
         ctx_switches++;
     }
-    if (!n->fp) {
-        set_fp(0);                              /* FP use now traps */
-        return;
-    }
-    set_fp(1);
-    if (fp_owner != n) {
-        if (fp_owner)
-            fp_save(fp_owner->fp);
+    int fp = n->fp != 0;
+    if (this_cpu()->fp_loaded != fp || !old)
+        set_fp(fp);
+    if (fp && (old != n || !this_cpu()->fp_loaded)) {
         fp_restore(n->fp);
-        fp_owner = n;
         fp_switches++;
+    }
+    this_cpu()->fp_loaded = fp;
+}
+
+/* Stop a remote thread before accessing its saved frame or recycling its
+ * process. The target services the request even while waiting for our lock. */
+static void quiesce_process(struct process *p)
+{
+    for (unsigned i = 0; i < MAX_CPUS; i++) {
+        struct cpu *cpu = &cpus[i];
+        if (i == cpu_id() || !cpu->running || cpu->running->proc != p)
+            continue;
+        __atomic_store_n(&cpu->quiesce, 1, __ATOMIC_RELEASE);
+        gic_resched(cpu->gic_target);
+        while (__atomic_load_n(&cpu->quiesce, __ATOMIC_ACQUIRE))
+            __asm__ volatile("yield");
+        struct thread *t = cpu->running;
+        cpu->running = 0;
+        make_ready(t);                   /* its frame is now usable on any CPU */
     }
 }
 
@@ -289,6 +385,7 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     t->guard = guard;
     t->tpidr = (uint64_t)tp;
     t->fp = fp;
+    t->runmask = current ? current->runmask : online_cpus;
     set_name(t, name ? name : "thread");
     make_ready(t);
     return tid;
@@ -328,6 +425,7 @@ int uthread_create(struct process *p, const struct uthread_args *a)
     t->ustack_size = a->stack_size;
     t->uslot = a->slot;
     t->detached = a->detached;
+    t->runmask = current && current->proc == p ? current->runmask : online_cpus;
     set_name(t, a->name);
     p->nthreads++;
     make_ready(t);
@@ -383,8 +481,7 @@ static void thread_kill(struct thread *t)
         make_ready(j);
     }
 
-    if (tp_thread == t) tp_thread = 0;
-    if (fp_owner == t) fp_owner = 0;
+
     kfree(t->fp);
     t->fp = 0;
     if (t->proc) {                              /* frees the process with its last thread */
@@ -418,6 +515,7 @@ static void debug_pulse(int coid, int code, int pid)
 
 static void proc_stop(struct process *p, int tid, int signal, uint64_t addr)
 {
+    quiesce_process(p);
     p->stopped = 1;
     p->stop_tid = tid;
     p->stop_signal = signal;
@@ -444,6 +542,7 @@ static void proc_resume(struct process *p)
 /* End a whole process: what exit() and a fault in any of its threads do. */
 static void kill_process(struct process *p)
 {
+    quiesce_process(p);
     if (p->debugger)
         debug_pulse(p->debugger, NSK_PULSE_EXITED, p->pid);
     p->debugger = 0;
@@ -692,6 +791,7 @@ static long k_debug(int op, int pid, long a, long b, long c)
         if (a && !t)
             return -ESRCH;
         if (t) {
+            if (t->state == STATE_RUNNING) quiesce_process(p);
             t->step = 1;
             t->frame.spsr |= 1UL << 21;         /* PSTATE.SS: one instruction, then the exception */
         }
@@ -715,6 +815,7 @@ static long k_debug(int op, int pid, long a, long b, long c)
         struct nsk_dbg_regs r;
         if (!t)
             return -ESRCH;
+        if (t->state == STATE_RUNNING) quiesce_process(p);
         if (op == NSK_DBG_GETREGS) {
             memcpy(r.x, t->frame.x, sizeof(r.x));
             r.sp = t->frame.sp_el0;
@@ -787,6 +888,8 @@ static long k_info(long kind, long index, void *ubuf)
         u.t.stack_kb = (unsigned)((t->proc ? t->ustack_size : t->stack_size) / 1024);
         u.t.has_fp = t->fp != 0;
         u.t.cpu_ms = t->cpu_ticks * 1000 / TICK_HZ;
+        u.t.cpu = t->cpu;
+        u.t.runmask = t->runmask;
         memcpy(u.t.name, t->name, sizeof(u.t.name));
         size = sizeof(u.t);
     } else if (kind == NSK_INFO_NAME) {
@@ -808,6 +911,7 @@ static long k_info(long kind, long index, void *ubuf)
         u.s.max_threads = MAX_THREADS;
         u.s.max_names = MAX_NAMES;
         u.s.pages_total = page_total_count();
+        u.s.online_cpus = online_cpus;
         size = sizeof(u.s);
     } else {
         return -EINVAL;
@@ -855,7 +959,7 @@ static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, s
         struct thread *s = ch->recv_q;
         ch->recv_q = s->wnext;
         deliver(s, c);
-        make_ready(s);
+        hand_off(s);                        /* the server runs next, here */
     } else {
         /* queue by priority, FIFO within a priority */
         struct thread **pp = &ch->send_q;
@@ -920,9 +1024,9 @@ static long k_msg_reply(long rcvid, long status, const void *msg, size_t bytes)
     if (msg && n && xcopy(c, c->rmsg, current, msg, n))
         return -EFAULT;
     c->ctx->x[0] = (uint64_t)status;
-    make_ready(c);
     current->run_prio = current->base_prio;
     update_prio(current);
+    hand_off(c);                            /* back to the client, if it now ranks at least as high */
     return 0;
 }
 
@@ -960,10 +1064,8 @@ static long k_msg_send_pulse(long coid, long prio, long code, long value)
 /* ---------------------------------------------------------------- sync objects
  *
  * The object itself (sync_t) is in the caller's memory; the kernel only
- * queues the waiters, keyed by (process, address). Everything here runs
- * with interrupts masked, and a program's own compare-and-swap on the
- * mutex word cannot be interrupted half way (see clrex in vectors.S), so
- * reading and rewriting the word here is atomic with respect to it.
+ * queues the waiters, keyed by (process, address). Mutex owner transitions
+ * use aligned atomics against the same physical word as the EL0 fast path.
  */
 
 static int sync_ok(uint64_t addr)
@@ -1002,22 +1104,27 @@ static struct thread *sync_first(int state, struct process *p, uint64_t addr)
     return 0;
 }
 
-/* Give the mutex to t if it is free (returns 1); otherwise queue t behind
- * the owner, who inherits t's priority (returns 0). t is either `current`
- * or a thread being moved over from a condition variable. */
+static unsigned *mutex_word(struct thread *t, uint64_t addr)
+{
+    addr += offsetof(sync_t, __owner);
+    return t->proc ? mmu_user_ptr(t->proc, addr, 1) : (unsigned *)addr;
+}
+
+/* Return 1 when acquired, 0 when queued, or a negative error. */
 static int mutex_take(struct thread *t, uint64_t addr)
 {
-    sync_t m;
-    sync_rd(t, addr, &m);
-    unsigned owner = m.__owner & ~_NTO_SYNC_WAITING;
-    if (!owner) {
-        m.__owner = (unsigned)t->tid |
-                    (sync_first(STATE_MUTEX, t->proc, addr) ? _NTO_SYNC_WAITING : 0);
-        sync_wr(t, addr, &m);
-        return 1;
+    unsigned *word = mutex_word(t, addr);
+    if (!word) return -EFAULT;
+    unsigned seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    unsigned owner;
+    for (;;) {
+        owner = seen & ~_NTO_SYNC_WAITING;
+        if (owner == (unsigned)t->tid) return -EDEADLK;
+        unsigned next = owner ? (seen | _NTO_SYNC_WAITING) : (unsigned)t->tid;
+        if (__atomic_compare_exchange_n(word, &seen, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
     }
-    m.__owner |= _NTO_SYNC_WAITING;             /* forces the owner's unlock into the kernel */
-    sync_wr(t, addr, &m);
+    if (!owner) return 1;
     sync_wait(t, STATE_MUTEX, addr);
     struct thread *o = thread_by_id(owner);
     if (o && o->proc == t->proc && o->state != STATE_ZOMBIE) {
@@ -1029,9 +1136,9 @@ static int mutex_take(struct thread *t, uint64_t addr)
 
 static long mutex_release(struct thread *t, uint64_t addr)
 {
-    sync_t m;
-    sync_rd(t, addr, &m);
-    if ((m.__owner & ~_NTO_SYNC_WAITING) != (unsigned)t->tid)
+    unsigned *word = mutex_word(t, addr);
+    if (!word) return -EFAULT;
+    if ((__atomic_load_n(word, __ATOMIC_ACQUIRE) & ~_NTO_SYNC_WAITING) != (unsigned)t->tid)
         return -EPERM;
     struct thread *w = sync_first(STATE_MUTEX, t->proc, addr);
     if (w) {                                    /* hand it straight to the first waiter */
@@ -1043,28 +1150,22 @@ static long mutex_release(struct thread *t, uint64_t addr)
                 x->sync_owner = w;
                 more = 1;
             }
-        m.__owner = (unsigned)w->tid | (more ? _NTO_SYNC_WAITING : 0);
+        __atomic_store_n(word, (unsigned)w->tid | (more ? _NTO_SYNC_WAITING : 0), __ATOMIC_RELEASE);
         w->ctx->x[0] = 0;
         make_ready(w);
         update_prio(w);
     } else {
-        m.__owner = 0;
+        __atomic_store_n(word, 0, __ATOMIC_RELEASE);
     }
-    sync_wr(t, addr, &m);
     update_prio(t);                             /* drop any inherited priority */
     return 0;
 }
 
 static long k_mutex_lock(uint64_t addr)
 {
-    sync_t m;
-    if (!sync_ok(addr))
-        return -EFAULT;
-    sync_rd(current, addr, &m);
-    if ((m.__owner & ~_NTO_SYNC_WAITING) == (unsigned)current->tid)
-        return -EDEADLK;
-    mutex_take(current, addr);                  /* if it blocked, x0 is set when it wakes */
-    return 0;
+    if (!sync_ok(addr)) return -EFAULT;
+    int r = mutex_take(current, addr);
+    return r < 0 ? r : 0;
 }
 
 static long k_condvar_wait(uint64_t cv, uint64_t mx)
@@ -1084,8 +1185,9 @@ static long k_condvar_signal(uint64_t cv, int all)
     struct thread *w;
     while ((w = sync_first(STATE_CONDVAR, current->proc, cv)) != 0) {
         unlink_from(&sync_list, w);
-        if (mutex_take(w, w->sync_mutex)) {     /* else it now waits for the mutex */
-            w->ctx->x[0] = 0;
+        int r = mutex_take(w, w->sync_mutex);
+        if (r) {     /* else it now waits for the mutex */
+            w->ctx->x[0] = r < 0 ? r : 0;
             make_ready(w);
         }
         if (!all)
@@ -1282,6 +1384,15 @@ static long kernel_call(struct frame *f)
         set_name(t, name);
         return 0;
     }
+    case __KER_NSK_CPU:
+        return cpu_id();
+    case __KER_NSK_RUNMASK: {
+        unsigned old = current->runmask;
+        if ((unsigned long)a0 & ~(unsigned long)online_cpus)
+            return -EINVAL;
+        if (a0) current->runmask = (unsigned)a0;
+        return old;
+    }
     case __KER_SCHED_YIELD:
         current->yield = 1;
         return 0;
@@ -1350,6 +1461,29 @@ static long kernel_call(struct frame *f)
         int pid = proc_spawn(path, a1, a2, io, stdio);
         if (pid > 0 && (a3 & NSK_RUN_STOPPED))
             proc_stop(proc_by_pid(pid), 0, 5, 0);       /* its thread has not run yet */
+        return pid;
+    }
+    case __KER_NSK_RUN_IMAGE: {
+        struct nsk_run_image r;
+        char name[64], stdio[NAME_LEN] = "/dev/ser1";
+        if (xcopy(0, &r, current, (const void *)a0, sizeof(r)) ||
+            copy_in_str(current, name, r.name, sizeof(name)) < 0)
+            return -EFAULT;
+        if (r.size < 64 || r.size > (2u << 20))
+            return -ENOEXEC;
+        if (current->proc)
+            memcpy(stdio, current->proc->stdio, sizeof(stdio));
+        int io = (r.flags & NSK_RUN_IO) && (!current->proc || current->proc->io);
+        if ((r.flags & NSK_RUN_IO) && !io)
+            return -EPERM;
+        uint8_t *copy = kmalloc(r.size);            /* the loader reads kernel memory */
+        if (!copy)
+            return -ENOMEM;
+        int pid = xcopy(0, copy, current, r.image, r.size) ? -EFAULT :
+                  proc_spawn_image(copy, r.size, name, r.arg0, r.arg1, io, stdio);
+        kfree(copy);
+        if (pid > 0 && (r.flags & NSK_RUN_STOPPED))
+            proc_stop(proc_by_pid(pid), 0, 5, 0);
         return pid;
     }
     case __KER_NSK_KILL: {
@@ -1486,7 +1620,7 @@ static void crash_report(struct frame *f)
 
 /* The self tests cause a few faults on purpose and say how many here, so
  * that those are reported in two lines instead of a full register dump. */
-int fault_expected;
+_Atomic int fault_expected;
 
 static void fault(struct frame *f, const char *what)
 {
@@ -1565,9 +1699,22 @@ static void fp_trap(struct frame *f)
 }
 
 /* Common entry and exit of every exception. */
-static void enter(struct frame *f)
+static void enter(struct frame *f, int svc)
 {
-    (void)f;                    /* always &current->frame: see vectors.S */
+    unsigned ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_RELAXED);
+    struct cpu *cpu = this_cpu();
+    while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != ticket) {
+        if (__atomic_load_n(&cpu->quiesce, __ATOMIC_ACQUIRE)) {
+            /* The lock holder will detach this thread. When a debugger
+             * resumes it, retry an SVC that never reached the dispatcher. */
+            if (svc) f->elr -= 4;
+            save_registers(cpu->running);
+            cpu->fp_loaded = 0;
+            mmu_user_switch(0);
+            __atomic_store_n(&cpu->quiesce, 0, __ATOMIC_RELEASE);
+        }
+        __asm__ volatile("yield");
+    }
 }
 
 static struct frame *leave(void)
@@ -1581,27 +1728,31 @@ static struct frame *leave(void)
         thread_kill(c);
     }
     reschedule();
-    arch_switch();
+    arch_switch(c);
+    if (!this_cpu()->quiet)
+        notify_peers();
     /* Single-step for a debugger: MDSCR_EL1.SS, with the PSTATE.SS that
      * NSK_DBG_CONT put in the saved state, makes the thread take a debug
      * exception after one instruction. */
-    static int stepping;
-    if (current->step != stepping) {
+    if (current->step != this_cpu()->stepping) {
         uint64_t md;
-        stepping = current->step;
+        this_cpu()->stepping = current->step;
         __asm__ volatile("mrs %0, mdscr_el1" : "=r"(md));
-        md = stepping ? md | 1 : md & ~1UL;
+        md = current->step ? md | 1 : md & ~1UL;
         __asm__ volatile("msr mdscr_el1, %0; isb" :: "r"(md));
     }
-    return current->ctx;
+    struct frame *next = current->ctx;
+    kernel_unlock();
+    return next;
 }
 
 struct frame *exc_sync(struct frame *f)
 {
-    enter(f);
     uint64_t esr;
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
     unsigned ec = (unsigned)(esr >> 26);
+    enter(f, ec == 0x15);
+    if (!current) return leave();
     if (ec == 0x15)
         f->x[0] = (uint64_t)kernel_call(f);
     else if (ec == 0x07)
@@ -1613,7 +1764,7 @@ struct frame *exc_sync(struct frame *f)
 
 struct frame *exc_irq(struct frame *f)
 {
-    enter(f);
+    enter(f, 0);
     for (;;) {
         uint32_t iar = gic_ack();
         uint32_t id = iar & 0x3ff;
@@ -1621,6 +1772,8 @@ struct frame *exc_irq(struct frame *f)
             break;
         if (id == TIMER_IRQ) {
             tick();
+        } else if (id == RESCHED_SGI) {
+            /* leave() rechecks the shared ready queue. */
         } else if (id < MAX_IRQS && irq_events[id].sigev_notify == SIGEV_PULSE) {
             struct sigevent *ev = &irq_events[id];
             gic_disable((int)id);               /* driver unmasks when done */
@@ -1638,8 +1791,8 @@ struct frame *exc_irq(struct frame *f)
 
 struct frame *exc_bad(struct frame *f)
 {
-    enter(f);
-    fault(f, "unhandled exception vector");
+    enter(f, 0);
+    if (current) fault(f, "unhandled exception vector");
     return leave();
 }
 
@@ -1666,13 +1819,18 @@ void kernel_init(void)
     kmalloc_init();
     struct _thread_attr a = { 0 };
     a.__stacksize = MIN_STACK;
-    kthread_create(idle_main, 0, &a, 0, SCHED_FIFO, "idle");
+    for (unsigned i = 0; i < MAX_CPUS; i++) {
+        if (!(online_cpus & (1u << i))) continue;
+        int tid = kthread_create(idle_main, 0, &a, 0, SCHED_FIFO, "idle");
+        if (tid < 0) {
+            kprintf("cannot allocate idle thread for CPU %u\n", i);
+            for (;;) __asm__ volatile("wfi");
+        }
+        threads[tid - 1].runmask = 1u << i;
+    }
 }
 
 void kernel_start(void)
 {
-    current = 0;
-    reschedule();
-    arch_switch();
-    exc_return(current->ctx);
+    exc_return(leave());
 }

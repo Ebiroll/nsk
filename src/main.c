@@ -20,11 +20,16 @@ static int current_el(void)
     return (int)(el >> 2);
 }
 
-void kmain(uint64_t dtb_pa)
+void kmain(uint64_t dtb_pa, int firmware_el)
 {
     /* boot.S has already run mmu_init(); we are at the kernel's link address */
-    mmu_drop_identity();
-    void *dtb = dtb_pa >= RAM_BASE && dtb_pa < RAM_BASE + RAM_SIZE ? P2V(dtb_pa) : 0;
+    const uint8_t *dtb = 0;
+    if (dtb_pa >= RAM_BASE && dtb_pa <= RAM_BASE + RAM_SIZE - 40) {
+        const uint8_t *header = P2V(dtb_pa);
+        uint32_t size = be32(header + 4);
+        if (be32(header) == FDT_MAGIC && size >= 40 && size <= RAM_BASE + RAM_SIZE - dtb_pa)
+            dtb = header;
+    }
 
     extern char __image_start[], __image_end[];
 
@@ -42,15 +47,14 @@ void kmain(uint64_t dtb_pa)
     kprintf("image   : %p - %p (physical %lx)\n", __image_start, __image_end,
             V2P(__image_start));
 
-    if (dtb && be32(dtb) == FDT_MAGIC)
-        kprintf("dtb     : physical %lx, %u bytes\n", dtb_pa, be32((uint8_t *)dtb + 4));
+    if (dtb)
+        kprintf("dtb     : physical %lx, %u bytes\n", dtb_pa, be32(dtb + 4));
     else
         kprintf("dtb     : none\n");
 
-    uint64_t pool = V2P(__image_end), pool_end = RAM_BASE + POOL_SIZE;
-    if (dtb_pa > pool && dtb_pa < pool_end)
-        pool_end = dtb_pa;                          /* keep clear of the device tree */
-    page_init(pool, pool_end);
+    page_init(V2P(__image_end), POOL_END);
+    if (dtb)
+        page_reserve(dtb_pa, dtb_pa + be32(dtb + 4));   /* keep clear of the device tree */
     kprintf("mmu     : on; kernel at KERNEL_BASE + physical, %d kernel tables, "
             "%lu pages for processes\n", mmu_tables_used(), (uint64_t)page_free_count());
 
@@ -63,6 +67,8 @@ void kmain(uint64_t dtb_pa)
     kprintf("timer   : %lu Hz, tick %d Hz, RR slice %d ms\n",
             timer_freq(), TICK_HZ, RR_TICKS * 1000 / TICK_HZ);
 
+    kernel_lock();
+    smp_start(dtb, firmware_el);
     kernel_init();
     extern char __tdata_start[], __tbss_end[];
     kprintf("memory  : heap %lu KiB, default stack %d KiB, TLS image %lu bytes\n",

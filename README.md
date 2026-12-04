@@ -2,7 +2,7 @@
 
 A small, from-scratch microkernel that follows QNX Neutrino's design: priority-based preemptive scheduling, synchronous message passing, pulses, and interrupts delivered as events. It targets QEMU `virt`, Raspberry Pi 4 and Raspberry Pi 5. It contains no QNX code. The kernel-call API in `include/neutrino.h` uses QNX's names and argument order, so the test programs read like QNX code.
 
-Status (0.13): boots and passes its 44 self tests (plus 135 checks inside the EL0 test program and 41 in the socket test) on QEMU `virt`, `raspi4b` and `raspi5b`, using the qemu-stm32 fork (branch `stm32`). On a real Raspberry Pi 4 it boots from SD to the shell prompt, passes the same 44, gets an address from a DHCP server over Ethernet, serves the remote shell, and takes new images over the network onto its SD card (see "Booting on real hardware"). Not yet run on a real Pi 5.
+The SMP kernel runs on up to four CPUs. QEMU `virt`, `raspi4b` and `raspi5b` pass 46 boot tests with four CPUs. The preceding single-core build passed 44 boot tests on a physical Raspberry Pi 4 and supported Ethernet, the remote shell and SD updates. Hardware validation of SMP is pending.
 
 ## What it is now, in one picture
 
@@ -28,7 +28,7 @@ QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi5     # also with Ethern
 
 On the Pi 4 machine there is also a remote shell: `./run.sh rpi4`, then `nc localhost 2323` or `telnet localhost 2323` in a second terminal (QEMU needs slirp; see [docs/BSP-RPI4.md](docs/BSP-RPI4.md)). `PCAP=genet.pcap ./run.sh rpi4` also writes the network traffic to a capture file for Wireshark.
 
-Stock QEMU 8.x runs `virt` only. The fork runs all three.
+Stock QEMU 8.x runs `virt` with `./run.sh virt` (four CPUs by default). Set `SMP=1`, `2`, `3` or `4` to choose the CPU count on `virt`. The fork also runs the Pi machines. The boot banner reports the online mask. A four-core boot prints `4 CPUs online, runmask 0xf`.
 
 ### Debugging
 
@@ -144,7 +144,7 @@ Programs are built with `-g` and frame pointers; the copies inside the image are
 
 ## Booting on real hardware
 
-**State:** a Raspberry Pi 4 Model B boots NSK from SD with these steps and passes all 44 self tests (read on the serial port). With an Ethernet cable to a home router, `io-net` brings the link up at 1000 Mbit/s and gets an address by DHCP; `ping` and the remote shell on port 23 work from another machine. The Pi 5 has not been tried at all.
+**Single-core hardware results.** A Raspberry Pi 4 Model B booted NSK from SD with these steps and passed all 44 tests in that build. With an Ethernet cable to a home router, `io-net` brings the link up at 1000 Mbit/s and gets an address by DHCP; `ping` and the remote shell on port 23 work from another machine. The Pi 5 has not been tried at all.
 
 There is no separate IFS file to install. The image filesystem is linked into the kernel, so the one file `build/rpi4/kernel8.img` (Pi 4) or `build/rpi5/kernel_2712.img` (Pi 5) is the whole system, in the place where a QNX BSP has `ifs-rpi4.bin`. On the card it is called `nsk-rpi4.img` or `nsk-rpi5.img`: a Raspberry Pi OS card already has a `kernel8.img`, which is Linux. The Pi firmware loads it from the FAT partition of the SD card, exactly as it loads a QNX IFS or a Linux kernel.
 
@@ -228,7 +228,9 @@ Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sd
 | command | what it shows |
 |---|---|
 | `ps` | threads, priorities (`*` = inherited), states, stack size, `fp` = owns an FP context, CPU time; registered names; switch counts and free memory |
-| `top` (or `htop`) | a live, htop-style view, redrawn every second: bars for CPU, process memory and kernel heap, then the threads, busiest first, with their CPU share since the last redraw. Enter quits. Needs a terminal that understands ANSI escapes (ssh, telnet, any serial terminal) |
+| `top` (or `htop`) | a live, htop-style view, redrawn every second: a bar per CPU (what that CPU's idle thread did not use), bars for process memory and kernel heap, then the threads, busiest first, with their CPU share since the last redraw and the CPU each runs on (`ON`, with `=` if the thread is pinned to it). Enter quits. Needs a terminal that understands ANSI escapes (ssh, telnet, any serial terminal) |
+| `free` | memory: the page pool processes draw from (about 890 MiB on the Pi boards) and the kernel heap, each as total, used and free; threads and processes |
+| `clock <MHz>` | Pi 4: the frequency of the cores, e.g. `clock 1500`. Left alone, the firmware runs them at 1500 MHz for about the first minute and at 600 MHz from then on, which keeps the board cool and makes it two and a half times slower; `cat /dev/board` shows the frequency and the temperature |
 | `send <text>` | `MsgSend` to the echo server, which replies with the text in upper case |
 | `bench` | 1000 message round trips |
 | `spin <prio> <ms>` | busy RR thread. `spin 5 3000` runs under the console (priority 20). `spin 25 3000` starves the console until the thread exits. |
@@ -246,11 +248,11 @@ Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sd
 | `start tunnel` | start the reverse tunnel of `/sd/tunnel.conf` (also started at boot): see "SSH from anywhere" |
 | `sendfile <port> <file>` | the opposite of `recv`: `nc <address> <port> > file` on the other machine fetches the file |
 | `sync` | write out what the SD card server still holds for open files (closing a file does it too) |
-| `led <green\|red> <on\|off>`, `reboot`, `shutdown` | Pi 4 only: the board's LEDs; reset the board; stop it so that it can be unplugged (both sync first; after `shutdown` the firmware halts until the power is cycled). `cat /dev/board` prints revision, MAC address, temperature |
+| `led <green\|red> <on\|off>`, `reboot`, `shutdown` | Pi 4 only: the board's LEDs; reset the board; stop it so that it can be unplugged (both sync first; after `shutdown` the firmware halts until the power is cycled). `cat /dev/board` prints revision, MAC address, temperature, the clock frequency of the cores and whether the firmware is throttling them |
 | `uptime` | time since boot |
 | `exit` | leave a remote shell (the console shell stays) |
 
-Echo and line editing (backspace, Ctrl-U, Ctrl-C) are done by the terminal's driver, not the shell: `user/lib/tty.c`, used by the serial driver and by telnetd. `read()` on a terminal returns one finished line.
+Echo and line editing (backspace, Ctrl-U, Ctrl-C, and the up and down arrows through the last ten lines) are done by the terminal's driver, not the shell: `user/lib/tty.c`, used by the serial driver and by telnetd. `read()` on a terminal returns one finished line.
 
 ## Threads
 
@@ -261,14 +263,20 @@ Echo and line editing (backspace, Ctrl-U, Ctrl-C) are done by the terminal's dri
 - **Name:** `pthread_setname_np()`, or `nsk_spawn()`, which creates and names in one call.
 - **TLS:** `TPIDR_EL0` points at a 16-byte TCB at the top of the stack. Compiler `__thread` variables follow it (aarch64 local-exec model; alignment up to 16), and the TCB's first word points at a QNX-style `struct _thread_local_storage`, reachable with `__tls()`. `errno` is per thread through it.
 
+### SMP scheduling and affinity
+
+Each CPU has a kernel stack, a pinned idle thread, a local timer and its own current thread, address space and register state. A ticket lock serializes kernel calls and interrupt handling. Outside the kernel, eligible threads execute concurrently. Each CPU picks the highest-priority eligible thread from the shared ready queues. A GIC software interrupt preempts a peer when higher-priority work becomes runnable there.
+
+`nsk_runmask(mask)` sets the calling thread's allowed CPUs and returns its previous mask. Bit 0 selects CPU 0. For example, `nsk_runmask(4)` pins the caller to CPU 2. Passing zero reads the mask. A mask containing offline CPUs returns `-EINVAL`. New threads inherit the creator's mask and new processes start with all online CPUs enabled. `nsk_cpu()` reports the logical CPU handling that call.
+
 ## Floating point and SIMD: only for threads that use it
 
 This is the one place NSK deliberately differs from a plain "save everything" switch.
 
 - The kernel and ordinary threads are built with `-mgeneral-regs-only`. They cannot touch FP/SIMD registers.
 - A thread owns an FP context (528 bytes: q0–q31, FPCR, FPSR) only if it was created with `NSK_THREAD_FPU` in `__flags`, or, in the default build, once it first uses FP.
-- While a thread without an FP context runs, FP access is trapped (`CPACR_EL1.FPEN = 0`). The registers of the last FP thread stay in the CPU untouched.
-- FP state is saved and restored only when the CPU goes from one FP thread to a different FP thread. Interrupts, kernel calls, message passing and switches to and from general-registers-only threads never touch it.
+- While a thread without an FP context runs, FP access is trapped (`CPACR_EL1.FPEN = 0`).
+- An FP thread saves its live registers on switch-out and restores them on switch-in, including migration. A kernel call that returns to the same thread keeps its FP registers live.
 
 Two build modes:
 
@@ -277,7 +285,7 @@ Two build modes:
 | `make` (lazy, default) | gets a context on first use and carries on. Existing QNX-style code works unchanged. |
 | `make FP_STRICT=1` | is killed with a message. FP use becomes an explicit, per-thread decision. |
 
-`ps` prints how many thread switches needed an FP save/restore. In the self test, about 2,300 switches need about 44.
+`ps` reports thread switches and FP context loads across the online CPUs.
 
 Code that uses FP must be compiled without `-mgeneral-regs-only`; see the per-file rule for `apps/fptest.c` in the Makefile. Note that compilers also use SIMD registers for things like struct copies and `va_list`, so "this thread does no maths" is not enough: the code has to be built for general registers only.
 
@@ -303,15 +311,15 @@ Measured on the Raspberry Pi 4 build (`BOARD=rpi4`), idle after boot with 9 proc
 | Kernel code, with the self tests and the image filesystem server that are linked into it | 68 KiB |
 | Kernel static data | 276 KiB, of which 128 KiB is the system log |
 | Kernel heap, reserved / in use | 4 MiB / 85 KiB |
-| One thread's kernel structure | 600 bytes (32 slots) |
+| One thread's kernel structure | about 600 bytes (96 slots) |
 | Image filesystem: 17 programs and three small files | 1.03 MiB |
 | The file on the SD card (kernel + filesystem) | 1.11 MiB |
 | Smallest program (`hello`) | 45 KiB, nearly all of it C library: programs are linked statically and without discarding unused functions |
 | Largest program (`io-net`, with lwIP) | 144 KiB |
 | RAM reserved by the kernel image, data and heap | 5.4 MiB |
-| RAM in use by all processes | 3 MiB, of the 58 MiB pool NSK hands out |
+| RAM in use by all processes | 3 MiB, of the pool NSK hands out (58 MiB when this was measured; about 890 MiB since 0.14) |
 
-So the whole running system, network stack and SSH server included, occupies under 9 MiB of the board's memory, and NSK does not touch RAM above 64 MiB at all.
+So the whole running system, network stack and SSH server included, occupies under 9 MiB of the board's memory.
 
 | Operation on the Pi 4 | Time |
 |---|---|
@@ -345,7 +353,7 @@ The kernel lives in the upper half of the address space and each process gets it
 - **Network:** `io-net` holds lwIP (and on the Pi 4 the GENET driver) and gives programs BSD sockets by message, see [docs/SOCKETS.md](docs/SOCKETS.md). Without Ethernet there is still 127.0.0.1. `telnetd`, an ordinary program, is the remote shell on TCP port 23.
 - **Clean-up:** when a process ends, its channels are destroyed (clients blocked on them get `ESRCH`), its names and interrupts are released, its memory is returned, and every server it had a connection to gets a `_PULSE_CODE_DISCONNECT` pulse so it can free what it kept for that connection (open files, sockets).
 - **Faults:** a process that touches kernel memory, or anything not mapped for it, is killed and the kernel carries on. A fault inside the kernel itself prints `KERNEL FAULT` and halts.
-- **Kernel threads:** run in EL1t on their own stack, each with an unmapped guard page below it. The kernel proper runs in EL1h on a single kernel stack; register state is saved into the thread structure.
+- **Kernel threads:** run in EL1t on their own stack, each with an unmapped guard page below it. The kernel proper runs in EL1h on each CPU’s kernel stack; register state is saved into the thread structure.
 
 ### Programs and their C library
 
@@ -378,7 +386,21 @@ The kernel lives in the upper half of the address space and each process gets it
 - `<unistd.h>`, `<fcntl.h>`, `<dirent.h>`, `<sys/mman.h>`, `<stdlib.h>`, `<string.h>`, `<errno.h>`: `open` (with `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL` where the server can write), `read`, `write`, `close`, `unlink`, `rename`, `opendir`, `readdir`, `mmap_device_memory`, `nsk_dma_alloc`, `getpid`, `usleep`, `exit`, `strtol`, the usual memory and string routines, per-thread `errno`. Descriptors 0, 1 and 2 are the terminal the program was started on.
 - `malloc`, `calloc`, `realloc`, `free` (`user/lib/malloc.c`): first fit in 64 KiB arenas from `mmap(MAP_ANON)`, one mutex, 16-byte alignment; requests of 128 KiB and more get their own mapping and go back to the kernel on `free`. A double free or a corrupted block stops the program with a message. `mmap` supports anonymous memory only and allocates its pages at once.
 
-To add a program, put `name.c` in `user/` and add `name` to `USER_PROGS` in the Makefile. Programs are built with `-mgeneral-regs-only`, like the kernel; a thread that needs floating point asks for it with `NSK_THREAD_FPU` in its attributes (or just uses it, in the default lazy build), and its source file must then be compiled without that option.
+**Your own program, without rebuilding the system.** Programs do not have to be in the image: the shell also runs them from the SD card.
+
+```sh
+# 1. write it:  user/myprog.c  (an example with this name is in the tree)
+# 2. build just that program
+make BOARD=rpi4 build/rpi4/user/myprog
+# 3. send it to the running board's SD card
+tools/netupdate.py 192.168.1.135 build/rpi4/user/myprog --name myprog --no-reboot
+# 4. on the board
+nsk# run /sd/myprog            # or: run /sd/myprog 7 9   (two numbers, in __nsk_arg[0] and [1])
+```
+
+`runio /sd/myprog` gives it I/O privilege (a driver), `debug /sd/myprog` starts it under the gdb server; give gdb the same file, `build/rpi4/user/myprog`, which carries the debug information. Compiler flags are `USER_CFLAGS` in the Makefile, for all programs; for one program add a line like the one `fpbench` has, for example `$(O)/user/myprog: USER_CFLAGS += -O3`, or, to use floating point, the `filter-out -mgeneral-regs-only` form of that line. A program is one C file here; one made of several files needs its own rule, as `io-net` has.
+
+To put a program into the image instead, so that it is in `/proc/boot` at every boot, add its name to `USER_PROGS` in the Makefile. Programs are built with `-mgeneral-regs-only`, like the kernel; a thread that needs floating point asks for it with `NSK_THREAD_FPU` in its attributes (or just uses it, in the default lazy build), and its source file must then be compiled without that option.
 
 ### Synchronisation objects
 
@@ -419,7 +441,7 @@ What is missing is mostly what does not exist underneath, not library work: proc
 
 ### What is still open
 
-- An ended thread keeps its kernel slot until it is joined or the process exits, unless it was created detached. There are 32 thread slots in total.
+- An ended thread keeps its kernel slot until it is joined or the process exits, unless it was created detached. There are 96 thread slots in total.
 - No ASIDs and a TLB flush per address-space switch make messages between processes slow under QEMU (tens of microseconds).
 - Connection ids are global, not per process. Any process can therefore send on any connection. (`MsgReply` is only accepted from the process that owns the channel.)
 - No ASIDs: the TLB is flushed on every address-space switch.
@@ -430,13 +452,14 @@ The kernel starts with the MMU off at its physical address and is linked high, s
 
 ## Tests
 
-Everything runs at boot; the last line is `init: 44 tests, all passed`.
+A multicore boot prints `init: 46 tests, all passed (0 failures)`. A single-core boot runs 45 tests. The additional multicore test checks remote preemption with the target CPU's timer masked.
 
 | Where | What | Count |
 |---|---|---|
-| `apps/init.c` | system tests: messages, pulses, round robin, preemption, stacks, TLS, FP switching, IFS, memory protection, processes, isolation, loader, page leaks, driver clean-up (with DMA memory), the EL0 serial driver, the network process, sockets (twice, the second run proves clean-up), message priority inheritance | 23 |
+| `apps/init.c` | system tests: messages, pulses, round robin, preemption, stacks, TLS, FP switching, IFS, memory protection, processes, isolation, loader, page leaks, driver clean-up (with DMA memory), the EL0 serial driver, the network process, sockets (twice, the second run proves clean-up), message priority inheritance, SMP at EL0 and remote preemption | 25 on SMP |
 | `apps/unit.c` | unit tests as kernel threads: formatting, strings, allocators, IFS lookups, 14 error returns, `MsgError` and truncation, send-queue order, sender info, files by message, thread info, pulse queue, FIFO vs RR, yield, `SchedSet`/`SchedGet`, clock and sleep, join, mutex, mutex errors, priority inheritance, condition variable, semaphore | 21 |
-| `user/utest.c` | unit tests at EL0, 135 checks: printf formats, libc and descriptors, files and directories, malloc and mmap (also from three threads), 26 calls the kernel must refuse (bad pointers, privileged calls), thread attributes, an EL0 message server, sync objects between threads | 1 (135) |
+| `user/utest.c` | unit tests at EL0, 136 checks: printf formats, libc and descriptors, files and directories, malloc and mmap (also from three threads), 26 calls the kernel must refuse (bad pointers, privileged calls), thread attributes, an EL0 message server, sync objects between threads | 1 (136) |
+| `user/smptest.c` | pinned FIFO workers on every CPU, forced FP/TLS migration, remote stop, register inspection, resume and process teardown | 1 |
 | `user/nettest.c` | sockets over loopback, 41 checks: TCP with `read`/`write`, 100 kB through an 11 kB window, a refused connection, UDP with `sendto`/`recvfrom`, and the remote shell in line mode and in Telnet mode | 2 (41) |
 
 `run /proc/boot/utest` repeats the EL0 set from the shell. To add a test, see the comment at the top of `apps/unit.c` or `user/utest.c`. Timing checks are loose because QEMU adds jitter.
@@ -462,12 +485,13 @@ NSK reads an image filesystem in the QNX IFS on-disk layout: an `imagefs` header
 
 ```
 boards/{virt,rpi4,rpi5}.h  UART/GIC addresses, IRQ numbers, load offsets (the only board-specific code)
-src/boot.S                 arm64 Image header; EL3/EL2 -> EL1; park other cores; BSS; MMU on; jump high
+src/boot.S                 arm64 Image header; EL3/EL2 -> EL1; primary and secondary entry, stacks and MMU
 src/vectors.S              exception entry: save frame into the thread, switch to the kernel stack
 src/mmu.c                  kernel and per-process page tables, guard pages, page pool
 src/proc.c                 processes and their threads, ELF loader, copying between address spaces
 user/                      EL0 programs; user/lib and user/include: their C library
 include/iomsg.h            the write() message shared by programs and the console server
+src/smp.c                  CPU discovery, spin-table/PSCI release and secondary startup
 src/main.c                 "startup": console, GIC, timer, then the kernel
 src/kernel.c               threads, scheduler, messages, pulses, interrupt events, kernel calls
 src/fpu.S                  FP/SIMD save and restore
@@ -532,7 +556,7 @@ sdcard/rpi{4,5}/config.txt for booting on real boards; `make BOARD=... sdcard` c
 - **Kernel calls:** `svc #0` with the number in x8 and arguments in x0–x4. The result is returned in x0. A blocking call leaves its x0 to be written by whoever unblocks the thread, for example `MsgReply`.
 - **Time:** a 1 ms tick from CNTP. The tick count comes from the counter, not from counting interrupts, so a late interrupt never makes sleepers late.
 - **Boot:** the image carries an arm64 Linux Image header. QEMU and the Pi firmware therefore load it with the Linux protocol: the DTB arrives in x0, and the GIC is handed to the non-secure world. Starting at EL3 (`raspi5b,secure=on`) also works.
-- **Secondary cores:** on the Pi 4, cores 1–3 are released from the spin table into a WFI loop. On the Pi 5 they stay off, since they are only started through PSCI.
+- **Secondary cores:** Pi 4 reads the spin-table release addresses from the device tree. With the armstub and no DTB it uses `0xe0`, `0xe8` and `0xf0`. QEMU `virt` and Pi 5 use the PSCI conduit and CPU affinities supplied by the device tree. Direct EL3 boot without a PSCI provider runs on the boot CPU.
 
 ## Next steps, roughly in order
 
@@ -541,6 +565,6 @@ sdcard/rpi{4,5}/config.txt for booting on real boards; `make BOARD=... sdcard` c
 3. Per-process connection tables and channel ownership checks; ASIDs; timed waits.
 3. A path manager, so that `open("/dev/ser1")` turns into `MsgSend`; then move the console and UART driver out to EL0 (needs device mapping and `InterruptAttachEvent` for processes).
 4. Multi-part messages (`MsgSendv`, IOVs) and `_msg_info`.
-5. ASIDs; SMP (per-CPU run queues, IPIs, PSCI `CPU_ON` on the Pi 5).
+5. Exercise SMP under sustained load on physical Pi boards.
 6. GICv3 and an 8250 UART for the BeagleY-AI; parse the DTB instead of hard-coding addresses.
 7. picolibc or musl on top of these kernel calls.

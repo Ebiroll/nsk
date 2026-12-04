@@ -360,10 +360,19 @@ long proc_mmap_dma(struct process *p, size_t len, uint64_t *phys)
 int proc_spawn(const char *path, long arg0, long arg1, int io, const char *stdio)
 {
     struct ifs_entry f;
-    struct elf64_ehdr eh;
-
     if (ifs_lookup(path, &f) || !S_ISREG(f.mode))
         return -ENOENT;
+    return proc_spawn_image(f.data, f.size, path, arg0, arg1, io, stdio);
+}
+
+/* The same from an ELF image anywhere in kernel memory: the image
+ * filesystem, or a copy of a file a program read from the SD card. */
+int proc_spawn_image(const uint8_t *image, size_t image_size, const char *path, long arg0, long arg1,
+                     int io, const char *stdio)
+{
+    struct { const uint8_t *data; size_t size; } f = { image, image_size };
+    struct elf64_ehdr eh;
+
     if (f.size < sizeof(eh))
         return -ENOEXEC;
     memcpy(&eh, f.data, sizeof(eh));

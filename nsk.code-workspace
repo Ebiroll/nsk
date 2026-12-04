@@ -1,0 +1,48 @@
+{
+  "folders": [
+    {
+      "path": "."
+    }
+  ],
+  "settings": {
+    "editor.formatOnSave": false,
+    "editor.defaultFormatter": "ms-vscode.cpptools",
+    "C_Cpp.codeAnalysis.exclude": {
+      "**/third_party": true,
+      "**/tools": true
+    },
+    "search.exclude": {
+      "**/third_party": true,
+      "**/build": true,
+      "**/.git": true
+    },
+    "[c]": {
+      "editor.defaultFormatter": "ms-vscode.cpptools",
+      "editor.formatOnSave": false,
+      "editor.insertSpaces": true,
+      "editor.tabSize": 4
+    },
+    "[makefile]": {
+      "editor.insertSpaces": false,
+      "editor.formatOnSave": false
+    },
+    "files.watcherExclude": {
+      "**/build/**": true,
+      "**/third_party/**": true
+    },
+    "files.associations": {
+      "*.S": "c",
+      "*.h": "c",
+      "*.ld": "linker"
+    }
+  },
+  "extensions": {
+    "recommendations": [
+      "ms-vscode.cpptools",
+      "ms-vscode.makefile-tools",
+      "eamodio.gitlens",
+      "ms-vscode.hexdump",
+      "redhat.vscode-xml"
+    ]
+  }
+}

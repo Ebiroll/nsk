@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  nsk-dev:
+    image: ubuntu:22.04
+    container_name: nsk-dev
+    working_dir: /workspace/nsk
+    volumes:
+      - .:/workspace/nsk
+    environment:
+      - BOARD=virt
+    command: /bin/bash
+    stdin_open: true
+    tty: true
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+
+  qemu-virt:
+    image: ubuntu:22.04
+    container_name: nsk-qemu-virt
+    working_dir: /workspace/nsk
+    volumes:
+      - .:/workspace/nsk
+    environment:
+      - BOARD=virt
+      - SMP=4
+    privileged: true
+    ports:
+      - "2323:2323"
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile

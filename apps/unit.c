@@ -70,6 +70,7 @@ static void t_string(void)
 static void t_alloc(void)
 {
     uint64_t d = irq_save();
+    kernel_lock();
     size_t heap0 = kheap_free(), pages0 = page_free_count();
     uint8_t *a = kmalloc(100), *b = kmalloc(5000), *c = kmalloc(1);
     int ok = a && b && c && !((uintptr_t)a & 15) && !((uintptr_t)b & 15) && !((uintptr_t)c & 15) &&
@@ -88,6 +89,7 @@ static void t_alloc(void)
     ok = ok && r == p && r[0] == 0 && r[511] == 0;      /* reused, and zeroed again */
     page_free(r); page_free(q);
     ok = ok && page_free_count() == pages0;
+    kernel_unlock();
     irq_restore(d);
     CHECK("kmalloc and page allocator", ok, "align, reuse, coalesce, zeroing, no leak");
 }

@@ -10,6 +10,8 @@ struct nsk_thread_info {
     int         has_fp;
     uint64_t    cpu_ms;
     char        name[16];
+    int         cpu;                /* the CPU it runs on, or last ran on */
+    unsigned    runmask;            /* the CPUs it may run on, a bit each */
 };
 
 struct nsk_name_info {
@@ -23,6 +25,7 @@ struct nsk_sys_info {
     uint64_t    heap_free_kb, heap_kb, pages_free;
     int         max_threads, max_names;
     uint64_t    pages_total;        /* the page pool: what processes can get, in 4 KiB pages */
+    unsigned    online_cpus;        /* a bit per CPU that runs threads */
 };
 
 #define NSK_INFO_THREAD 0           /* index = slot 0 .. max_threads - 1; -ESRCH if empty */

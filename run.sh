@@ -19,7 +19,7 @@ esac
 make -s BOARD=$BOARD >/dev/null || exit 1
 
 case "$BOARD" in
-  virt) MACHINE="-M virt,gic-version=2 -cpu cortex-a72 -m 512M" ;;
+  virt) MACHINE="-M virt,gic-version=2 -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
   rpi4) MACHINE="-M raspi4b"
         # Ethernet on QEMU's user network. The terminal on guest port 23 is
         # reachable as localhost:$NET_PORT (NET_PORT=0: no port forwarding).

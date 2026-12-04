@@ -45,9 +45,6 @@ SECTIONS
         __bss_end = .;
     }
 
-    . = ALIGN(16);
-    . += 0x4000;            /* 16 KiB: boot stack, then the kernel stack */
-    __stack_top = .;
 
     . = ALIGN(4096);
     __heap_start = .;       /* kernel thread stacks and FP contexts (kmalloc.c) */

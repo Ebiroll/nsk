@@ -1,4 +1,4 @@
-/* GICv2 / GIC-400 distributor and CPU interface, single core. */
+/* GICv2 / GIC-400 distributor and banked CPU interfaces. */
 #include "kernel.h"
 
 #define GICD_CTLR       0x000
@@ -27,18 +27,30 @@ void gic_init(void)
         nirqs = MAX_IRQS;
 
     mmio_w32(GICD_BASE + GICD_CTLR, 0);
-    for (int i = 0; i < nirqs; i += 32) {
+    for (int i = 32; i < nirqs; i += 32) {
         mmio_w32(GICD_BASE + GICD_ICENABLER + i / 8, 0xffffffff);
         mmio_w32(GICD_BASE + GICD_ICPENDR + i / 8, 0xffffffff);
     }
-    for (int i = 0; i < nirqs; i += 4)
-        mmio_w32(GICD_BASE + GICD_IPRIORITYR + i, 0xa0a0a0a0);
     for (int i = 32; i < nirqs; i += 4)
-        mmio_w32(GICD_BASE + GICD_ITARGETSR + i, 0x01010101);   /* all SPIs to CPU 0 */
+        mmio_w32(GICD_BASE + GICD_IPRIORITYR + i, 0xa0a0a0a0);
+    uint32_t boot_target = mmio_r32(GICD_BASE + GICD_ITARGETSR) & 0xff;
+    for (int i = 32; i < nirqs; i += 4)
+        mmio_w32(GICD_BASE + GICD_ITARGETSR + i, boot_target * 0x01010101);
     for (int i = 32; i < nirqs; i += 16)
         mmio_w32(GICD_BASE + GICD_ICFGR + i / 4, 0);            /* level triggered */
     mmio_w32(GICD_BASE + GICD_CTLR, 1);
 
+    gic_cpu_init();
+}
+
+void gic_cpu_init(void)
+{
+    this_cpu()->gic_target = mmio_r32(GICD_BASE + GICD_ITARGETSR) & 0xff;
+    mmio_w32(GICD_BASE + GICD_ICENABLER, 0xffff0000);
+    mmio_w32(GICD_BASE + GICD_ICPENDR, 0xffff0000);
+    for (int i = 0; i < 32; i += 4)
+        mmio_w32(GICD_BASE + GICD_IPRIORITYR + i, 0xa0a0a0a0);
+    gic_enable(RESCHED_SGI);
     mmio_w32(GICC_BASE + GICC_PMR, 0xff);
     mmio_w32(GICC_BASE + GICC_BPR, 0);
     mmio_w32(GICC_BASE + GICC_CTLR, 1);
@@ -64,3 +76,9 @@ void gic_disable(int id)
 
 uint32_t gic_ack(void)       { return mmio_r32(GICC_BASE + GICC_IAR); }
 void gic_eoi(uint32_t iar)   { mmio_w32(GICC_BASE + GICC_EOIR, iar); }
+
+void gic_resched(unsigned targets)
+{
+    __asm__ volatile("dsb ishst" ::: "memory");
+    mmio_w32(GICD_BASE + 0xf00, (targets << 16) | RESCHED_SGI);
+}

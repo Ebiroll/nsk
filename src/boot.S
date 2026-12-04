@@ -9,6 +9,7 @@
  * QEMU raspi4b/raspi5b) or EL1 (QEMU virt).
  */
 #include "board.h"
+#include "smp.h"
 
 #define SPSR_EL1H_MASKED   0x3c5        /* EL1h, DAIF all set */
 #define HCR_RW             (1 << 31)    /* EL1 is AArch64 */
@@ -34,27 +35,28 @@ _start:
 real_start:
     mov     x19, x0                     /* keep DTB pointer (physical) */
 
-    /* Only one core runs the kernel for now. Cortex-A72 has the core number
-     * in Aff0, Cortex-A76 (Pi 5) in Aff1 with the MT bit set. */
     mrs     x1, mpidr_el1
     and     x1, x1, #0xffff
     cbnz    x1, park
+    mov     x20, #0
+    b       setup_el
 
+    .global secondary_entry
+secondary_entry:
 #ifdef SPIN_TABLE
-    /* Pi 4: the firmware (and QEMU) keep cores 1-3 polling a spin table.
-     * Release them into a WFI loop so they stop burning cycles -- under QEMU
-     * their polling steals host CPU from core 0 and wrecks the timing. */
-    adr     x2, park_wfi
-    mov     x3, #SPIN_TABLE
-    str     x2, [x3, #8]                /* core 1 */
-    str     x2, [x3, #16]               /* core 2 */
-    str     x2, [x3, #24]               /* core 3 */
-    dsb     sy
-    sev
+    mrs     x20, mpidr_el1
+    and     x20, x20, #0xff
+#else
+    mov     x20, x0                     /* PSCI context ID is the logical CPU */
 #endif
-
+    cbz     x20, park
+    cmp     x20, #MAX_CPUS
+    b.hs    park
+setup_el:
+    msr     daifset, #0xf
     mrs     x1, CurrentEL
     lsr     x1, x1, #2
+    mov     x21, x1
     cmp     x1, #3
     b.eq    from_el3
     cmp     x1, #2
@@ -119,7 +121,10 @@ el1_entry:
 
     adrp    x1, __stack_top             /* physical address of the boot stack */
     add     x1, x1, :lo12:__stack_top
+    add     x1, x1, x20, lsl #KSTACK_SHIFT
     mov     sp, x1
+    msr     tpidr_el1, x20
+    cbnz    x20, tables_ready
 
     adrp    x1, __bss_start
     add     x1, x1, :lo12:__bss_start
@@ -133,23 +138,35 @@ el1_entry:
     /* Build the page tables and turn the MMU on. Still at the physical
      * address, which stays mapped one-to-one until kmain removes it. */
     bl      mmu_init
+tables_ready:
+    bl      mmu_enable
 
     /* From here on the kernel runs at its link address. */
     ldr     x1, =__stack_top
+    add     x1, x1, x20, lsl #KSTACK_SHIFT
     mov     sp, x1
     ldr     x1, =vectors
     msr     vbar_el1, x1
     isb
-    mov     x0, x19
-    ldr     x1, =kmain
-    blr     x1
+    cbnz    x20, secondary_high
+    mov     x0, x19                     /* kmain(dtb, exception level we were entered at) */
+    mov     x1, x21
+    ldr     x2, =kmain
+    blr     x2
 
-    /* Secondary cores: nothing is routed to them, so WFI sleeps for good.
-     * (WFE would spin under QEMU and steal host time from core 0.) */
+secondary_high:
+    ldr     x1, =secondary_main
+    blr     x1
 park:
-park_wfi:
     msr     daifset, #0xf
 1:  wfi
     b       1b
 
     .ltorg
+
+    .section .bss.stacks, "aw", %nobits
+    .balign 64
+    .skip 1 << KSTACK_SHIFT
+    .global __stack_top
+__stack_top:
+    .skip (MAX_CPUS - 1) << KSTACK_SHIFT

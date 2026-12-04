@@ -5,14 +5,15 @@
  * The kernel runs in EL1h on SP_EL1. While a thread runs, SP_EL1 points
  * just past that thread's register frame (struct thread.frame), so an
  * exception saves the registers straight into the thread structure and
- * then moves to the single kernel stack. The kernel never blocks and never
- * nests, so one stack is enough (as in QNX).
+ * then moves to the kernel stack of the CPU that took the exception.
  *
  * Because the thread's stack is not touched on exception entry, a thread
  * that overflows into its guard page is caught cleanly.
  *
  * The same entry code will serve EL0 processes (the "lower EL" vectors).
  */
+#include "smp.h"
+
 #define FRAME_SIZE 272
 
 .macro SAVE_FRAME
@@ -42,6 +43,8 @@
 
 .macro KERNEL_STACK
     ldr     x1, =__stack_top
+    mrs     x2, tpidr_el1
+    add     x1, x1, x2, lsl #KSTACK_SHIFT
     mov     sp, x1
 .endm
 

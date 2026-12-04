@@ -9,3 +9,4 @@
 #define TEXT_OFFSET       0x80000           /* RAM at 0x40000000 */
 #define RAM_BASE          0x40000000UL
 #define RAM_SIZE          0x40000000UL  /* the first GiB is mapped */
+#define POOL_END          (RAM_BASE + 0x1c000000UL)   /* 448 MiB: run.sh gives the machine 512 */

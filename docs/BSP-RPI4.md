@@ -22,7 +22,7 @@ telnet localhost 2323      # the same, with key-by-key editing
 
 | Part | Where | State |
 |---|---|---|
-| Boot: Image header, EL2 → EL1, cores 1-3 parked | `src/boot.S`, `boards/rpi4.h` | QEMU |
+| Boot: Image header, EL2 → EL1, spin-table release of cores 1–3 | `src/boot.S`, `src/smp.c`, `boards/rpi4.h` | QEMU |
 | Interrupt controller (GIC-400), generic timer | `src/gic.c`, `src/timer.c` | QEMU |
 | Serial: PL011 UART0 on GPIO 14/15 | `user/devc-ser.c` (process), `src/uart.c` (kernel debug output) | QEMU |
 | Ethernet: GENET v5 MAC, BCM54213PE PHY | `user/net/genet.c`, inside `io-net` | QEMU |
@@ -72,8 +72,8 @@ Expected work on a real Pi 4: the RGMII delay setting and PHY configuration (the
 - USB (xHCI behind PCIe), GPIO and pin multiplexing beyond the one LED pin, the framebuffer, I2C, SPI.
 - SD card: interrupts, DMA, four data lines, high speed, more than one block per command; card removal.
 - Using the board's own MAC address: `/dev/board` reports it (from the firmware), io-net does not ask yet.
-- SMP: cores 1-3 are parked.
-- The device tree is not parsed; addresses are compiled in.
+- Validate four-core startup, interrupts and cache maintenance on a physical Pi 4.
+- Peripheral addresses are compiled in. CPU startup reads the device tree.
 
 ## Pi 5
 

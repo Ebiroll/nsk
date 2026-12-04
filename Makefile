@@ -39,7 +39,7 @@ CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \
           -DBUILD_DIR='"$(O)"'
 ASFLAGS := $(TARGET) -mcpu=cortex-a72 -g -Iinclude -include boards/$(BOARD).h
 
-SRCS := src/boot.S src/vectors.S src/main.c src/kernel.c src/uart.c src/gic.c \
+SRCS := src/boot.S src/vectors.S src/main.c src/smp.c src/kernel.c src/uart.c src/gic.c \
         src/timer.c src/kprintf.c src/lib.c src/fpu.S src/kmalloc.c \
         src/ifs.c src/ifs_blob.S src/mmu.c src/proc.c \
         apps/init.c apps/unit.c apps/ifs_server.c apps/fptest.c
@@ -47,7 +47,7 @@ OBJS := $(patsubst %,$(O)/%.o,$(SRCS))
 
 all: $(O)/nsk.elf $(O)/$(IMG_$(BOARD))
 
-$(O)/%.S.o: %.S include/board.h boards/$(BOARD).h
+$(O)/%.S.o: %.S include/smp.h include/board.h boards/$(BOARD).h
 	@mkdir -p $(dir $@)
 	@echo "  AS  $<"
 	@$(CC) $(ASFLAGS) -c $< -o $@
@@ -59,7 +59,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe
 USER_BINS   := $(patsubst %,$(O)/user/%,$(USER_PROGS))
 USER_LIB    := $(patsubst user/lib/%.c,$(O)/user/lib/%.o,$(wildcard user/lib/*.c))
 USER_CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \

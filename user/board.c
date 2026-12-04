@@ -6,6 +6,9 @@
  *
  *   led green on|off     the ACT LED (GPIO 42)
  *   led red on|off       the PWR LED (on the firmware's GPIO expander)
+ *   clock <MHz>          run the cores at this frequency, e.g. 600 or 1500.
+ *                        Left alone, the firmware drops them to 600 MHz
+ *                        about a minute after boot.
  *   reboot               reset the board through the watchdog
  *   shutdown             the same, but the firmware then stops instead of
  *                        booting: safe to unplug (red LED on, green off)
@@ -22,6 +25,7 @@
  */
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -53,6 +57,10 @@
 #define TAG_GET_MAC         0x00010003
 #define TAG_GET_TEMP        0x00030006
 #define TAG_GET_CLOCK_RATE  0x00030002
+#define TAG_GET_CLOCK_MEASURED 0x00030047
+#define TAG_GET_THROTTLED   0x00030046
+#define TAG_SET_CLOCK_RATE  0x00038002
+#define CLOCK_ARM           3
 #define CLOCK_EMMC2         12          /* the SD card controller's input clock */
 #define TAG_SET_GPIO_STATE  0x00038041
 #define TAG_GET_GPIO_CONFIG 0x00030043
@@ -200,6 +208,13 @@ static int command(char *line)
         reboot(line[0] == 's');
         return 0;
     }
+    if (!strncmp(line, "clock ", 6)) {
+        long mhz = strtol(line + 6, 0, 10);
+        uint32_t v[3] = { CLOCK_ARM, (uint32_t)mhz * 1000000u, 0 };    /* 0: turbo voltage allowed */
+        if (mhz < 100 || mhz > 2200)
+            return -EINVAL;
+        return property(TAG_SET_CLOCK_RATE, v, 3) ? -EIO : 0;
+    }
     if (!strncmp(line, "led ", 4)) {
         char *which = line + 4, *state = strchr(which, ' ');
         if (!state)
@@ -224,10 +239,16 @@ static unsigned describe(char *out, size_t size)
     property(TAG_GET_MAC, mac, 2);
     property(TAG_GET_TEMP, temp, 2);
     property(TAG_GET_CLOCK_RATE, clk, 2);
+    uint32_t arm[2] = { CLOCK_ARM, 0 }, armm[2] = { CLOCK_ARM, 0 }, thr[1] = { 0 };
+    property(TAG_GET_CLOCK_RATE, arm, 2);           /* what the firmware runs the cores at */
+    property(TAG_GET_CLOCK_MEASURED, armm, 2);
+    property(TAG_GET_THROTTLED, thr, 1);
     return (unsigned)snprintf(out, size,
-                              "revision %x, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u.%u C, emmc2 %u Hz\n",
+                              "revision %x, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u.%u C, emmc2 %u Hz, "
+                              "cores %u MHz (measured %u), throttled %x\n",
                               rev[0], m[0], m[1], m[2], m[3], m[4], m[5],
-                              temp[1] / 1000, (temp[1] % 1000) / 100, clk[1]);
+                              temp[1] / 1000, (temp[1] % 1000) / 100, clk[1], arm[1] / 1000000, armm[1] / 1000000,
+                              thr[0]);
 }
 
 int main(void)
@@ -282,7 +303,7 @@ int main(void)
             unsigned n = random_bytes(bytes, msg.rd.nbytes < sizeof(bytes) ? msg.rd.nbytes : sizeof(bytes));
             MsgReply(rcvid, n, bytes, n);
         } else if (msg.type == _IO_READ) {
-            char line[96];
+            char line[160];
             unsigned n = *done ? 0 : describe(line, sizeof(line));
             if (n > msg.rd.nbytes)
                 n = msg.rd.nbytes;

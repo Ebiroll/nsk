@@ -1,7 +1,7 @@
 /*
  * Kernel heap: first-fit allocator over the region the linker script
  * reserves after the image. Used for thread stacks and FP contexts.
- * Callers run with interrupts masked (inside the kernel), so no locking.
+ * Callers hold the big kernel lock.
  */
 #include "kernel.h"
 

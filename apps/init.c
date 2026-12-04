@@ -147,6 +147,59 @@ static void test_preemption(void)
     result("preemption over FIFO hog", wake_avg_ns < 1000000ULL, d);
 }
 
+/* A pinned FIFO thread masks its local timer while a higher-priority
+ * receiver sleeps on the same core. Only an interrupt can preempt the loop. */
+static int ipi_chid;
+static unsigned ipi_cpu, hog_started, receiver_ran, hog_finished;
+
+static void *ipi_receiver(void *arg)
+{
+    (void)arg;
+    nsk_runmask(1u << ipi_cpu);
+    struct _pulse pulse;
+    if (!MsgReceive(ipi_chid, &pulse, sizeof(pulse), 0) && pulse.code == 1)
+        __atomic_store_n(&receiver_ran, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void *ipi_hog(void *arg)
+{
+    (void)arg;
+    nsk_runmask(1u << ipi_cpu);
+    uint64_t ctl;
+    __asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
+    __asm__ volatile("msr cntp_ctl_el0, %0; isb" :: "r"(ctl | 2));
+    uint64_t end = timer_ns() + 250000000;
+    __atomic_store_n(&hog_started, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&receiver_ran, __ATOMIC_ACQUIRE) && timer_ns() < end)
+        ;
+    unsigned preempted = __atomic_load_n(&receiver_ran, __ATOMIC_ACQUIRE);
+    __asm__ volatile("msr cntp_ctl_el0, %0; isb" :: "r"(ctl));
+    __atomic_store_n(&hog_finished, preempted ? 1 : 2, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void test_ipi(void)
+{
+    /* init is pinned to CPU 0. Higher-priority children first inherit that
+     * mask and move themselves to the peer before init resumes. */
+    if (!(online_cpus & ~1u)) return;
+    ipi_cpu = __builtin_ctz(online_cpus & ~1u);
+    ipi_chid = ChannelCreate(0);
+    int coid = ConnectAttach(0, 0, ipi_chid, 0, 0);
+    nsk_spawn(ipi_receiver, 0, 60, SCHED_FIFO, "ipi-receiver", 0, 0, 0);
+    nsk_spawn(ipi_hog, 0, 50, SCHED_FIFO, "ipi-hog", 0, 0, 0);
+    uint64_t end = ClockTime() + 500000000;
+    while (!__atomic_load_n(&hog_started, __ATOMIC_ACQUIRE) && ClockTime() < end)
+        delay(1);
+    MsgSendPulse(coid, 60, 1, 0);
+    while (!__atomic_load_n(&hog_finished, __ATOMIC_ACQUIRE) && ClockTime() < end)
+        delay(1);
+    ChannelDestroy(ipi_chid);
+    result("reschedule IPI", __atomic_load_n(&hog_finished, __ATOMIC_ACQUIRE) == 1,
+           "pinned receiver preempted a remote FIFO loop with its timer masked");
+}
+
 /* ---- stacks: size from the attributes, and a caller-supplied stack -------- */
 
 #define BIG_STACK   (256 * 1024)
@@ -164,7 +217,7 @@ static void *big_stack_thread(void *arg)
     for (size_t i = 0; i < sizeof(buf); i += 1024)
         ok &= buf[i] == (uint8_t)(i >> 10);
     big_ok = ok;
-    stack_done++;
+    __atomic_fetch_add(&stack_done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -175,7 +228,7 @@ static void *own_stack_thread(void *arg)
     uint8_t *p = (uint8_t *)&local;
     own_ok = p >= own_stack && p < own_stack + sizeof(own_stack) &&
              __tls()->__stackaddr == own_stack;
-    stack_done++;
+    __atomic_fetch_add(&stack_done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -185,7 +238,7 @@ static void test_stacks(void)
     int t2 = nsk_spawn(own_stack_thread, 0, 12, SCHED_RR, "own-stack", 0,
                        sizeof(own_stack), own_stack);
     int t3 = nsk_spawn(own_stack_thread, 0, 12, SCHED_RR, "bad", 0, 100, 0);   /* too small */
-    while (stack_done < 2)
+    while (__atomic_load_n(&stack_done, __ATOMIC_ACQUIRE) < 2)
         delay(5);
     char d[64];
     ksnprintf(d, sizeof(d), "256K stack %s, own stack %s, 100-byte stack: %d",
@@ -211,7 +264,7 @@ static void *tls_thread(void *arg)
         ok &= tls_init == 100 + idx && tls_zero == 200 + idx && errno == 300 + idx;
     }
     tls_ok[idx] = ok;
-    tls_done++;
+    __atomic_fetch_add(&tls_done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -220,7 +273,7 @@ static void test_tls(void)
     tls_init = 7;                           /* init's own copy; must not leak */
     nsk_spawn(tls_thread, (void *)0, 12, SCHED_RR, "tls-a", 0, 0, 0);
     nsk_spawn(tls_thread, (void *)1, 12, SCHED_RR, "tls-b", 0, 0, 0);
-    while (tls_done < 2)
+    while (__atomic_load_n(&tls_done, __ATOMIC_ACQUIRE) < 2)
         delay(5);
     char d[64];
     ksnprintf(d, sizeof(d), "__thread, errno, __tls()->__tid: %s",
@@ -243,7 +296,7 @@ static void *fp_thread(void *arg)
     for (int i = 0; i < FP_ROUNDS; i++)
         good += fp_work(seed, FP_N) == want;
     fp_good[idx] = good;
-    fp_done[idx] = 1;
+    __atomic_store_n(&fp_done[idx], 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -251,9 +304,10 @@ static void *gp_thread(void *arg)           /* integer-only work at the same pri
 {
     (void)arg;
     volatile uint64_t n = 0;
-    while (!fp_done[0] || !fp_done[1])
+    while (!__atomic_load_n(&fp_done[0], __ATOMIC_ACQUIRE) ||
+           !__atomic_load_n(&fp_done[1], __ATOMIC_ACQUIRE))
         n++;
-    gp_done = 1;
+    __atomic_store_n(&gp_done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -267,7 +321,9 @@ static void test_fp(void)
     delay(20);
     printf("  two FP threads and one general-registers-only thread at prio 6:\n");
     DebugThreads();
-    while (!fp_done[0] || !fp_done[1] || !gp_done)
+    while (!__atomic_load_n(&fp_done[0], __ATOMIC_ACQUIRE) ||
+           !__atomic_load_n(&fp_done[1], __ATOMIC_ACQUIRE) ||
+           !__atomic_load_n(&gp_done, __ATOMIC_ACQUIRE))
         delay(10);
     char d[64];
     ksnprintf(d, sizeof(d), "%d + %d of %d sums exact", fp_good[0], fp_good[1], 2 * FP_ROUNDS);
@@ -276,7 +332,7 @@ static void test_fp(void)
     /* A thread created without NSK_THREAD_FPU uses FP anyway. */
     nsk_spawn(fp_thread, (void *)2, 12, SCHED_RR, "fp-unflagged", 0, 0, 0);
     delay(FP_STRICT ? 50 : 10);
-    for (int i = 0; i < 200 && !fp_done[2] && !FP_STRICT; i++)
+    for (int i = 0; i < 200 && !__atomic_load_n(&fp_done[2], __ATOMIC_ACQUIRE) && !FP_STRICT; i++)
         delay(10);
 #if FP_STRICT
     result("FP in an unflagged thread", !fp_done[2], "strict build: thread killed, as it should be");
@@ -396,13 +452,20 @@ static int name_exists(const char *path)
  * devtest takes our message and exits without replying. ---------------------- */
 
 
+static size_t free_pages(void)
+{
+    struct nsk_sys_info info;
+    nsk_info(NSK_INFO_SYS, 0, &info);
+    return info.pages_free;
+}
+
 static void test_driver(void)
 {
     extern char __image_start[];
     struct sigevent ev;
     int pid, chid;
     char d[64];
-    size_t pages = page_free_count();
+    size_t pages = free_pages();
 
     int irq = gic_num_irqs() - 1;                   /* the last line: nothing uses it */
     /* arg0: the kernel's physical address (page aligned) with the irq in the low bits */
@@ -424,9 +487,9 @@ static void test_driver(void)
     InterruptDetach(id);
     ChannelDestroy(chid);
     ksnprintf(d, sizeof(d), "client got %ld, name %s, irq %d, pages %s", r, gone ? "LEFT" : "gone", id,
-              pages == page_free_count() ? "back" : "LEAKED");
+              pages == free_pages() ? "back" : "LEAKED");
     result("driver process cleanup", pid > 0 && seen == (1u | (1u << 1) | (1u << 2)) && coid > 0 &&
-           r == -ESRCH && !gone && id == irq && pages == page_free_count(), d);
+           r == -ESRCH && !gone && id == irq && pages == free_pages(), d);
 
     int unpriv = nsk_run("/proc/boot/devtest", 0, 0);       /* without privilege: exits at once */
     delay(10);
@@ -439,7 +502,7 @@ static void test_driver(void)
 static void test_process(void)
 {
     const unsigned good = (1u << 1) | (1u << 2);
-    size_t pages = page_free_count();
+    size_t pages = free_pages();
     int pid;
     char d[64];
 
@@ -451,9 +514,13 @@ static void test_process(void)
     ksnprintf(d, sizeof(d), "pid %d, own stacks and TLS, join", pid);
     result("threads in a process", pid > 0 && seen == good, d);
 
-    seen = run_and_watch("/proc/boot/utest", 400, &pid);
+    seen = run_until_result("/proc/boot/utest", 5000, &pid);    /* until it reports: its run time
+                                                                 depends on the machine's load */
     result("unit tests at EL0 (utest)", pid > 0 && seen == good,
            "C library, refused pointers, threads, sync objects");
+
+    seen = run_until_result("/proc/boot/smptest", 4000, &pid);
+    result("SMP at EL0", pid > 0 && seen == good, "affinity, parallel workers, migration, process stop and exit");
 
     result("network process (io-net)", name_exists("/dev/socket") && name_exists("/dev/ttyp0"),
            "lwIP up, /dev/socket registered, telnetd listening");
@@ -475,8 +542,8 @@ static void test_process(void)
     result("ELF loader rejects bad input", bad == -ENOEXEC && none == -ENOENT, d);
 
     ksnprintf(d, sizeof(d), "%lu pages free before and %lu after", (uint64_t)pages,
-              (uint64_t)page_free_count());
-    result("process memory returned", pages == page_free_count(), d);
+              (uint64_t)free_pages());
+    result("process memory returned", pages == free_pages(), d);
 }
 
 /* ---- image filesystem ---------------------------------------------------- */
@@ -581,14 +648,19 @@ void *init_main(void *arg)
 
     test_messages();
     test_pulse();
+    unsigned mask = nsk_runmask(1);      /* both contenders must share a CPU */
     test_round_robin();
     test_preemption();
+    test_ipi();
+    nsk_runmask(mask);
     test_stacks();
     test_tls();
     test_fp();
     test_ifs();
     test_protection();
+    mask = nsk_runmask(1);              /* FIFO, RR and inheritance fixtures share CPU 0 */
     unit_tests();
+    nsk_runmask(mask);
     test_process();
     test_driver();
     test_inheritance();

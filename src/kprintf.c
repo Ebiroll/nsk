@@ -8,21 +8,46 @@ struct out { char *buf; size_t n, pos; };
 static char klog[KLOG_SIZE];
 static uint64_t klog_total;             /* bytes ever logged; the newest is at total - 1 */
 
-void klog_add(const char *s, size_t n)
+static unsigned console_lock;
+
+static uint64_t console_acquire(void)
+{
+    uint64_t d = irq_save();
+    while (__atomic_exchange_n(&console_lock, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield");
+    return d;
+}
+
+static void console_release(uint64_t d)
+{
+    __atomic_store_n(&console_lock, 0, __ATOMIC_RELEASE);
+    irq_restore(d);
+}
+
+static void log_append(const char *s, size_t n)
 {
     while (n--)
         klog[klog_total++ % KLOG_SIZE] = *s++;
 }
 
+void klog_add(const char *s, size_t n)
+{
+    uint64_t d = console_acquire();
+    log_append(s, n);
+    console_release(d);
+}
+
 /* Up to len bytes from position *pos (clamped to what is still kept). */
 long klog_read(uint64_t *pos, char *buf, size_t len)
 {
+    uint64_t d = console_acquire();
     uint64_t oldest = klog_total > KLOG_SIZE ? klog_total - KLOG_SIZE : 0;
     size_t n = 0;
     if (*pos < oldest)
         *pos = oldest;
     while (n < len && *pos < klog_total)
         buf[n++] = klog[(*pos)++ % KLOG_SIZE];
+    console_release(d);
     return (long)n;
 }
 
@@ -33,7 +58,7 @@ static void emit(struct out *o, char c)
             o->buf[o->pos] = c;
     } else {
         uart_putc(c);
-        klog_add(&c, 1);
+        log_append(&c, 1);
     }
     o->pos++;
 }
@@ -109,9 +134,9 @@ static int format(struct out *o, const char *f, va_list ap)
 int kvprintf(const char *fmt, va_list ap)
 {
     struct out o = { 0, 0, 0 };
-    uint64_t d = irq_save();        /* keep lines from interleaving */
+    uint64_t d = console_acquire();
     int r = format(&o, fmt, ap);
-    irq_restore(d);
+    console_release(d);
     return r;
 }
 

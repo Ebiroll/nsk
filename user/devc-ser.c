@@ -104,10 +104,12 @@ int main(void)
         if (rcvid == 0) {                       /* pulse: the UART interrupted */
             if (msg.pulse.code != PULSE_RX)
                 continue;
+            /* Acknowledge before draining. An arrival after the last RXFE
+             * check must still assert the interrupt when the GIC unmasks it. */
+            uart[UART_ICR] = INT_RX | INT_RT;
             while (!(uart[UART_FR] & FR_RXFE))
                 tty_input(&tty, (char)uart[UART_DR]);       /* echoes and edits */
-            uart[UART_ICR] = INT_RX | INT_RT;   /* device quiet, */
-            InterruptUnmask(irq, id);           /* now the kernel may unmask */
+            InterruptUnmask(irq, id);
             if (reader && answer_reader(reader, reader_want))
                 reader = 0;
         } else if (rcvid < 0) {

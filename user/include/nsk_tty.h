@@ -5,10 +5,14 @@
  * terminal returns whole lines. (QNX does this in its io-char library.)
  *
  * With echo on, the driver shows what is typed and handles backspace,
- * Ctrl-U (erase the line) and Ctrl-C (drop the line). With echo off the
- * other end does its own editing and sends finished lines.
+ * Ctrl-U (erase the line) and Ctrl-C (drop the line), and the up and down
+ * arrows step through the last ten lines entered on that terminal. With
+ * echo off the other end does its own editing and sends finished lines.
  */
 #pragma once
+
+#define TTY_HISTORY     10          /* lines the up arrow can bring back */
+#define TTY_HIST_LEN    128
 
 struct tty {
     char        edit[256];          /* the line being typed */
@@ -17,6 +21,9 @@ struct tty {
     unsigned    ready_head, ready_count;
     int         echo;
     int         last_cr;            /* to swallow the LF or NUL after a CR */
+    int         esc;                /* inside an escape sequence: 1 after ESC, 2 after ESC [ */
+    char        hist[TTY_HISTORY][TTY_HIST_LEN];   /* the last lines entered, oldest first */
+    int         hist_count, hist_pos;              /* pos: 0 = the new line, 1 = the latest, ... */
     void      (*out)(void *ctx, const char *s, unsigned n);    /* for the echo */
     void       *ctx;
 };

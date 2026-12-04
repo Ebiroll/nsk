@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/stat.h>
 #include "nskinfo.h"
 
 static void cat(const char *path)
@@ -92,8 +93,8 @@ static void ps(void)
 
 /* ---- top: a live view of the threads, in the manner of htop ------------------
  * Redrawn every second with ANSI escapes until Enter is pressed. The CPU
- * figures are what each thread used since the last redraw; "busy" is what
- * the idle thread did not use. It is part of the shell rather than a
+ * figures are what each thread used since the last redraw; a CPU's bar is
+ * what that CPU's idle thread did not use. It is part of the shell rather than a
  * program of its own because the terminal gives its input to one reader at
  * a time, and that is the shell. */
 
@@ -122,9 +123,9 @@ static void bar(const char *label, unsigned long used, unsigned long total, cons
 
 static void top(void)
 {
-    static struct nsk_thread_info now[64];
-    static uint64_t before[64];                 /* cpu_ms at the last redraw, by thread slot */
-    static int before_tid[64];
+    static struct nsk_thread_info now[128];
+    static uint64_t before[128];                 /* cpu_ms at the last redraw, by thread slot */
+    static int before_tid[128];
     struct nsk_sys_info sys;
     pthread_attr_t attr = { 0 };
     pthread_t waiter;
@@ -132,7 +133,7 @@ static void top(void)
     uint64_t t_last = 0, sw_last = 0;
 
     nsk_info(NSK_INFO_SYS, 0, &sys);
-    int slots = sys.max_threads < 64 ? sys.max_threads : 64;
+    int slots = sys.max_threads < 128 ? sys.max_threads : 128;
     memset(before_tid, 0, sizeof(before_tid));
     top_quit = 0;
     attr.__flags = PTHREAD_CREATE_DETACHED;
@@ -143,7 +144,7 @@ static void top(void)
     for (int round = 0; !top_quit; round++) {
         uint64_t t = ClockTime() / 1000000;     /* ms */
         unsigned long span = round ? (unsigned long)(t - t_last) : 0;
-        unsigned long pct[64], idle = 0, order[64];
+        unsigned long pct[128], order[128], idle[8] = { 0 };     /* idle: per CPU, by its idle thread */
         int n = 0;
 
         nsk_info(NSK_INFO_SYS, 0, &sys);
@@ -156,8 +157,8 @@ static void top(void)
             pct[n] = span ? (unsigned long)(used * 1000 / span) : 0;    /* tenths of a per cent */
             if (pct[n] > 1000)
                 pct[n] = 1000;
-            if (!strcmp(now[n].name, "idle") && !now[n].pid)
-                idle = pct[n];
+            if (!strcmp(now[n].name, "idle") && !now[n].pid && now[n].cpu < 8)
+                idle[now[n].cpu] = pct[n];              /* each CPU has its own, pinned to it */
             order[n] = (unsigned long)n;
             n++;
         }
@@ -168,32 +169,44 @@ static void top(void)
                 order[j - 1] = tmp;
             }
 
-        unsigned long busy = span ? 1000 - idle : 0;
         unsigned long used_pg = (unsigned long)(sys.pages_total - sys.pages_free);
         unsigned long heap_used = (unsigned long)(sys.heap_kb - sys.heap_free_kb);
         printf("\033[H  \033[1mNSK top\033[0m   up %lu:%02lu:%02lu   %d threads   %lu switches/s\033[K\n\033[K\n",
                (unsigned long)(t / 3600000), (unsigned long)(t / 60000 % 60), (unsigned long)(t / 1000 % 60),
                n, span ? (unsigned long)((sys.thread_switches - sw_last) * 1000 / span) : 0);
-        snprintf(text, sizeof(text), "%lu.%lu%%", busy / 10, busy % 10);
-        bar("CPU ", busy, 1000, text);
+        for (int c = 0; c < 8; c++) {           /* a bar per CPU: what its idle thread did not use */
+            char label[8];
+            if (!(sys.online_cpus & (1u << c)))
+                continue;
+            unsigned long busy = span ? 1000 - idle[c] : 0;
+            snprintf(label, sizeof(label), "CPU%d", c);
+            snprintf(text, sizeof(text), "%lu.%lu%%", busy / 10, busy % 10);
+            bar(label, busy, 1000, text);
+        }
         snprintf(text, sizeof(text), "%lu of %lu MiB for processes", used_pg / 256,
                  (unsigned long)sys.pages_total / 256);
         bar("Mem ", used_pg, (unsigned long)sys.pages_total, text);
         snprintf(text, sizeof(text), "%lu of %lu KiB kernel heap", heap_used, (unsigned long)sys.heap_kb);
         bar("Heap", heap_used, (unsigned long)sys.heap_kb, text);
-        printf("\033[K\n\033[7m  PID  TID  PRI POL  STATE      CPU%%    TIME   STACK  NAME            \033[0m\033[K\n");
-        for (int k = 0; k < n && k < 16; k++) {
+        printf("\033[K\n\033[7m  PID  TID  PRI POL  STATE     ON  CPU%%    TIME   STACK  NAME            \033[0m\033[K\n");
+        for (int k = 0, shown = 0; k < n && shown < 16; k++) {
             struct nsk_thread_info *th = &now[order[k]];
+            if (!strcmp(th->name, "idle") && !th->pid)
+                continue;                           /* the idle threads are the bars above */
+            shown++;
             char pid[8] = "  -";
             if (th->pid)
                 snprintf(pid, sizeof(pid), "%3d", th->pid);
-            printf("  %s %4d  %3d%c %-4s %-9s %s%3lu.%lu\033[0m %4lu:%02lu %5uK  %s\033[K\n", pid, th->tid,
+            /* ON: the CPU it runs on or last ran on; '=' if it is pinned to one CPU */
+            int pinned = th->runmask && !(th->runmask & (th->runmask - 1)) &&
+                         th->runmask != sys.online_cpus;
+            printf("  %s %4d  %3d%c %-4s %-9s %d%c %s%3lu.%lu\033[0m %4lu:%02lu %5uK  %s\033[K\n", pid, th->tid,
                    th->prio, th->prio != th->base_prio ? '*' : ' ', th->policy == SCHED_FIFO ? "FIFO" : "RR",
-                   nsk_state_name(th->state), pct[order[k]] >= 500 ? "\033[31m" : pct[order[k]] >= 50 ? "\033[33m" : "",
+                   nsk_state_name(th->state), th->cpu, pinned ? '=' : ' ', pct[order[k]] >= 500 ? "\033[31m" : pct[order[k]] >= 50 ? "\033[33m" : "",
                    pct[order[k]] / 10, pct[order[k]] % 10, (unsigned long)(th->cpu_ms / 60000),
                    (unsigned long)(th->cpu_ms / 1000 % 60), th->stack_kb, th->name);
         }
-        printf("\033[K\n  Enter: quit   (* = priority inherited from a client or a mutex waiter)\033[K\n\033[J");
+        printf("\033[K\n  Enter: quit   (* = inherited priority; ON = CPU, with = if pinned to it)\033[K\n\033[J");
 
         t_last = t;
         sw_last = sys.thread_switches;
@@ -487,6 +500,53 @@ static void dmesg(const char *path)
     }
 }
 
+/* free: memory, as the kernel accounts for it. */
+static void free_cmd(void)
+{
+    struct nsk_sys_info sys;
+    struct nsk_thread_info t;
+    int threads = 0, procs = 0, last = 0;
+    nsk_info(NSK_INFO_SYS, 0, &sys);
+    for (int i = 0; i < sys.max_threads; i++)
+        if (!nsk_info(NSK_INFO_THREAD, i, &t)) {
+            threads++;
+            if (t.pid && t.pid != last)             /* a process's threads sit together */
+                procs++, last = t.pid;
+        }
+    unsigned long total = (unsigned long)sys.pages_total * 4, free_kb = (unsigned long)sys.pages_free * 4;
+    printf("                    total        used        free\n");
+    printf("  processes   %8lu K  %8lu K  %8lu K   (4 KiB pages: programs, stacks, malloc, page tables)\n",
+           total, total - free_kb, free_kb);
+    printf("  kernel heap %8lu K  %8lu K  %8lu K   (kernel thread stacks, FP contexts)\n",
+           (unsigned long)sys.heap_kb, (unsigned long)(sys.heap_kb - sys.heap_free_kb),
+           (unsigned long)sys.heap_free_kb);
+    printf("  %d threads (of %d slots) in about %d processes\n", threads, sys.max_threads, procs);
+}
+
+/* Start a program: one of the image filesystem's directly, any other file
+ * (the SD card) by reading it and handing the kernel the image. */
+static int launch(const char *path, long a0, long a1, int flags)
+{
+    struct stat st;
+    if (!strncmp(path, "/proc/boot/", 11) || stat(path, &st) < 0 || !S_ISREG(st.st_mode))
+        return nsk_run_on(path, a0, a1, flags, 0);
+    if (st.st_size < 64 || st.st_size > (2 << 20))
+        return -ENOEXEC;
+    char *image = malloc((size_t)st.st_size);
+    int fd = open(path, O_RDONLY), pid = -ENOMEM;
+    long got = 0, n;
+    if (image && fd >= 0) {
+        while (got < st.st_size && (n = read(fd, image + got, (size_t)(st.st_size - got))) > 0)
+            got += n;
+        struct nsk_run_image r = { image, (size_t)got, path, a0, a1, flags };
+        pid = got == st.st_size ? nsk_run_image(&r) : -EIO;
+    }
+    if (fd >= 0)
+        close(fd);
+    free(image);
+    return pid;
+}
+
 /* slay <name or pid>: end a process. By name, every process of that name
  * except this shell itself. */
 static void slay(const char *arg)
@@ -526,7 +586,7 @@ static void board(const char *text)
         return;
     }
     if (write(fd, text, strlen(text)) < 0)
-        printf("board: '%s' refused (led green|red on|off, reboot, shutdown)\n", text);
+        printf("board: '%s' refused (led green|red on|off, clock <MHz>, reboot, shutdown)\n", text);
     close(fd);
 }
 
@@ -536,9 +596,11 @@ static void help(void)
         "commands:",
         "  ps                  threads (* = inherited priority, fp = has FP context), names",
         "  top                 the same, live: CPU and memory bars, busiest threads first",
+        "  free                memory: total, used, free",
         "  ls [dir]            list a directory, e.g. ls /proc/boot",
         "  cat <file>          print a file",
-        "  run <file> [a0 [a1]]  run a program, e.g. run /proc/boot/hello (runio: as a driver)",
+        "  run <file> [a0 [a1]]  run a program, e.g. run /proc/boot/hello or run /sd/myprog",
+        "                      (runio: with I/O privilege, as a driver)",
         "  debug <file> [port] run a program under a gdb server (port 2345): see its message",
         "  start board | sd    Pi 4: the LED/reboot server (/dev/board); the SD card (/sd)",
         "  cp <from> <to>, mv <from> <to>, rm <file>, mkdir <dir>, sum <file>   (writing: /sd only)",
@@ -552,6 +614,7 @@ static void help(void)
         "                      (a name without / is stored in /sd/log; cores are in /sd/core)",
         "  sync                write files held back to the card",
         "  led <green|red> <on|off>, reboot, shutdown      (boards with /dev/board)",
+        "  clock <MHz>         Pi 4: the cores' frequency, e.g. 1500 or 600; cat /dev/board shows it",
         "  send <text>         MsgSend text to the echo server",
         "  bench               1000 message round trips",
         "  spin <prio> <ms>    busy thread (above prio 20 it starves this shell for a while)",
@@ -594,7 +657,7 @@ static void run_line(char *line)
             *rest++ = 0;
             port = strtol(rest, 0, 0);
         }
-        int pid = nsk_run_on(arg, 0, 0, NSK_RUN_STOPPED, 0);
+        int pid = launch(arg, 0, 0, NSK_RUN_STOPPED);
         if (pid < 0)
             printf("debug: %s: cannot start (%d)\n", arg, pid);
         else if (nsk_run("/proc/boot/pdebug", pid, port) < 0) {
@@ -620,12 +683,14 @@ static void run_line(char *line)
             a0 = strtol(rest, &rest, 0);
             a1 = strtol(rest, 0, 0);
         }
-        int pid = nsk_run_on(arg, a0, a1, line[3] ? NSK_RUN_IO : 0, 0);    /* on our terminal */
+        int pid = launch(arg, a0, a1, line[3] ? NSK_RUN_IO : 0);           /* on our terminal */
         if (pid > 0)
             printf("started pid %d\n", pid);
         else
             printf("run: %s: %s (%d)\n", arg, pid == -ENOENT ? "not found" :
                    pid == -ENOEXEC ? "not an aarch64 ELF executable" : "failed", pid);
+    } else if (!strcmp(line, "free")) {
+        free_cmd();
     } else if (!strcmp(line, "dmesg")) {
         dmesg(arg);
     } else if (!strcmp(line, "sum") && *arg) {
@@ -668,6 +733,10 @@ static void run_line(char *line)
         printf(line[0] == 'r' ? "rebooting\n" : "shutting down: unplug when the green LED is off\n");
         usleep(100000);                             /* let the line out */
         board(line);
+    } else if (!strcmp(line, "clock") && *arg) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "clock %s", arg);
+        board(cmd);
     } else if (!strcmp(line, "led") && *arg) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "led %s", arg);
