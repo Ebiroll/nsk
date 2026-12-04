@@ -1,0 +1,409 @@
+/*
+ * neutrino.h -- the kernel-call API, modelled on QNX Neutrino's
+ * <sys/neutrino.h>. Names and argument order follow QNX so code written
+ * against this can later be built against real QNX headers and vice versa.
+ * Every call is an `svc #0` with the call number in x8, exactly as a user
+ * process will do once processes run at EL0.
+ *
+ * Struct layouts (_thread_attr, sched_param, _thread_local_storage) follow
+ * the QNX ones as closely as written from memory allows; check them against
+ * your SDP headers before relying on binary layout.
+ */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+/* Kernel call numbers (ours, not QNX's binary numbers) */
+enum {
+    __KER_THREAD_CREATE = 0,
+    __KER_THREAD_DESTROY,
+    __KER_SCHED_YIELD,
+    __KER_SCHED_SET,
+    __KER_NANOSLEEP,
+    __KER_CLOCK_TIME,
+    __KER_CHANNEL_CREATE,
+    __KER_CONNECT_ATTACH,
+    __KER_MSG_SEND,
+    __KER_MSG_RECEIVE,
+    __KER_MSG_REPLY,
+    __KER_MSG_SEND_PULSE,
+    __KER_INTERRUPT_ATTACH_EVENT,
+    __KER_INTERRUPT_UNMASK,
+    __KER_DEBUG_THREADS,
+    __KER_THREAD_SELF,
+    __KER_THREAD_NAME,
+    __KER_NSK_RUN,
+    __KER_THREAD_JOIN,
+    __KER_SCHED_GET,
+    __KER_SYNC_MUTEX_LOCK,
+    __KER_SYNC_MUTEX_UNLOCK,
+    __KER_SYNC_CONDVAR_WAIT,
+    __KER_SYNC_CONDVAR_SIGNAL,
+    __KER_SYNC_SEM_WAIT,
+    __KER_SYNC_SEM_POST,
+    __KER_CHANNEL_DESTROY,
+    __KER_CONNECT_DETACH,
+    __KER_INTERRUPT_DETACH,
+    __KER_MMAP_DEVICE,
+    __KER_PATH_ATTACH,
+    __KER_PATH_OPEN,
+    __KER_NSK_INFO,
+    __KER_NSK_STDIO,
+    __KER_MMAP_DMA,
+    __KER_MMAP_ANON,
+    __KER_MUNMAP,
+    __KER_NSK_KILL,
+    __KER_NSK_LOG,
+    __KER_NSK_DEBUG,
+    __KER_NCALLS
+};
+
+/* Scheduling policies, as in <sched.h> */
+#define SCHED_FIFO      1
+#define SCHED_RR        2
+
+/* Errors are returned as -errno, like the __r variants of QNX calls */
+#define EOK             0
+#define EPERM           1
+#define ENOENT          2
+#define ESRCH           3
+#define EIO             5
+#define ENOEXEC         8
+#define EBADF           9
+#define EAGAIN          11
+#define ENOMEM          12
+#define EFAULT          14
+#define EBUSY           16
+#define EEXIST          17
+#define ENOTDIR         20
+#define EISDIR          21
+#define EINVAL          22
+#define ENFILE          23
+#define ENOSPC          28
+#define ESPIPE          29
+#define ERANGE          34
+#define EROFS           30
+#define EDEADLK         45
+#define EPIPE           32
+#define ENOSYS          89
+/* network errors (QNX's numbers) */
+#define EOPNOTSUPP      103
+#define ENOTSOCK        238
+#define EMSGSIZE        240
+#define EADDRINUSE      248
+#define EADDRNOTAVAIL   249
+#define ENETUNREACH     251
+#define ECONNABORTED    253
+#define ECONNRESET      254
+#define ENOBUFS         255
+#define EISCONN         256
+#define ENOTCONN        257
+#define ETIMEDOUT       260
+#define ECONNREFUSED    261
+#define EHOSTUNREACH    264
+
+struct sched_param {
+    int32_t     sched_priority;     /* 1..255; 0 = inherit from the creator */
+    int32_t     sched_curpriority;
+    int32_t     __spare[8];
+};
+
+struct _thread_attr {               /* this is what pthread_attr_t is in QNX */
+    int         __flags;
+    size_t      __stacksize;        /* 0 = default (16 KiB) */
+    void       *__stackaddr;        /* lowest address of a caller-supplied stack, or NULL */
+    void      (*__exitfunc)(void *status);  /* where the thread function returns to */
+    int         __policy;           /* SCHED_FIFO / SCHED_RR; 0 = inherit */
+    struct sched_param __param;
+    unsigned    __guardsize;        /* ignored until the MMU is on */
+    unsigned    __prealloc;
+    int         __spare[2];
+};
+
+/* _thread_attr.__flags, as in QNX: nobody will join this thread, so the
+ * kernel forgets it the moment it ends. */
+#define PTHREAD_CREATE_DETACHED 0x1
+
+/* NSK extension flag for _thread_attr.__flags: give the thread a
+ * floating-point/SIMD context from the start. Without it the context is
+ * created on first use (or the thread is killed, if built FP_STRICT=1). */
+#define NSK_THREAD_FPU  0x40000000
+
+/* Per-thread data at the top of each stack. TPIDR_EL0 points at a 16-byte
+ * TCB whose first word points here; compiler `__thread` variables follow
+ * the TCB (aarch64 local-exec TLS model). */
+struct _thread_local_storage {
+    void      (*__exitfunc)(void *);
+    void       *__arg;
+    int        *__errptr;
+    int         __errval;
+    unsigned    __flags;
+    int         __pid;
+    int         __tid;
+    unsigned    __owner;
+    void       *__stackaddr;
+    unsigned    __reserved1;
+    unsigned    __numkeys;
+    void      **__keydata;
+    void       *__cleanup;
+    void       *__fpuemu_data;
+    void       *__reserved2[2];
+};
+
+static inline struct _thread_local_storage *__tls(void)
+{
+    void **tp;
+    __asm__("mrs %0, tpidr_el0" : "=r"(tp));
+    return (struct _thread_local_storage *)tp[0];
+}
+#define errno (*__tls()->__errptr)
+
+union sigval { int sival_int; void *sival_ptr; };
+
+#define SIGEV_PULSE     4
+struct sigevent {
+    int             sigev_notify;
+    int             sigev_coid;
+    short           sigev_priority;
+    short           sigev_code;
+    union sigval    sigev_value;
+};
+#define SIGEV_PULSE_INIT(e, coid, prio, code, val) do { \
+    (e)->sigev_notify = SIGEV_PULSE; (e)->sigev_coid = (coid); \
+    (e)->sigev_priority = (prio); (e)->sigev_code = (code); \
+    (e)->sigev_value.sival_int = (val); } while (0)
+
+struct _pulse {                 /* layout as in QNX <sys/neutrino.h> */
+    uint16_t        type;
+    uint16_t        subtype;
+    int8_t          code;
+    uint8_t         zero[3];
+    union sigval    value;
+    int32_t         scoid;
+};
+
+#define _PULSE_CODE_MINAVAIL 0
+/* Sent by the kernel to a server when a process that held a connection to
+ * its channel has ended; value.sival_int is the connection id. */
+#define _PULSE_CODE_DISCONNECT (-33)
+
+static inline long __kercall(long n, long a0, long a1, long a2, long a3, long a4)
+{
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                     : "memory");
+    return x0;
+}
+
+/* --- threads ------------------------------------------------------------ */
+static inline int ThreadCreate(int pid, void *(*func)(void *), void *arg,
+                               const struct _thread_attr *attr)
+{ (void)pid; return (int)__kercall(__KER_THREAD_CREATE, (long)func, (long)arg, (long)attr, 0, 0); }
+
+/* tid 0: the calling thread. tid -1: every thread of the calling process,
+ * which is how a process exits. `status` is handed to a ThreadJoin(). */
+__attribute__((noreturn))
+static inline void ThreadDestroy(int tid, int priority, void *status)
+{ __kercall(__KER_THREAD_DESTROY, tid, priority, (long)status, 0, 0); for (;;) ; }
+
+/* Wait for a thread of the same process to end and collect its status. */
+static inline int ThreadJoin(int tid, void **status)
+{ return (int)__kercall(__KER_THREAD_JOIN, tid, (long)status, 0, 0, 0); }
+
+static inline int gettid(void)
+{ return (int)__kercall(__KER_THREAD_SELF, 0, 0, 0, 0, 0); }
+
+/* QNX does this with ThreadCtl(_NTO_TCTL_NAME); tid 0 = calling thread */
+static inline int pthread_setname_np(int tid, const char *name)
+{ return (int)__kercall(__KER_THREAD_NAME, tid, (long)name, 0, 0, 0); }
+
+static inline int SchedYield(void)
+{ return (int)__kercall(__KER_SCHED_YIELD, 0, 0, 0, 0, 0); }
+
+static inline int SchedSet(int pid, int tid, int policy, int priority)
+{ (void)pid; return (int)__kercall(__KER_SCHED_SET, tid, policy, priority, 0, 0); }
+
+/* Returns the policy; *param gets the thread's own priority and, in
+ * sched_curpriority, the one it is running at (inherited or not). */
+static inline int SchedGet(int pid, int tid, struct sched_param *param)
+{ (void)pid; return (int)__kercall(__KER_SCHED_GET, tid, (long)param, 0, 0, 0); }
+
+/* --- time --------------------------------------------------------------- */
+static inline uint64_t ClockTime(void)          /* ns since boot */
+{ return (uint64_t)__kercall(__KER_CLOCK_TIME, 0, 0, 0, 0, 0); }
+
+static inline int nanosleep_ns(uint64_t ns)
+{ return (int)__kercall(__KER_NANOSLEEP, (long)ns, 0, 0, 0, 0); }
+
+static inline unsigned delay(unsigned ms)       /* QNX's delay() */
+{ nanosleep_ns((uint64_t)ms * 1000000ULL); return 0; }
+
+/* --- message passing ---------------------------------------------------- */
+static inline int ChannelCreate(unsigned flags)
+{ return (int)__kercall(__KER_CHANNEL_CREATE, flags, 0, 0, 0, 0); }
+
+static inline int ConnectAttach(uint32_t nd, int pid, int chid, unsigned index, int flags)
+{ (void)nd; (void)pid; (void)index; (void)flags;
+  return (int)__kercall(__KER_CONNECT_ATTACH, chid, 0, 0, 0, 0); }
+
+static inline long MsgSend(int coid, const void *smsg, size_t sbytes, void *rmsg, size_t rbytes)
+{ return __kercall(__KER_MSG_SEND, coid, (long)smsg, (long)sbytes, (long)rmsg, (long)rbytes); }
+
+/* Destroying a channel fails everyone blocked on it with -ESRCH and
+ * closes the connections to it. The kernel does this for all channels of
+ * a process that ends. */
+static inline int ChannelDestroy(int chid)
+{ return (int)__kercall(__KER_CHANNEL_DESTROY, chid, 0, 0, 0, 0); }
+
+static inline int ConnectDetach(int coid)
+{ return (int)__kercall(__KER_CONNECT_DETACH, coid, 0, 0, 0, 0); }
+
+/* Who sent a message, filled in by MsgReceive when `info` is not NULL.
+ * Fields as in QNX. A server tells its clients' opens apart by `coid`
+ * (connection ids are global in NSK, so it also serves as QNX's scoid). */
+struct _msg_info {
+    uint32_t    nd, srcnd;
+    int32_t     pid, tid;           /* the sender; pid 0 is a kernel thread */
+    int32_t     chid, scoid, coid;
+    int32_t     msglen;             /* bytes copied to the receiver */
+    int32_t     srcmsglen;          /* bytes the sender sent */
+    int32_t     dstmsglen;          /* size of the sender's reply buffer */
+    int16_t     priority;
+    int16_t     flags;
+    uint32_t    reserved;
+};
+
+/* Returns rcvid > 0 for a message, 0 for a pulse. */
+static inline int MsgReceive(int chid, void *msg, size_t bytes, struct _msg_info *info)
+{ return (int)__kercall(__KER_MSG_RECEIVE, chid, (long)msg, (long)bytes, (long)info, 0); }
+
+static inline int MsgReply(int rcvid, long status, const void *msg, size_t bytes)
+{ return (int)__kercall(__KER_MSG_REPLY, rcvid, status, (long)msg, (long)bytes, 0); }
+
+static inline int MsgError(int rcvid, int err)
+{ return MsgReply(rcvid, -err, 0, 0); }
+
+static inline int MsgSendPulse(int coid, int priority, int code, int value)
+{ return (int)__kercall(__KER_MSG_SEND_PULSE, coid, priority, code, value, 0); }
+
+/* --- interrupts ----------------------------------------------------------
+ * As in QNX: the kernel masks the interrupt, delivers the event, and the
+ * driver thread unmasks it once it has serviced the device. */
+/* NSK: the line is edge triggered (an MSI turned into an interrupt, as
+ * the Pi 5's RP1 sends them). Without it, level triggered. */
+#define NSK_INTR_FLAGS_EDGE 0x10000
+static inline int InterruptAttachEvent(int intr, const struct sigevent *event, unsigned flags)
+{ return (int)__kercall(__KER_INTERRUPT_ATTACH_EVENT, intr, (long)event, flags, 0, 0); }
+
+static inline int InterruptUnmask(int intr, int id)
+{ return (int)__kercall(__KER_INTERRUPT_UNMASK, intr, id, 0, 0, 0); }
+
+static inline int InterruptDetach(int id)
+{ return (int)__kercall(__KER_INTERRUPT_DETACH, id, 0, 0, 0, 0); }
+
+/* --- path manager -----------------------------------------------------------
+ * A server gives its channel a name; clients turn the name into a
+ * connection. In QNX these are resmgr_attach() and the connect message
+ * that open() sends to the process manager. */
+static inline int nsk_path_attach(const char *path, int chid)
+{ return (int)__kercall(__KER_PATH_ATTACH, (long)path, chid, 0, 0, 0); }
+
+static inline int nsk_path_open(const char *path)       /* returns a coid */
+{ return (int)__kercall(__KER_PATH_OPEN, (long)path, 0, 0, 0, 0); }
+
+/* --- debug -------------------------------------------------------------- */
+static inline void DebugThreads(void)
+{ __kercall(__KER_DEBUG_THREADS, 0, 0, 0, 0, 0); }
+
+/* --- NSK: start a program from the image filesystem as a new EL0 process.
+ * The program's _start receives arg0 and arg1. Returns the pid. (In QNX
+ * this is a message to the process manager, wrapped by spawn().) */
+static inline int nsk_run(const char *path, long arg0, long arg1)
+{ return (int)__kercall(__KER_NSK_RUN, (long)path, arg0, arg1, 0, 0); }
+
+/* The same, with I/O privilege: the process may map device memory and
+ * attach interrupts. Only kernel threads and privileged processes can
+ * give it. (QNX: root plus ThreadCtl(_NTO_TCTL_IO).) */
+#define NSK_RUN_IO      1
+static inline int nsk_run_io(const char *path, long arg0, long arg1)
+{ return (int)__kercall(__KER_NSK_RUN, (long)path, arg0, arg1, NSK_RUN_IO, 0); }
+
+/* The general form. `stdio` names the device the program's descriptors 0,
+ * 1 and 2 are opened on, e.g. "/dev/ser1"; NULL means the same as the
+ * caller's. */
+static inline int nsk_run_on(const char *path, long arg0, long arg1, int flags, const char *stdio)
+{ return (int)__kercall(__KER_NSK_RUN, (long)path, arg0, arg1, flags, (long)stdio); }
+
+/* End process `pid` and everything it holds, as a fault in it would. This
+ * is what the shell's slay uses. (QNX: SignalKill() with SIGTERM/SIGKILL;
+ * NSK has no signals, so there is nothing for the process to catch.) */
+static inline int nsk_kill(int pid)
+{ return (int)__kercall(__KER_NSK_KILL, pid, 0, 0, 0, 0); }
+
+/* --- NSK: the system log. Everything the kernel prints, and what the serial
+ * driver adds with nsk_log_add (all console output), is kept in a ring
+ * buffer. nsk_log_read copies up to `len` bytes starting at position *pos
+ * (0 = the oldest kept) and moves *pos on; it returns 0 at the end. */
+static inline long nsk_log_read(uint64_t *pos, char *buf, size_t len)
+{ return __kercall(__KER_NSK_LOG, 0, (long)pos, (long)buf, (long)len, 0); }
+static inline long nsk_log_add(const char *buf, size_t len)
+{ return __kercall(__KER_NSK_LOG, 1, 0, (long)buf, (long)len, 0); }
+
+/* --- NSK: debugging another process (what a gdb server and a dumper need;
+ * QNX offers this through /proc/<pid>/as and devctl). A stopped process
+ * runs none of its threads. The debugger is told of stops by a pulse on
+ * the connection it gave: code NSK_PULSE_STOPPED or NSK_PULSE_EXITED,
+ * value = pid. */
+#define NSK_RUN_STOPPED     2           /* nsk_run_on flag: stopped before its first instruction */
+#define NSK_PULSE_STOPPED   20
+#define NSK_PULSE_EXITED    21
+enum {
+    NSK_DBG_ATTACH,     /* a = coid for the pulses. pid 0: for every process that faults
+                           and has no debugger of its own (the dumper) */
+    NSK_DBG_STOP,
+    NSK_DBG_CONT,       /* a = tid to single-step, or 0 */
+    NSK_DBG_STATUS,     /* a = struct nsk_dbg_status * */
+    NSK_DBG_GETREGS,    /* a = tid, b = struct nsk_dbg_regs * */
+    NSK_DBG_SETREGS,
+    NSK_DBG_READ,       /* a = address, b = buffer, c = bytes (at most 1024) */
+    NSK_DBG_WRITE,      /* also into read-only pages: breakpoints */
+    NSK_DBG_NEXTPAGE,   /* a = address, b = uint64_t *: the next mapped page at or after it */
+};
+struct nsk_dbg_status {
+    int         stopped;
+    int         tid;                    /* the thread that caused the stop, or 0 */
+    int         signal;                 /* as gdb names them: 5 trap, 11 segv, 4 ill, 7 bus, 2 int */
+    int         nthreads;
+    uint64_t    addr;                   /* fault address, or pc for a trap */
+    char        name[16];
+};
+struct nsk_dbg_regs {
+    uint64_t    x[31], sp, pc, pstate;
+};
+static inline long nsk_debug(int op, int pid, long a, long b, long c)
+{ return __kercall(__KER_NSK_DEBUG, op, pid, a, b, c); }
+
+/* The stdio device this process was started on. */
+static inline int nsk_stdio_path(char *buf, size_t len)
+{ return (int)__kercall(__KER_NSK_STDIO, (long)buf, (long)len, 0, 0, 0); }
+
+/* --- NSK convenience: create a named thread in one call ------------------ */
+static inline int nsk_spawn(void *(*fn)(void *), void *arg, int prio, int policy,
+                            const char *name, int flags, size_t stacksize, void *stackaddr)
+{
+    struct _thread_attr a = { 0 };
+    a.__flags = flags;
+    a.__stacksize = stacksize;
+    a.__stackaddr = stackaddr;
+    a.__policy = policy;
+    a.__param.sched_priority = prio;
+    /* the name rides along in x3 so the thread is named before it first runs */
+    return (int)__kercall(__KER_THREAD_CREATE, (long)fn, (long)arg, (long)&a, (long)name, 0);
+}

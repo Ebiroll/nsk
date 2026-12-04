@@ -1,0 +1,5 @@
+TweetNaCl 20140427, by Daniel J. Bernstein, Bernard van Gastel, Wesley
+Janssen, Tanja Lange, Peter Schwabe and Sjaak Smetsers. Public domain.
+From https://tweetnacl.cr.yp.to/, unchanged.
+
+NSK's sshd (user/ssh) uses its Curve25519, Ed25519, SHA-512 and Poly1305.

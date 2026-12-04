@@ -1,0 +1,1678 @@
+/*
+ * NSK microkernel core: threads, priority scheduler, synchronous message
+ * passing, pulses, interrupt events, and the kernel-call dispatcher.
+ *
+ * Scheduling follows QNX Neutrino rules:
+ *  - 256 priorities, the highest ready thread always runs (priority 0 = idle)
+ *  - a thread made ready goes to the tail of its priority's queue
+ *  - a preempted thread goes back to the head of its queue
+ *  - SCHED_RR threads go to the tail after RR_TICKS ticks; SCHED_FIFO never
+ *  - a server runs at the priority of the message (or pulse) it received
+ *
+ * Threads are either kernel threads (EL1t, in the kernel's address space,
+ * stack in the kernel heap with a guard page below it) or the thread of a
+ * process (EL0, in that process's lower-half address space). The kernel runs in EL1h on one kernel stack; it
+ * never blocks and never nests (interrupts stay masked inside it).
+ *
+ * What a context switch saves:
+ *  - always: x0-x30, SP_EL0, ELR, SPSR (struct thread.frame) and TPIDR_EL0
+ *  - FP/SIMD (q0-q31, FPCR, FPSR): only when switching between two threads
+ *    that both own an FP context. While a general-registers-only thread
+ *    runs, FP access is trapped (CPACR_EL1.FPEN = 0) and the last FP
+ *    thread's registers simply stay in the CPU.
+ */
+#include "kernel.h"
+#include "nskinfo.h"
+
+struct thread *current;
+volatile uint64_t ticks;
+
+static struct thread threads[MAX_THREADS];
+static struct thread *rq_head[NPRIO], *rq_tail[NPRIO];
+static uint64_t rq_bits[NPRIO / 64];
+static struct thread *sleep_list;
+static struct channel channels[MAX_CHANNELS];
+static int connects[MAX_CONNECTS];          /* coid -> chid, 0 = free */
+static struct process *conn_owner[MAX_CONNECTS];    /* who attached it; NULL: a kernel thread */
+static struct sigevent irq_events[MAX_IRQS];
+static struct process *irq_owner[MAX_IRQS];
+static void release_process(struct process *p);
+static struct { char path[NAME_LEN]; int chid; } names[MAX_NAMES];      /* path manager */
+
+static struct thread *tp_thread;            /* whose TPIDR_EL0 is in the CPU */
+static struct thread *fp_owner;             /* whose FP registers are in the CPU */
+static int fp_on = -1;                      /* CPACR_EL1.FPEN state */
+static uint64_t fp_switches, ctx_switches;
+
+extern char __tdata_start[], __tdata_end[], __tbss_start[], __tbss_end[];
+
+#define ALIGN16(x) (((x) + 15) & ~(size_t)15)
+
+static const char *const state_names[] = {
+    "DEAD", "RUNNING", "READY", "SEND", "REPLY", "RECEIVE", "NANOSLEEP", "JOIN", "ZOMBIE", "MUTEX", "CONDVAR", "SEM",
+};
+
+/* ---------------------------------------------------------------- ready queue */
+
+static void rq_insert(struct thread *t, int at_head)
+{
+    int p = t->prio;
+    t->rq_next = t->rq_prev = 0;
+    if (!rq_head[p]) {
+        rq_head[p] = rq_tail[p] = t;
+    } else if (at_head) {
+        t->rq_next = rq_head[p];
+        rq_head[p]->rq_prev = t;
+        rq_head[p] = t;
+    } else {
+        t->rq_prev = rq_tail[p];
+        rq_tail[p]->rq_next = t;
+        rq_tail[p] = t;
+    }
+    rq_bits[p / 64] |= 1ULL << (p % 64);
+}
+
+static void rq_remove(struct thread *t)
+{
+    int p = t->prio;
+    if (t->rq_prev) t->rq_prev->rq_next = t->rq_next; else rq_head[p] = t->rq_next;
+    if (t->rq_next) t->rq_next->rq_prev = t->rq_prev; else rq_tail[p] = t->rq_prev;
+    t->rq_next = t->rq_prev = 0;
+    if (!rq_head[p])
+        rq_bits[p / 64] &= ~(1ULL << (p % 64));
+}
+
+static int rq_top(void)
+{
+    for (int i = NPRIO / 64 - 1; i >= 0; i--)
+        if (rq_bits[i])
+            return i * 64 + 63 - __builtin_clzll(rq_bits[i]);
+    return -1;
+}
+
+static void make_ready(struct thread *t)
+{
+    if (t->proc && t->proc->stopped) {          /* a debugger holds its process */
+        t->state = STATE_STOPPED;
+        return;
+    }
+    t->state = STATE_READY;
+    rq_insert(t, 0);
+}
+
+static void set_prio(struct thread *t, int prio)
+{
+    if (t->prio == prio)
+        return;
+    if (t->state == STATE_READY) {
+        rq_remove(t);
+        t->prio = (uint8_t)prio;
+        rq_insert(t, 0);
+    } else {
+        t->prio = (uint8_t)prio;
+    }
+}
+
+static struct thread *sync_list;         /* threads waiting on sync objects, by priority */
+
+/* Effective priority: the thread's running priority, raised to that of the
+ * highest thread waiting for a mutex it holds (priority inheritance). */
+static void update_prio(struct thread *t)
+{
+    int p = t->run_prio;
+    for (struct thread *w = sync_list; w; w = w->wnext)
+        if (w->state == STATE_MUTEX && w->sync_owner == t && w->prio > p)
+            p = w->prio;
+    set_prio(t, p);
+}
+
+/* Pick who runs next. Called on the way out of every exception. */
+static void reschedule(void)
+{
+    struct thread *c = current;
+    int top = rq_top();
+
+    if (c && c->state == STATE_RUNNING) {
+        if (top < c->prio || (top == c->prio && !c->yield)) {
+            c->yield = 0;                       /* nobody to yield to */
+            if (c->slice <= 0)
+                c->slice = RR_TICKS;
+            return;                             /* keep running */
+        }
+        c->state = STATE_READY;
+        rq_insert(c, !c->yield);                /* preempted: head; yielded: tail */
+        c->yield = 0;
+        top = rq_top();
+    }
+    struct thread *n = rq_head[top];            /* idle guarantees top >= 0 */
+    rq_remove(n);
+    n->state = STATE_RUNNING;
+    if (n->slice <= 0)
+        n->slice = RR_TICKS;
+    current = n;
+}
+
+/* ---------------------------------------------------------------- per-thread CPU state */
+
+static void set_fp(int on)
+{
+    if (on == fp_on)
+        return;
+    uint64_t v = on ? (3UL << 20) : 0;          /* CPACR_EL1.FPEN */
+    __asm__ volatile("msr cpacr_el1, %0; isb" :: "r"(v));
+    fp_on = on;
+}
+
+/* Load the TLS pointer and FP state of `current` into the CPU. */
+static void arch_switch(void)
+{
+    struct thread *n = current;
+
+    mmu_user_switch(n->proc);                   /* lower half: the process's, or empty */
+    if (tp_thread != n) {
+        if (tp_thread)
+            __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp_thread->tpidr));
+        __asm__ volatile("msr tpidr_el0, %0" :: "r"(n->tpidr));
+        tp_thread = n;
+        ctx_switches++;
+    }
+    if (!n->fp) {
+        set_fp(0);                              /* FP use now traps */
+        return;
+    }
+    set_fp(1);
+    if (fp_owner != n) {
+        if (fp_owner)
+            fp_save(fp_owner->fp);
+        fp_restore(n->fp);
+        fp_owner = n;
+        fp_switches++;
+    }
+}
+
+/* ---------------------------------------------------------------- threads */
+
+static void thread_trampoline_exit(void *status)
+{
+    ThreadDestroy(0, -1, status);
+}
+
+static void set_name(struct thread *t, const char *name)
+{
+    size_t i = 0;
+    for (; name && name[i] && i < THREAD_NAME_LEN - 1; i++)
+        t->name[i] = name[i];
+    t->name[i] = 0;
+}
+
+int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at,
+                   int def_prio, int def_policy, const char *name)
+{
+    int prio = at && at->__param.sched_priority ? at->__param.sched_priority : def_prio;
+    int policy = at && at->__policy ? at->__policy : def_policy;
+    size_t ssize = at && at->__stacksize ? at->__stacksize : DEFAULT_STACK;
+    uint8_t *base = at ? at->__stackaddr : 0;
+    int flags = at ? at->__flags : 0;
+
+    if (prio < 0 || prio >= NPRIO || (policy != SCHED_FIFO && policy != SCHED_RR))
+        return -EINVAL;
+    ssize &= ~(size_t)15;
+    if (ssize < MIN_STACK || ((uintptr_t)base & 15))
+        return -EINVAL;
+
+    struct thread *t = 0;
+    for (int i = 0; i < MAX_THREADS && !t; i++)
+        if (threads[i].state == STATE_DEAD)
+            t = &threads[i];
+    if (!t)
+        return -EAGAIN;
+    int tid = (int)(t - threads) + 1;
+
+    int owned = !base;
+    uint8_t *raw = 0, *guard = 0;
+    if (owned) {
+        /* page-aligned stack with an unmapped guard page below it */
+        if (!(raw = kmalloc(ssize + 2 * PAGE_SIZE)))
+            return -ENOMEM;
+        guard = (uint8_t *)(((uintptr_t)raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+        base = guard + PAGE_SIZE;
+    }
+    struct fpctx *fp = 0;
+    if (flags & NSK_THREAD_FPU) {
+        if (!(fp = kmalloc(sizeof(*fp)))) {
+            kfree(raw);
+            return -ENOMEM;
+        }
+        memset(fp, 0, sizeof(*fp));
+    }
+
+    /* Top of the stack, downwards:
+     *   struct _thread_local_storage
+     *   __thread variables (.tdata copy, .tbss zeroed)
+     *   16-byte TCB  <- TPIDR_EL0, and the initial stack pointer
+     */
+    size_t tls_image = (size_t)(__tbss_end - __tdata_start);
+    uint8_t *top = base + ssize;
+    struct _thread_local_storage *tls =
+        (struct _thread_local_storage *)(top - ALIGN16(sizeof(*tls)));
+    uint8_t *tp = (uint8_t *)tls - ALIGN16(16 + tls_image);
+    memset(tp, 0, (size_t)(top - tp));
+    memcpy(tp + 16, __tdata_start, (size_t)(__tdata_end - __tdata_start));
+    ((void **)tp)[0] = tls;
+    tls->__exitfunc = at ? at->__exitfunc : 0;
+    tls->__arg = arg;
+    tls->__errptr = &tls->__errval;
+    tls->__pid = 1;
+    tls->__tid = tid;
+    tls->__stackaddr = base;
+    *(uint64_t *)base = STACK_MAGIC;
+    if (guard)
+        mmu_guard(guard, 1);
+
+    memset(t, 0, sizeof(*t));
+    struct frame *f = &t->frame;
+    f->x[0] = (uint64_t)arg;
+    /* returning from fn lands here with the return value in x0 */
+    f->x[30] = (uint64_t)(tls->__exitfunc ? tls->__exitfunc : thread_trampoline_exit);
+    f->sp_el0 = (uint64_t)tp;                   /* the thread's own stack */
+    f->elr = (uint64_t)fn;
+    f->spsr = 0x4;                              /* EL1t: EL1 on SP_EL0, interrupts enabled */
+
+    t->ctx = f;
+    t->tid = tid;
+    t->prio = t->base_prio = t->run_prio = (uint8_t)prio;
+    t->policy = (uint8_t)policy;
+    t->stack_base = base;
+    t->stack_size = ssize;
+    t->stack_owned = owned;
+    t->stack_raw = raw;
+    t->guard = guard;
+    t->tpidr = (uint64_t)tp;
+    t->fp = fp;
+    set_name(t, name ? name : "thread");
+    make_ready(t);
+    return tid;
+}
+
+/* A thread at EL0 in process p. Its stack and TLS live in the process and
+ * are set up by proc_thread_create(). */
+int uthread_create(struct process *p, const struct uthread_args *a)
+{
+    struct thread *t = 0;
+    for (int i = 0; i < MAX_THREADS && !t; i++)
+        if (threads[i].state == STATE_DEAD)
+            t = &threads[i];
+    if (!t)
+        return -EAGAIN;
+    struct fpctx *fp = 0;
+    if (a->fpu) {
+        if (!(fp = kmalloc(sizeof(*fp))))
+            return -ENOMEM;
+        memset(fp, 0, sizeof(*fp));
+    }
+    memset(t, 0, sizeof(*t));
+    t->fp = fp;
+    t->frame.x[0] = (uint64_t)a->arg0;
+    t->frame.x[1] = (uint64_t)a->arg1;
+    t->frame.x[30] = a->lr;                     /* where the thread function returns to */
+    t->frame.sp_el0 = a->sp;
+    t->frame.elr = a->entry;
+    t->frame.spsr = 0x0;                        /* EL0t, interrupts enabled */
+    t->ctx = &t->frame;
+    t->tid = (int)(t - threads) + 1;
+    t->prio = t->base_prio = t->run_prio = (uint8_t)a->prio;
+    t->policy = (uint8_t)a->policy;
+    t->proc = p;
+    t->tpidr = a->tp;
+    t->ustack = a->stack;
+    t->ustack_size = a->stack_size;
+    t->uslot = a->slot;
+    t->detached = a->detached;
+    set_name(t, a->name);
+    p->nthreads++;
+    make_ready(t);
+    return t->tid;
+}
+
+static struct thread *thread_by_id(long tid)
+{
+    if (tid < 1 || tid > MAX_THREADS || threads[tid - 1].state == STATE_DEAD)
+        return 0;
+    return &threads[tid - 1];
+}
+
+static void unlink_from(struct thread **head, struct thread *t)
+{
+    for (; *head; head = &(*head)->wnext)
+        if (*head == t) { *head = t->wnext; return; }
+}
+
+static void thread_kill(struct thread *t)
+{
+    /* TODO: clients REPLY-blocked on a dying server stay blocked. */
+    if (t->state == STATE_READY)
+        rq_remove(t);
+    if (t->state == STATE_NANOSLEEP)
+        unlink_from(&sleep_list, t);
+    if ((t->state == STATE_SEND || t->state == STATE_RECEIVE) && t->chan) {
+        unlink_from(&t->chan->send_q, t);
+        unlink_from(&t->chan->recv_q, t);
+    }
+    if (t->state == STATE_JOIN && t->join_target)
+        unlink_from(&t->join_target->joiners, t);
+    if (t->state == STATE_MUTEX || t->state == STATE_CONDVAR || t->state == STATE_SEM) {
+        struct thread *owner = t->state == STATE_MUTEX ? t->sync_owner : 0;
+        unlink_from(&sync_list, t);
+        t->state = STATE_DEAD;
+        if (owner)
+            update_prio(owner);                 /* it no longer inherits from us */
+    }
+    t->state = STATE_DEAD;
+    for (struct thread *w = sync_list; w; w = w->wnext)
+        if (w->sync_owner == t)
+            w->sync_owner = 0;                  /* a mutex whose owner died stays locked */
+
+    int joined = t->joiners != 0;
+    while (t->joiners) {                        /* wake everyone waiting in ThreadJoin */
+        struct thread *j = t->joiners;
+        t->joiners = j->wnext;
+        if (j->join_status)
+            xcopy(j, j->join_status, 0, &t->exit_status, sizeof(void *));
+        j->join_target = 0;
+        j->ctx->x[0] = 0;
+        make_ready(j);
+    }
+
+    if (tp_thread == t) tp_thread = 0;
+    if (fp_owner == t) fp_owner = 0;
+    kfree(t->fp);
+    t->fp = 0;
+    if (t->proc) {                              /* frees the process with its last thread */
+        struct process *p = t->proc;
+        t->proc = 0;
+        if (!proc_thread_gone(p, t->ustack, t->ustack_size, t->uslot)) {
+            release_process(p);                 /* process gone: channels, interrupts, ... */
+        } else if (!joined && !t->detached) {
+            t->state = STATE_ZOMBIE;            /* keep the exit status for ThreadJoin */
+            t->zproc = p;
+        }
+    }
+    if (t->stack_owned) {                       /* the kernel has its own stack, so */
+        mmu_guard(t->guard, 0);                 /* this is safe even for `current` */
+        kfree(t->stack_raw);
+    }
+}
+
+/* ---- debugging: stopping a process, and who is told ---------------------- */
+
+static int dumper_coid, dumper_pid;     /* told of faults in processes without a debugger */
+static struct channel *chan_by_coid(long coid);
+static long pulse_send(struct channel *ch, int prio, int code, int value);
+
+static void debug_pulse(int coid, int code, int pid)
+{
+    struct channel *ch = coid ? chan_by_coid(coid) : 0;
+    if (ch)
+        pulse_send(ch, 15, code, pid);
+}
+
+static void proc_stop(struct process *p, int tid, int signal, uint64_t addr)
+{
+    p->stopped = 1;
+    p->stop_tid = tid;
+    p->stop_signal = signal;
+    p->stop_addr = addr;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        struct thread *t = &threads[i];
+        if (t->proc != p)
+            continue;
+        if (t->state == STATE_READY)
+            rq_remove(t);
+        if (t->state == STATE_READY || t->state == STATE_RUNNING)
+            t->state = STATE_STOPPED;           /* blocked threads stop when they wake */
+    }
+}
+
+static void proc_resume(struct process *p)
+{
+    p->stopped = 0;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (threads[i].proc == p && threads[i].state == STATE_STOPPED)
+            make_ready(&threads[i]);
+}
+
+/* End a whole process: what exit() and a fault in any of its threads do. */
+static void kill_process(struct process *p)
+{
+    if (p->debugger)
+        debug_pulse(p->debugger, NSK_PULSE_EXITED, p->pid);
+    p->debugger = 0;
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (threads[i].state != STATE_DEAD && threads[i].proc == p)
+            thread_kill(&threads[i]);
+}
+
+static long k_thread_join(long tid, void **status)
+{
+    struct thread *t = thread_by_id(tid);
+    if (!t || (t->state == STATE_ZOMBIE ? t->zproc : t->proc) != current->proc)
+        return -ESRCH;
+    if (t == current)
+        return -EDEADLK;
+    if (status && !user_ok(current, status, sizeof(*status), 1))
+        return -EFAULT;
+    if (t->state == STATE_ZOMBIE) {             /* already ended: collect and free the slot */
+        if (status)
+            xcopy(current, status, 0, &t->exit_status, sizeof(void *));
+        t->state = STATE_DEAD;
+        return 0;
+    }
+    current->join_target = t;
+    current->join_status = status;
+    current->wnext = t->joiners;
+    t->joiners = current;
+    current->state = STATE_JOIN;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- time */
+
+static void tick(void)
+{
+    ticks = timer_ticks();
+    timer_rearm();
+    if (current) {
+        current->cpu_ticks++;
+        if (current->policy == SCHED_RR && --current->slice <= 0) {
+            current->slice = 0;
+            current->yield = 1;                 /* timeslice used: to the tail */
+        }
+    }
+    while (sleep_list && sleep_list->wake_tick <= ticks) {
+        struct thread *t = sleep_list;
+        sleep_list = t->wnext;
+        t->ctx->x[0] = 0;
+        make_ready(t);
+    }
+}
+
+static long k_nanosleep(uint64_t ns)
+{
+    uint64_t t = (ns + 999999) / 1000000;       /* round up to ticks */
+    if (t == 0) t = 1;
+    /* Count from the tick we are in now, read from the counter: `ticks` is
+     * only as fresh as the last tick interrupt, which may have been held up. */
+    current->wake_tick = timer_ticks() + t;
+    struct thread **pp = &sleep_list;
+    while (*pp && (*pp)->wake_tick <= current->wake_tick)
+        pp = &(*pp)->wnext;
+    current->wnext = *pp;
+    *pp = current;
+    current->state = STATE_NANOSLEEP;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- messages */
+
+static struct channel *chan_by_id(long chid)
+{
+    if (chid < 1 || chid > MAX_CHANNELS || !channels[chid - 1].used)
+        return 0;
+    return &channels[chid - 1];
+}
+
+static struct channel *chan_by_coid(long coid)
+{
+    if (coid < 1 || coid > MAX_CONNECTS || !connects[coid - 1])
+        return 0;
+    return chan_by_id(connects[coid - 1]);
+}
+
+static long k_channel_create(void)
+{
+    for (int i = 0; i < MAX_CHANNELS; i++)
+        if (!channels[i].used) {
+            memset(&channels[i], 0, sizeof(channels[i]));
+            channels[i].used = 1;
+            channels[i].owner = current->proc;
+            return i + 1;
+        }
+    return -EAGAIN;
+}
+
+static long k_connect_attach(long chid)
+{
+    if (!chan_by_id(chid))
+        return -ESRCH;
+    for (int i = 0; i < MAX_CONNECTS; i++)
+        if (!connects[i]) {
+            connects[i] = (int)chid;
+            conn_owner[i] = current->proc;
+            return i + 1;
+        }
+    return -EAGAIN;
+}
+
+/* Take a channel away: everyone blocked on it gets -ESRCH, connections to
+ * it close, and its name disappears. */
+static void channel_destroy(struct channel *ch)
+{
+    int chid = (int)(ch - channels) + 1;
+    for (struct thread *t = ch->send_q, *n; t; t = n) {     /* clients not yet received */
+        n = t->wnext;
+        t->ctx->x[0] = (uint64_t)-ESRCH;
+        make_ready(t);
+    }
+    for (struct thread *t = ch->recv_q, *n; t; t = n) {     /* servers waiting on it */
+        n = t->wnext;
+        t->ctx->x[0] = (uint64_t)-ESRCH;
+        make_ready(t);
+    }
+    for (int i = 0; i < MAX_THREADS; i++)                   /* clients waiting for a reply */
+        if (threads[i].state == STATE_REPLY && threads[i].chan == ch) {
+            threads[i].ctx->x[0] = (uint64_t)-ESRCH;
+            make_ready(&threads[i]);
+        }
+    for (int i = 0; i < MAX_CONNECTS; i++)
+        if (connects[i] == chid)
+            connects[i] = 0;
+    for (int i = 0; i < MAX_NAMES; i++)
+        if (names[i].chid == chid)
+            names[i].chid = 0;
+    ch->used = 0;
+}
+
+static long k_channel_destroy(long chid)
+{
+    struct channel *ch = chan_by_id(chid);
+    if (!ch)
+        return -ESRCH;
+    if (ch->owner != current->proc)
+        return -EPERM;
+    channel_destroy(ch);
+    return 0;
+}
+
+static long k_connect_detach(long coid)
+{
+    if (coid < 1 || coid > MAX_CONNECTS || !connects[coid - 1])
+        return -ESRCH;
+    connects[coid - 1] = 0;
+    return 0;
+}
+
+/* ---- path manager: names for channels ----------------------------------------- */
+
+static long k_path_attach(const char *upath, long chid)
+{
+    char path[NAME_LEN];
+    struct channel *ch = chan_by_id(chid);
+    int len = copy_in_str(current, path, upath, sizeof(path));
+    if (len < 0)
+        return -EFAULT;
+    if (path[0] != '/' || len >= NAME_LEN - 1)
+        return -EINVAL;
+    if (!ch)
+        return -ESRCH;
+    if (ch->owner != current->proc)
+        return -EPERM;
+    int slot = -1;
+    for (int i = 0; i < MAX_NAMES; i++) {
+        if (names[i].chid && !strcmp(names[i].path, path))
+            return -EEXIST;
+        if (!names[i].chid && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return -EAGAIN;
+    memcpy(names[slot].path, path, (size_t)len + 1);
+    names[slot].chid = (int)chid;
+    return 0;
+}
+
+/* The server for a path is the one with the longest registered name that
+ * is the path itself or a directory above it. "/" catches everything
+ * else (the image filesystem). */
+static long k_path_open(const char *upath)
+{
+    char path[128];
+    int best = -1;
+    size_t best_len = 0;
+    if (copy_in_str(current, path, upath, sizeof(path)) < 0)
+        return -EFAULT;
+    for (int i = 0; i < MAX_NAMES; i++) {
+        size_t n = strlen(names[i].path);
+        if (!names[i].chid || strncmp(path, names[i].path, n))
+            continue;
+        if ((path[n] == 0 || path[n] == '/' || n == 1) && (best < 0 || n > best_len)) {
+            best = i;
+            best_len = n;
+        }
+    }
+    return best < 0 ? -ENOENT : k_connect_attach(names[best].chid);
+}
+
+/* ---- a look inside, for ps ---------------------------------------------------- */
+
+static struct thread *thread_of(struct process *p, int tid)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (threads[i].proc == p && threads[i].tid == tid && threads[i].state != STATE_DEAD &&
+            threads[i].state != STATE_ZOMBIE)
+            return &threads[i];
+    return 0;
+}
+
+/* The debugging calls: see include/neutrino.h. */
+static long k_debug(int op, int pid, long a, long b, long c)
+{
+    struct process *me = current->proc;
+    struct process *p = pid ? proc_by_pid(pid) : 0;
+
+    if (op == NSK_DBG_ATTACH && !pid) {
+        dumper_coid = (int)a;
+        dumper_pid = me ? me->pid : 0;
+        return 0;
+    }
+    if (!p || p == me)
+        return -ESRCH;
+
+    switch (op) {
+    case NSK_DBG_ATTACH:
+        p->debugger = (int)a;
+        return 0;
+    case NSK_DBG_STOP:
+        if (!p->stopped) {
+            proc_stop(p, 0, 2, 0);
+            debug_pulse(p->debugger, NSK_PULSE_STOPPED, p->pid);
+        }
+        return 0;
+    case NSK_DBG_CONT: {
+        struct thread *t = a ? thread_of(p, (int)a) : 0;
+        if (a && !t)
+            return -ESRCH;
+        if (t) {
+            t->step = 1;
+            t->frame.spsr |= 1UL << 21;         /* PSTATE.SS: one instruction, then the exception */
+        }
+        proc_resume(p);
+        return 0;
+    }
+    case NSK_DBG_STATUS: {
+        struct nsk_dbg_status st;
+        memset(&st, 0, sizeof(st));
+        st.stopped = p->stopped;
+        st.tid = p->stop_tid;
+        st.signal = p->stop_signal;
+        st.nthreads = p->nthreads;
+        st.addr = p->stop_addr;
+        memcpy(st.name, p->name, sizeof(st.name) < sizeof(p->name) ? sizeof(st.name) : sizeof(p->name));
+        return xcopy(current, (void *)a, 0, &st, sizeof(st));
+    }
+    case NSK_DBG_GETREGS:
+    case NSK_DBG_SETREGS: {
+        struct thread *t = thread_of(p, (int)a);
+        struct nsk_dbg_regs r;
+        if (!t)
+            return -ESRCH;
+        if (op == NSK_DBG_GETREGS) {
+            memcpy(r.x, t->frame.x, sizeof(r.x));
+            r.sp = t->frame.sp_el0;
+            r.pc = t->frame.elr;
+            r.pstate = t->frame.spsr;
+            return xcopy(current, (void *)b, 0, &r, sizeof(r));
+        }
+        if (xcopy(0, &r, current, (const void *)b, sizeof(r)))
+            return -EFAULT;
+        memcpy(t->frame.x, r.x, sizeof(r.x));
+        t->frame.sp_el0 = r.sp;
+        t->frame.elr = r.pc;
+        t->frame.spsr = (t->frame.spsr & ~0xf0000000UL) | (r.pstate & 0xf0000000UL);  /* flags only */
+        return 0;
+    }
+    case NSK_DBG_READ:
+        if ((unsigned long)c > 1024)
+            return -EINVAL;
+        return xcopy_p(me, (void *)b, p, (const void *)a, (size_t)c);
+    case NSK_DBG_WRITE: {
+        uint8_t tmp[256];
+        size_t n = (size_t)c;
+        if (n > sizeof(tmp))
+            return -EINVAL;
+        if (xcopy_p(0, tmp, me, (const void *)b, n))
+            return -EFAULT;
+        for (size_t done = 0; done < n; ) {     /* through the kernel's view: text is read-only */
+            uint64_t va = (uint64_t)a + done;
+            size_t chunk = PAGE_SIZE - (va & (PAGE_SIZE - 1));
+            uint8_t *kd = mmu_user_ptr(p, va, 0);
+            if (!kd)
+                return -EFAULT;
+            if (chunk > n - done)
+                chunk = n - done;
+            memcpy(kd, tmp + done, chunk);
+            mmu_sync_code(kd, chunk);
+            done += chunk;
+        }
+        mmu_flush_icache();
+        return 0;
+    }
+    case NSK_DBG_NEXTPAGE: {
+        uint64_t va = mmu_user_next(p, (uint64_t)a & ~(PAGE_SIZE - 1));
+        if (va == ~0UL || va >= USER_LIMIT)
+            return -ESRCH;
+        return xcopy(current, (void *)b, 0, &va, sizeof(va));
+    }
+    }
+    return -EINVAL;
+}
+
+static long k_info(long kind, long index, void *ubuf)
+{
+    union { struct nsk_thread_info t; struct nsk_name_info n; struct nsk_sys_info s; } u;
+    size_t size;
+    memset(&u, 0, sizeof(u));
+    if (kind == NSK_INFO_THREAD) {
+        if (index < 0 || index >= MAX_THREADS)
+            return -EINVAL;
+        struct thread *t = &threads[index];
+        if (t->state == STATE_DEAD)
+            return -ESRCH;
+        struct process *p = t->state == STATE_ZOMBIE ? t->zproc : t->proc;
+        u.t.tid = t->tid;
+        u.t.pid = p ? p->pid : 0;
+        u.t.prio = t->prio;
+        u.t.base_prio = t->base_prio;
+        u.t.policy = t->policy;
+        u.t.state = t->state;
+        u.t.stack_kb = (unsigned)((t->proc ? t->ustack_size : t->stack_size) / 1024);
+        u.t.has_fp = t->fp != 0;
+        u.t.cpu_ms = t->cpu_ticks * 1000 / TICK_HZ;
+        memcpy(u.t.name, t->name, sizeof(u.t.name));
+        size = sizeof(u.t);
+    } else if (kind == NSK_INFO_NAME) {
+        if (index < 0 || index >= MAX_NAMES)
+            return -EINVAL;
+        if (!names[index].chid)
+            return -ESRCH;
+        struct process *o = channels[names[index].chid - 1].owner;
+        memcpy(u.n.path, names[index].path, sizeof(u.n.path));
+        u.n.chid = names[index].chid;
+        u.n.pid = o ? o->pid : 0;
+        size = sizeof(u.n);
+    } else if (kind == NSK_INFO_SYS) {
+        u.s.thread_switches = ctx_switches;
+        u.s.fp_switches = fp_switches;
+        u.s.heap_free_kb = kheap_free() / 1024;
+        u.s.heap_kb = kheap_size() / 1024;
+        u.s.pages_free = page_free_count();
+        u.s.max_threads = MAX_THREADS;
+        u.s.max_names = MAX_NAMES;
+        u.s.pages_total = page_total_count();
+        size = sizeof(u.s);
+    } else {
+        return -EINVAL;
+    }
+    return xcopy(current, ubuf, 0, &u, size);
+}
+
+/* Copy a client's message into a server's receive buffer and wake the server. */
+static void deliver(struct thread *server, struct thread *client)
+{
+    size_t n = client->sbytes < server->rbuf_len ? client->sbytes : server->rbuf_len;
+    xcopy(server, server->rbuf, client, client->smsg, n);   /* both checked at call time */
+    if (server->rinfo) {
+        struct _msg_info mi = { 0 };
+        mi.pid = client->proc ? client->proc->pid : 0;
+        mi.tid = client->tid;
+        mi.chid = (int)(client->chan - channels) + 1;
+        mi.scoid = mi.coid = client->send_coid;
+        mi.msglen = (int32_t)n;
+        mi.srcmsglen = (int32_t)client->sbytes;
+        mi.dstmsglen = (int32_t)client->rbytes;
+        mi.priority = client->prio;
+        xcopy(server, server->rinfo, 0, &mi, sizeof(mi));
+    }
+    server->ctx->x[0] = (uint64_t)client->tid;  /* rcvid */
+    client->state = STATE_REPLY;
+    server->run_prio = client->prio;            /* server inherits client priority */
+    update_prio(server);
+}
+
+static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, size_t rbytes)
+{
+    struct channel *ch = chan_by_coid(coid);
+    if (!ch)
+        return -ESRCH;
+    struct thread *c = current;
+    if (!user_ok(c, smsg, sbytes, 0) || !user_ok(c, rmsg, rbytes, 1))
+        return -EFAULT;
+    c->chan = ch;
+    c->send_coid = (int)coid;
+    c->smsg = smsg; c->sbytes = sbytes;
+    c->rmsg = rmsg; c->rbytes = rbytes;
+
+    if (ch->recv_q) {
+        struct thread *s = ch->recv_q;
+        ch->recv_q = s->wnext;
+        deliver(s, c);
+        make_ready(s);
+    } else {
+        /* queue by priority, FIFO within a priority */
+        struct thread **pp = &ch->send_q;
+        while (*pp && (*pp)->prio >= c->prio)
+            pp = &(*pp)->wnext;
+        c->wnext = *pp;
+        *pp = c;
+        c->state = STATE_SEND;
+    }
+    return 0;   /* real value is written by MsgReply */
+}
+
+static void take_pulse(struct channel *ch, struct thread *s)
+{
+    struct _pulse *p = &ch->pulses[ch->p_head];
+    size_t n = sizeof(*p) < s->rbuf_len ? sizeof(*p) : s->rbuf_len;
+    xcopy(s, s->rbuf, 0, p, n);
+    s->ctx->x[0] = 0;
+    s->run_prio = ch->pulse_prio[ch->p_head];
+    update_prio(s);
+    ch->p_head = (ch->p_head + 1) % PULSE_QLEN;
+    ch->p_count--;
+}
+
+static long k_msg_receive(long chid, void *msg, size_t bytes, struct _msg_info *info)
+{
+    struct channel *ch = chan_by_id(chid);
+    if (!ch)
+        return -ESRCH;
+    struct thread *s = current;
+    if (!user_ok(s, msg, bytes, 1) || (info && !user_ok(s, info, sizeof(*info), 1)))
+        return -EFAULT;
+    s->rinfo = info;
+    s->rbuf = msg;
+    s->rbuf_len = bytes;
+    s->chan = ch;
+
+    if (ch->p_count) {
+        take_pulse(ch, s);
+        return 0;
+    }
+    if (ch->send_q) {
+        struct thread *c = ch->send_q;
+        ch->send_q = c->wnext;
+        deliver(s, c);
+        return c->tid;
+    }
+    struct thread **pp = &ch->recv_q;
+    while (*pp) pp = &(*pp)->wnext;
+    s->wnext = 0;
+    *pp = s;
+    s->state = STATE_RECEIVE;
+    return 0;
+}
+
+static long k_msg_reply(long rcvid, long status, const void *msg, size_t bytes)
+{
+    struct thread *c = thread_by_id(rcvid);
+    if (!c || c->state != STATE_REPLY || !c->chan || c->chan->owner != current->proc)
+        return -ESRCH;                      /* not a client of this process (any more) */
+    size_t n = bytes < c->rbytes ? bytes : c->rbytes;
+    if (msg && n && xcopy(c, c->rmsg, current, msg, n))
+        return -EFAULT;
+    c->ctx->x[0] = (uint64_t)status;
+    make_ready(c);
+    current->run_prio = current->base_prio;
+    update_prio(current);
+    return 0;
+}
+
+static long pulse_send(struct channel *ch, int prio, int code, int value)
+{
+    if (prio < 1) prio = 1;
+    if (prio >= NPRIO) prio = NPRIO - 1;
+    if (ch->p_count == PULSE_QLEN)
+        return -EAGAIN;
+    int slot = (ch->p_head + ch->p_count) % PULSE_QLEN;
+    struct _pulse *p = &ch->pulses[slot];
+    memset(p, 0, sizeof(*p));
+    p->code = (int8_t)code;
+    p->value.sival_int = value;
+    ch->pulse_prio[slot] = (uint8_t)prio;
+    ch->p_count++;
+
+    if (ch->recv_q) {                           /* someone is waiting: hand it over */
+        struct thread *s = ch->recv_q;
+        ch->recv_q = s->wnext;
+        take_pulse(ch, s);
+        make_ready(s);
+    }
+    return 0;
+}
+
+static long k_msg_send_pulse(long coid, long prio, long code, long value)
+{
+    struct channel *ch = chan_by_coid(coid);
+    if (!ch)
+        return -ESRCH;
+    return pulse_send(ch, (int)prio, (int)code, (int)value);
+}
+
+/* ---------------------------------------------------------------- sync objects
+ *
+ * The object itself (sync_t) is in the caller's memory; the kernel only
+ * queues the waiters, keyed by (process, address). Everything here runs
+ * with interrupts masked, and a program's own compare-and-swap on the
+ * mutex word cannot be interrupted half way (see clrex in vectors.S), so
+ * reading and rewriting the word here is atomic with respect to it.
+ */
+
+static int sync_ok(uint64_t addr)
+{
+    return !(addr & 3) && user_ok(current, (void *)addr, sizeof(sync_t), 1);
+}
+
+static void sync_rd(struct thread *t, uint64_t addr, sync_t *s)
+{
+    xcopy(0, s, t, (const void *)addr, sizeof(*s));
+}
+
+static void sync_wr(struct thread *t, uint64_t addr, const sync_t *s)
+{
+    xcopy(t, (void *)addr, 0, s, sizeof(*s));
+}
+
+static void sync_wait(struct thread *t, int state, uint64_t addr)
+{
+    t->state = (uint8_t)state;
+    t->sync_proc = t->proc;
+    t->sync_addr = addr;
+    t->sync_owner = 0;
+    struct thread **pp = &sync_list;            /* by priority, FIFO within one */
+    while (*pp && (*pp)->prio >= t->prio)
+        pp = &(*pp)->wnext;
+    t->wnext = *pp;
+    *pp = t;
+}
+
+static struct thread *sync_first(int state, struct process *p, uint64_t addr)
+{
+    for (struct thread *w = sync_list; w; w = w->wnext)
+        if (w->state == state && w->sync_proc == p && w->sync_addr == addr)
+            return w;
+    return 0;
+}
+
+/* Give the mutex to t if it is free (returns 1); otherwise queue t behind
+ * the owner, who inherits t's priority (returns 0). t is either `current`
+ * or a thread being moved over from a condition variable. */
+static int mutex_take(struct thread *t, uint64_t addr)
+{
+    sync_t m;
+    sync_rd(t, addr, &m);
+    unsigned owner = m.__owner & ~_NTO_SYNC_WAITING;
+    if (!owner) {
+        m.__owner = (unsigned)t->tid |
+                    (sync_first(STATE_MUTEX, t->proc, addr) ? _NTO_SYNC_WAITING : 0);
+        sync_wr(t, addr, &m);
+        return 1;
+    }
+    m.__owner |= _NTO_SYNC_WAITING;             /* forces the owner's unlock into the kernel */
+    sync_wr(t, addr, &m);
+    sync_wait(t, STATE_MUTEX, addr);
+    struct thread *o = thread_by_id(owner);
+    if (o && o->proc == t->proc && o->state != STATE_ZOMBIE) {
+        t->sync_owner = o;
+        update_prio(o);
+    }
+    return 0;
+}
+
+static long mutex_release(struct thread *t, uint64_t addr)
+{
+    sync_t m;
+    sync_rd(t, addr, &m);
+    if ((m.__owner & ~_NTO_SYNC_WAITING) != (unsigned)t->tid)
+        return -EPERM;
+    struct thread *w = sync_first(STATE_MUTEX, t->proc, addr);
+    if (w) {                                    /* hand it straight to the first waiter */
+        unlink_from(&sync_list, w);
+        w->sync_owner = 0;
+        int more = 0;
+        for (struct thread *x = sync_list; x; x = x->wnext)
+            if (x->state == STATE_MUTEX && x->sync_proc == t->proc && x->sync_addr == addr) {
+                x->sync_owner = w;
+                more = 1;
+            }
+        m.__owner = (unsigned)w->tid | (more ? _NTO_SYNC_WAITING : 0);
+        w->ctx->x[0] = 0;
+        make_ready(w);
+        update_prio(w);
+    } else {
+        m.__owner = 0;
+    }
+    sync_wr(t, addr, &m);
+    update_prio(t);                             /* drop any inherited priority */
+    return 0;
+}
+
+static long k_mutex_lock(uint64_t addr)
+{
+    sync_t m;
+    if (!sync_ok(addr))
+        return -EFAULT;
+    sync_rd(current, addr, &m);
+    if ((m.__owner & ~_NTO_SYNC_WAITING) == (unsigned)current->tid)
+        return -EDEADLK;
+    mutex_take(current, addr);                  /* if it blocked, x0 is set when it wakes */
+    return 0;
+}
+
+static long k_condvar_wait(uint64_t cv, uint64_t mx)
+{
+    if (!sync_ok(cv) || !sync_ok(mx))
+        return -EFAULT;
+    long r = mutex_release(current, mx);
+    if (r)
+        return r;
+    sync_wait(current, STATE_CONDVAR, cv);
+    current->sync_mutex = mx;
+    return 0;
+}
+
+static long k_condvar_signal(uint64_t cv, int all)
+{
+    struct thread *w;
+    while ((w = sync_first(STATE_CONDVAR, current->proc, cv)) != 0) {
+        unlink_from(&sync_list, w);
+        if (mutex_take(w, w->sync_mutex)) {     /* else it now waits for the mutex */
+            w->ctx->x[0] = 0;
+            make_ready(w);
+        }
+        if (!all)
+            break;
+    }
+    return 0;
+}
+
+static long k_sem_wait(uint64_t addr)
+{
+    sync_t s;
+    if (!sync_ok(addr))
+        return -EFAULT;
+    sync_rd(current, addr, &s);
+    if (s.__count > 0) {
+        s.__count--;
+        sync_wr(current, addr, &s);
+    } else {
+        sync_wait(current, STATE_SEM, addr);
+    }
+    return 0;
+}
+
+static long k_sem_post(uint64_t addr)
+{
+    sync_t s;
+    if (!sync_ok(addr))
+        return -EFAULT;
+    struct thread *w = sync_first(STATE_SEM, current->proc, addr);
+    if (w) {
+        unlink_from(&sync_list, w);
+        w->ctx->x[0] = 0;
+        make_ready(w);
+    } else {
+        sync_rd(current, addr, &s);
+        s.__count++;
+        sync_wr(current, addr, &s);
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- interrupts */
+
+/* Interrupts are delivered as pulses. Kernel threads may attach any;
+ * a process needs I/O privilege, and what it attached is detached when it
+ * ends. */
+static long k_interrupt_attach_event(long intr, const struct sigevent *uev, long flags)
+{
+    struct sigevent ev;
+    if (current->proc && !current->proc->io)
+        return -EPERM;
+    if (!uev || xcopy(0, &ev, current, uev, sizeof(ev)))
+        return -EFAULT;
+    if (intr < 32 || intr >= gic_num_irqs() || ev.sigev_notify != SIGEV_PULSE)
+        return -EINVAL;
+    if (irq_events[intr].sigev_notify)
+        return -EBUSY;
+    if (!chan_by_coid(ev.sigev_coid))
+        return -ESRCH;
+    irq_events[intr] = ev;
+    irq_owner[intr] = current->proc;
+    gic_set_edge((int)intr, (flags & NSK_INTR_FLAGS_EDGE) != 0);
+    gic_enable((int)intr);
+    return intr;                                /* id */
+}
+
+static int irq_mine(long intr)
+{
+    return intr >= 32 && intr < gic_num_irqs() && irq_events[intr].sigev_notify &&
+           irq_owner[intr] == current->proc;
+}
+
+static long k_interrupt_unmask(long intr)
+{
+    if (!irq_mine(intr))
+        return -EINVAL;
+    gic_enable((int)intr);
+    return 0;
+}
+
+static void irq_detach(int intr)
+{
+    gic_disable(intr);
+    irq_events[intr].sigev_notify = 0;
+    irq_owner[intr] = 0;
+}
+
+static long k_interrupt_detach(long intr)
+{
+    if (!irq_mine(intr))
+        return -EINVAL;
+    irq_detach((int)intr);
+    return 0;
+}
+
+/* A process has ended: give back what it held in the kernel. */
+static void release_process(struct process *p)
+{
+    for (int i = 32; i < MAX_IRQS; i++)
+        if (irq_events[i].sigev_notify && irq_owner[i] == p)
+            irq_detach(i);
+    /* Its connections close. Each server is told with a pulse, so it can
+     * drop what it kept for that connection (an open file, a socket). */
+    for (int i = 0; i < MAX_CONNECTS; i++)
+        if (connects[i] && conn_owner[i] == p) {
+            struct channel *ch = chan_by_id(connects[i]);
+            if (ch && ch->owner != p)
+                pulse_send(ch, 10, _PULSE_CODE_DISCONNECT, i + 1);
+            connects[i] = 0;
+        }
+    for (int i = 0; i < MAX_CHANNELS; i++)
+        if (channels[i].used && channels[i].owner == p)
+            channel_destroy(&channels[i]);
+    for (int i = 0; i < MAX_THREADS; i++)       /* its ended threads nobody joined */
+        if (threads[i].state == STATE_ZOMBIE && threads[i].zproc == p)
+            threads[i].state = STATE_DEAD;
+}
+
+/* ---------------------------------------------------------------- debug */
+
+static void dump_threads(void)
+{
+    kprintf("  tid pid name             prio pol  state      stack fp  cpu(ms)\n");
+    for (int i = 0; i < MAX_THREADS; i++) {
+        struct thread *t = &threads[i];
+        if (t->state == STATE_DEAD)
+            continue;
+        char pid[8] = "  -";
+        if (t->proc)
+            ksnprintf(pid, sizeof(pid), "%3d", t->proc->pid);
+        kprintf("  %3d %s %-16s %3d%c %-4s %-9s %5luK %-2s %8lu\n", t->tid, pid, t->name, t->prio,
+                t->prio != t->base_prio ? '*' : ' ',
+                t->policy == SCHED_FIFO ? "FIFO" : "RR",
+                state_names[t->state],
+                (t->proc ? t->ustack_size : t->stack_size) / 1024, t->fp ? "fp" : "-",
+                t->cpu_ticks * 1000 / TICK_HZ);
+    }
+    for (int i = 0; i < MAX_NAMES; i++)
+        if (names[i].chid) {
+            struct process *o = channels[names[i].chid - 1].owner;
+            kprintf("  name %-12s channel %d, owner ", names[i].path, names[i].chid);
+            if (o)
+                kprintf("pid %d\n", o->pid);
+            else
+                kprintf("a kernel thread\n");
+        }
+    kprintf("  switches: %lu thread, %lu with FP save/restore; heap %lu of %lu KiB free; "
+            "%lu pages free\n",
+            ctx_switches, fp_switches, kheap_free() / 1024, kheap_size() / 1024,
+            (uint64_t)page_free_count());
+}
+
+/* ---------------------------------------------------------------- dispatch */
+
+static long kernel_call(struct frame *f)
+{
+    long a0 = (long)f->x[0], a1 = (long)f->x[1], a2 = (long)f->x[2];
+    long a3 = (long)f->x[3], a4 = (long)f->x[4];
+
+    switch (f->x[8]) {
+    case __KER_THREAD_CREATE:
+        if (current->proc) {                    /* a new EL0 thread in the caller's process */
+            struct _thread_attr at;
+            char name[THREAD_NAME_LEN];
+            if (a2 && xcopy(0, &at, current, (const void *)a2, sizeof(at)))
+                return -EFAULT;
+            if (a3 && copy_in_str(current, name, (const char *)a3, sizeof(name)) < 0)
+                return -EFAULT;
+            return proc_thread_create(current->proc, (uint64_t)a0, a1, 0, a2 ? &at : 0,
+                                      current->base_prio, current->policy,
+                                      a3 ? name : current->name);
+        }
+        return kthread_create((void *(*)(void *))a0, (void *)a1,
+                              (const struct _thread_attr *)a2,
+                              current->base_prio, current->policy, (const char *)a3);
+    case __KER_THREAD_DESTROY:
+        current->exit_status = (void *)a2;
+        if (a0 == -1 && current->proc)
+            kill_process(current->proc);        /* process exit */
+        else
+            thread_kill(current);
+        return 0;
+    case __KER_THREAD_JOIN:
+        return k_thread_join(a0, (void **)a1);
+    case __KER_THREAD_SELF:
+        return current->tid;
+    case __KER_THREAD_NAME: {
+        struct thread *t = a0 ? thread_by_id(a0) : current;
+        char name[THREAD_NAME_LEN];
+        if (!t || !a1)
+            return -EINVAL;
+        if (copy_in_str(current, name, (const char *)a1, sizeof(name)) < 0)
+            return -EFAULT;
+        set_name(t, name);
+        return 0;
+    }
+    case __KER_SCHED_YIELD:
+        current->yield = 1;
+        return 0;
+    case __KER_SCHED_SET: {
+        struct thread *t = a0 ? thread_by_id(a0) : current;
+        if (!t || a2 < 1 || a2 >= NPRIO)
+            return -EINVAL;
+        if (a1) t->policy = (uint8_t)a1;
+        t->base_prio = t->run_prio = (uint8_t)a2;
+        update_prio(t);
+        return 0;
+    }
+    case __KER_SCHED_GET: {
+        struct thread *t = a0 ? thread_by_id(a0) : current;
+        struct sched_param sp = { 0 };
+        if (!t)
+            return -ESRCH;
+        sp.sched_priority = t->base_prio;
+        sp.sched_curpriority = t->prio;
+        if (a1 && xcopy(current, (void *)a1, 0, &sp, sizeof(sp)))
+            return -EFAULT;
+        return t->policy;
+    }
+    case __KER_SYNC_MUTEX_LOCK:
+        return k_mutex_lock((uint64_t)a0);
+    case __KER_SYNC_MUTEX_UNLOCK:
+        return sync_ok((uint64_t)a0) ? mutex_release(current, (uint64_t)a0) : -EFAULT;
+    case __KER_SYNC_CONDVAR_WAIT:
+        return k_condvar_wait((uint64_t)a0, (uint64_t)a1);
+    case __KER_SYNC_CONDVAR_SIGNAL:
+        return k_condvar_signal((uint64_t)a0, (int)a1);
+    case __KER_SYNC_SEM_WAIT:
+        return k_sem_wait((uint64_t)a0);
+    case __KER_SYNC_SEM_POST:
+        return k_sem_post((uint64_t)a0);
+    case __KER_NANOSLEEP:
+        return k_nanosleep((uint64_t)a0);
+    case __KER_CLOCK_TIME:
+        return (long)timer_ns();
+    case __KER_CHANNEL_CREATE:
+        return k_channel_create();
+    case __KER_CONNECT_ATTACH:
+        return k_connect_attach(a0);
+    case __KER_MSG_SEND:
+        return k_msg_send(a0, (const void *)a1, (size_t)a2, (void *)a3, (size_t)a4);
+    case __KER_MSG_RECEIVE:
+        return k_msg_receive(a0, (void *)a1, (size_t)a2, (struct _msg_info *)a3);
+    case __KER_MSG_REPLY:
+        return k_msg_reply(a0, a1, (const void *)a2, (size_t)a3);
+    case __KER_MSG_SEND_PULSE:
+        return k_msg_send_pulse(a0, a1, a2, a3);
+    case __KER_NSK_RUN: {
+        char path[64], stdio[NAME_LEN] = "/dev/ser1";
+        if (copy_in_str(current, path, (const char *)a0, sizeof(path)) < 0)
+            return -EFAULT;
+        if (a4) {
+            if (copy_in_str(current, stdio, (const char *)a4, sizeof(stdio)) < 0)
+                return -EFAULT;
+        } else if (current->proc) {
+            memcpy(stdio, current->proc->stdio, sizeof(stdio));     /* inherit */
+        }
+        /* only kernel threads and privileged processes can pass privilege on */
+        int io = (a3 & NSK_RUN_IO) && (!current->proc || current->proc->io);
+        if ((a3 & NSK_RUN_IO) && !io)
+            return -EPERM;
+        int pid = proc_spawn(path, a1, a2, io, stdio);
+        if (pid > 0 && (a3 & NSK_RUN_STOPPED))
+            proc_stop(proc_by_pid(pid), 0, 5, 0);       /* its thread has not run yet */
+        return pid;
+    }
+    case __KER_NSK_KILL: {
+        struct process *p = proc_by_pid((int)a0);
+        if (!p)
+            return -ESRCH;
+        kill_process(p);                        /* may be the caller's own */
+        return 0;
+    }
+    case __KER_NSK_LOG: {
+        char tmp[256];
+        size_t len = (size_t)a3 < sizeof(tmp) ? (size_t)a3 : sizeof(tmp);
+        if (a0 == 1) {                          /* add */
+            if (xcopy(0, tmp, current, (const void *)a2, len))
+                return -EFAULT;
+            klog_add(tmp, len);
+            return (long)len;
+        }
+        uint64_t pos;
+        if (xcopy(0, &pos, current, (const void *)a1, sizeof(pos)))
+            return -EFAULT;
+        long n = klog_read(&pos, tmp, len);
+        if (xcopy(current, (void *)a2, 0, tmp, (size_t)n) ||
+            xcopy(current, (void *)a1, 0, &pos, sizeof(pos)))
+            return -EFAULT;
+        return n;
+    }
+    case __KER_NSK_DEBUG:
+        return k_debug((int)a0, (int)a1, a2, a3, a4);
+    case __KER_NSK_STDIO: {
+        const char *path = current->proc ? current->proc->stdio : "/dev/ser1";
+        size_t n = strlen(path) + 1;
+        if ((size_t)a1 < n)
+            return -EINVAL;
+        return xcopy(current, (void *)a0, 0, path, n);
+    }
+    case __KER_NSK_INFO:
+        return k_info(a0, a1, (void *)a2);
+    case __KER_MMAP_ANON:
+        return proc_mmap_anon(current->proc, (size_t)a0);
+    case __KER_MUNMAP:
+        return proc_munmap(current->proc, (uint64_t)a0, (size_t)a1);
+    case __KER_MMAP_DMA: {
+        uint64_t phys = 0;
+        if (!user_ok(current, (void *)a1, sizeof(phys), 1))
+            return -EFAULT;
+        long va = proc_mmap_dma(current->proc, (size_t)a0, &phys);
+        if (va > 0)
+            xcopy(current, (void *)a1, 0, &phys, sizeof(phys));
+        return va;
+    }
+    case __KER_INTERRUPT_ATTACH_EVENT:
+        return k_interrupt_attach_event(a0, (const struct sigevent *)a1, a2);
+    case __KER_INTERRUPT_DETACH:
+        return k_interrupt_detach(a0);
+    case __KER_MMAP_DEVICE:
+        return proc_mmap_device(current->proc, (uint64_t)a0, (size_t)a1);
+    case __KER_CHANNEL_DESTROY:
+        return k_channel_destroy(a0);
+    case __KER_CONNECT_DETACH:
+        return k_connect_detach(a0);
+    case __KER_PATH_ATTACH:
+        return k_path_attach((const char *)a0, a1);
+    case __KER_PATH_OPEN:
+        return k_path_open((const char *)a0);
+    case __KER_INTERRUPT_UNMASK:
+        return k_interrupt_unmask(a0);
+    case __KER_DEBUG_THREADS:
+        dump_threads();
+        return 0;
+    default:
+        return -ENOSYS;
+    }
+}
+
+static const char *ec_name(unsigned ec)
+{
+    switch (ec) {
+    case 0x00: return "unknown/undefined instruction";
+    case 0x07: return "FP/SIMD access trapped";
+    case 0x15: return "SVC";
+    case 0x18: return "MSR/MRS trapped";
+    case 0x20: case 0x21: return "instruction abort";
+    case 0x22: return "PC alignment fault";
+    case 0x24: case 0x25: return "data abort";
+    case 0x26: return "SP alignment fault";
+    case 0x3c: return "BRK";
+    default:   return "?";
+    }
+}
+
+/* Registers and a call chain for a crash report. The chain follows the
+ * frame pointers (x29), which every build keeps. */
+static void crash_report(struct frame *f)
+{
+    struct thread *t = current;
+    uint64_t chain[12], fp = f->x[29];
+    int n = 0;
+
+    for (int i = 0; i < 30; i += 3)
+        kprintf("***   x%-2d %016lx  x%-2d %016lx  x%-2d %016lx\n", i, f->x[i], i + 1, f->x[i + 1],
+                i + 2, f->x[i + 2]);
+    kprintf("***   lr  %016lx  sp  %016lx  pc  %016lx  pstate %lx\n", f->x[30], f->sp_el0, f->elr,
+            f->spsr);
+
+    chain[n++] = f->elr;
+    chain[n++] = f->x[30];
+    while (n < 12 && fp && !(fp & 15)) {            /* a frame record is { caller's fp, lr } */
+        uint64_t rec[2];
+        if (t->proc) {
+            if (xcopy(0, rec, t, (const void *)fp, sizeof(rec)))
+                break;
+        } else if (t->stack_base && fp >= (uint64_t)t->stack_base &&
+                   fp + 16 <= (uint64_t)t->stack_base + t->stack_size) {
+            memcpy(rec, (const void *)fp, sizeof(rec));
+        } else {
+            break;
+        }
+        if (rec[1] && rec[1] != chain[n - 1])
+            chain[n++] = rec[1];
+        if (rec[0] <= fp)
+            break;                                  /* frames only go up the stack */
+        fp = rec[0];
+    }
+    kprintf("*** call chain (pc, lr, then callers):");
+    for (int i = 0; i < n; i++)
+        kprintf(" %lx", chain[i]);
+    kprintf("\n*** decode with: llvm-addr2line -fpe %s/%s%s", BUILD_DIR,
+            t->proc ? "user/" : "", t->proc ? t->proc->name : "nsk.elf");
+    for (int i = 0; i < n; i++)
+        kprintf(" %lx", chain[i]);
+    kprintf("\n");
+}
+
+/* The self tests cause a few faults on purpose and say how many here, so
+ * that those are reported in two lines instead of a full register dump. */
+int fault_expected;
+
+static void fault(struct frame *f, const char *what)
+{
+    uint64_t esr, far;
+    __asm__ volatile("mrs %0, esr_el1; mrs %1, far_el1" : "=r"(esr), "=r"(far));
+    struct process *dp = current->proc;
+    unsigned dec = (unsigned)(esr >> 26);
+    if (dp && dp->debugger && (dec == 0x3c || dec == 0x32)) {   /* breakpoint, or a step done */
+        current->step = 0;
+        proc_stop(dp, current->tid, 5, f->elr);
+        debug_pulse(dp->debugger, NSK_PULSE_STOPPED, dp->pid);
+        return;
+    }
+    kprintf("\n*** %s in thread %d (%s", what, current->tid, current->name);
+    if (current->proc)
+        kprintf(", pid %d, EL0", current->proc->pid);
+    kprintf("): ESR=%lx (%s) ELR=%lx FAR=%lx\n", esr, ec_name((unsigned)(esr >> 26)), f->elr, far);
+    unsigned ec = (unsigned)(esr >> 26);
+    if (ec == 0x24 || ec == 0x25) {
+        int wr = (int)(esr >> 6) & 1;
+        if (current->proc && far >= USER_LIMIT)
+            kprintf("*** %s kernel memory from EL0\n", wr ? "write to" : "read from");
+        else if (current->guard && far >= (uint64_t)current->guard &&
+            far < (uint64_t)current->guard + PAGE_SIZE)
+            kprintf("*** stack overflow: guard page under the %lu byte stack\n", current->stack_size);
+        else if (far < PAGE_SIZE)
+            kprintf("*** null pointer %s\n", wr ? "write" : "read");
+        else
+            kprintf("*** %s %s\n", wr ? "write to" : "read from",
+                    (esr & 0x3c) == 0x0c ? "read-only memory" : "unmapped memory");
+    }
+    int expected = fault_expected > 0;
+    if (expected) {
+        fault_expected--;
+        kprintf("*** (expected, caused on purpose: no register dump)\n");
+    } else {
+        crash_report(f);
+    }
+    /* A debugger, or else the dumper, gets the process as it is. It ends it
+     * when it is done. */
+    int watcher = !dp || expected ? 0 : dp->debugger ? dp->debugger :
+                  dp->pid != dumper_pid ? dumper_coid : 0;
+    if (watcher && chan_by_coid(watcher)) {
+        int sig = dec == 0x20 || dec == 0x21 || dec == 0x24 || dec == 0x25 ? 11 :
+                  dec == 0x00 || dec == 0x0e ? 4 : dec == 0x3c ? 5 : 7;
+        kprintf("*** process %d stopped for the %s\n", dp->pid, dp->debugger ? "debugger" : "dumper");
+        current->step = 0;
+        proc_stop(dp, current->tid, sig, dec == 0x24 || dec == 0x25 ? far : f->elr);
+        debug_pulse(watcher, NSK_PULSE_STOPPED, dp->pid);
+        return;
+    }
+    if (current->proc) {                        /* as in QNX: a fault ends the process */
+        kprintf("*** process %d killed (%d thread%s)\n", current->proc->pid,
+                current->proc->nthreads, current->proc->nthreads == 1 ? "" : "s");
+        kill_process(current->proc);
+    } else {
+        kprintf("*** thread killed\n");
+        thread_kill(current);
+    }
+}
+
+/* A thread without an FP context touched an FP/SIMD register. */
+static void fp_trap(struct frame *f)
+{
+    if (FP_STRICT || !current) {
+        fault(f, "FP/SIMD use in a general-registers-only thread");
+        return;
+    }
+    struct fpctx *fp = kmalloc(sizeof(*fp));
+    if (!fp) {
+        fault(f, "out of memory for an FP context");
+        return;
+    }
+    memset(fp, 0, sizeof(*fp));
+    current->fp = fp;           /* arch_switch loads it; the instruction is retried */
+}
+
+/* Common entry and exit of every exception. */
+static void enter(struct frame *f)
+{
+    (void)f;                    /* always &current->frame: see vectors.S */
+}
+
+static struct frame *leave(void)
+{
+    struct thread *c = current;
+    if (c && c->state != STATE_DEAD && c->stack_base &&      /* kernel threads only */
+        (c->ctx->sp_el0 < (uint64_t)c->stack_base + 16 ||
+         *(uint64_t *)c->stack_base != STACK_MAGIC)) {
+        kprintf("\n*** stack overflow in thread %d (%s), %lu byte stack\n*** thread killed\n",
+                c->tid, c->name, c->stack_size);
+        thread_kill(c);
+    }
+    reschedule();
+    arch_switch();
+    /* Single-step for a debugger: MDSCR_EL1.SS, with the PSTATE.SS that
+     * NSK_DBG_CONT put in the saved state, makes the thread take a debug
+     * exception after one instruction. */
+    static int stepping;
+    if (current->step != stepping) {
+        uint64_t md;
+        stepping = current->step;
+        __asm__ volatile("mrs %0, mdscr_el1" : "=r"(md));
+        md = stepping ? md | 1 : md & ~1UL;
+        __asm__ volatile("msr mdscr_el1, %0; isb" :: "r"(md));
+    }
+    return current->ctx;
+}
+
+struct frame *exc_sync(struct frame *f)
+{
+    enter(f);
+    uint64_t esr;
+    __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+    unsigned ec = (unsigned)(esr >> 26);
+    if (ec == 0x15)
+        f->x[0] = (uint64_t)kernel_call(f);
+    else if (ec == 0x07)
+        fp_trap(f);
+    else
+        fault(f, "exception");
+    return leave();
+}
+
+struct frame *exc_irq(struct frame *f)
+{
+    enter(f);
+    for (;;) {
+        uint32_t iar = gic_ack();
+        uint32_t id = iar & 0x3ff;
+        if (id >= 1020)
+            break;
+        if (id == TIMER_IRQ) {
+            tick();
+        } else if (id < MAX_IRQS && irq_events[id].sigev_notify == SIGEV_PULSE) {
+            struct sigevent *ev = &irq_events[id];
+            gic_disable((int)id);               /* driver unmasks when done */
+            struct channel *ch = chan_by_coid(ev->sigev_coid);
+            if (ch)
+                pulse_send(ch, ev->sigev_priority, ev->sigev_code, ev->sigev_value.sival_int);
+        } else {
+            kprintf("spurious irq %u, disabling\n", id);
+            gic_disable((int)id);
+        }
+        gic_eoi(iar);
+    }
+    return leave();
+}
+
+struct frame *exc_bad(struct frame *f)
+{
+    enter(f);
+    fault(f, "unhandled exception vector");
+    return leave();
+}
+
+/* An exception while the kernel itself was running (EL1h): a kernel bug. */
+void exc_kernel(struct frame *f)
+{
+    uint64_t esr, far;
+    __asm__ volatile("mrs %0, esr_el1; mrs %1, far_el1" : "=r"(esr), "=r"(far));
+    kprintf("\n*** KERNEL FAULT: ESR=%lx (%s) ELR=%lx FAR=%lx, current thread %d\n*** halted\n",
+            esr, ec_name((unsigned)(esr >> 26)), f->elr, far, current ? current->tid : 0);
+}
+
+/* ---------------------------------------------------------------- startup */
+
+static void *idle_main(void *arg)
+{
+    (void)arg;
+    for (;;)
+        __asm__ volatile("wfi");
+}
+
+void kernel_init(void)
+{
+    kmalloc_init();
+    struct _thread_attr a = { 0 };
+    a.__stacksize = MIN_STACK;
+    kthread_create(idle_main, 0, &a, 0, SCHED_FIFO, "idle");
+}
+
+void kernel_start(void)
+{
+    current = 0;
+    reschedule();
+    arch_switch();
+    exc_return(current->ctx);
+}

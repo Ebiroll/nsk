@@ -1,0 +1,2 @@
+In QNX, /proc/boot holds the files of the boot image.
+NSK cannot run programs from here yet: that needs the MMU and EL0 processes.

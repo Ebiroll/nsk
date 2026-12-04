@@ -1,0 +1,16 @@
+lwIP in NSK
+===========
+
+Source:   https://github.com/lwip-tcpip/lwip, tag STABLE-2_2_1_RELEASE
+          (commit 77dcd25a72509eb83f72b033d219b1d40cd8eb95)
+Licence:  BSD 3-clause, see COPYING.
+
+Copied unchanged: src/core (with ipv4), src/netif/ethernet.c and
+src/include, minus the applications, the compat headers and IPv6 sources.
+The PPP headers are present only because core/init.c includes them.
+
+NSK's side of the port is in user/net:
+  lwipopts.h   configuration (NO_SYS = 1, IPv4, ARP, ICMP, UDP, TCP, DHCP)
+  arch/cc.h    compiler and C library glue
+  main.c       sys_now(), the netif, the main loop, the TCP terminal
+  genet.c      the Ethernet driver

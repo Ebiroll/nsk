@@ -1,0 +1,12 @@
+# Raspberry Pi 4: copy this, nsk-rpi4.img (a copy of build/rpi4/kernel8.img)
+# and the firmware files (start4.elf, fixup4.dat, bcm2711-rpi-4-b.dtb,
+# overlays/disable-bt.dtbo) to a FAT32 SD card.
+# "make BOARD=rpi4 sdcard" collects them all in build/rpi4/sdcard.
+# Serial console: GPIO14/15 (pins 8/10), 115200 8N1.
+arm_64bit=1
+kernel=nsk-rpi4.img
+kernel_address=0x80000
+enable_uart=1
+uart_2ndstage=1
+# keep UART0 (PL011) on the GPIO header instead of Bluetooth
+dtoverlay=disable-bt

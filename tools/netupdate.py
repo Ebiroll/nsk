@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Put a new NSK image on a running board's SD card over the network.
+
+    tools/netupdate.py 192.168.1.135                    # build/rpi4/kernel8.img, then reboot
+    tools/netupdate.py 192.168.1.135 --no-reboot
+    tools/netupdate.py 192.168.1.135 some.file --name some.fil --no-reboot
+
+It talks to the board's remote shell and uses its recv, sum, mv and reboot
+commands: over telnet (port 23), or through your ssh client when the board
+has SSH keys and telnet is therefore off (your key must be one of them). The file is stored under a temporary name,
+read back from the card and compared (size and CRC-32) before it replaces
+the old one, which is kept as <name>.old.
+"""
+import argparse, os, re, select, socket, subprocess, sys, time, zlib
+
+
+class Shell:
+    """The board's shell: over telnet, or through the ssh client if telnet is refused."""
+
+    def __init__(self, host, port, ssh_port, force_ssh=False):
+        self.buf = b""
+        self.proc = self.s = None
+        if not force_ssh:
+            try:
+                self.s = socket.create_connection((host, port), timeout=10)
+                first = self.s.recv(4096)
+                if b"telnet is off" in first:
+                    self.s.close()
+                    self.s = None
+                else:
+                    self.buf = first
+            except OSError:
+                self.s = None
+        if self.s is None:                          # a board with SSH keys: your key must be one of them
+            print("netupdate: using ssh")
+            self.proc = subprocess.Popen(
+                ["ssh", "-T", "-o", "BatchMode=yes", "-p", str(ssh_port), "nsk@" + host],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.until(b"nsk# ")
+
+    def _read(self, timeout):
+        if self.s is not None:
+            self.s.settimeout(timeout)
+            try:
+                return self.s.recv(4096)
+            except socket.timeout:
+                return b""
+        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
+        return os.read(self.proc.stdout.fileno(), 4096) if ready else b""
+
+    def until(self, what, timeout=30):
+        """Read up to and including `what`; return the text before it."""
+        end = time.time() + timeout
+        while what not in self.buf:
+            data = self._read(max(0.1, end - time.time())) if time.time() < end else b""
+            if not data:
+                raise SystemExit("netupdate: no answer from the board's shell; got: %r" % self.buf[-200:])
+            self.buf += data
+        text, self.buf = self.buf.split(what, 1)
+        return text.decode("latin-1")
+
+    def send(self, line):
+        if self.s is not None:
+            self.s.sendall(line.encode() + b"\n")
+        else:
+            self.proc.stdin.write(line.encode() + b"\n")
+            self.proc.stdin.flush()
+
+    def run(self, line, timeout=30):
+        self.send(line)
+        return self.until(b"nsk# ", timeout)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("host", help="the board's address")
+    ap.add_argument("image", nargs="?", default="build/rpi4/kernel8.img")
+    ap.add_argument("--name", default="nsk-rpi4.img", help="file name on the card (in /sd)")
+    ap.add_argument("--shell-port", type=int, default=23)
+    ap.add_argument("--ssh", action="store_true", help="use ssh even if telnet answers")
+    ap.add_argument("--ssh-port", type=int, default=22)
+    ap.add_argument("--data-port", type=int, default=2300, help="port the board listens on for the file")
+    ap.add_argument("--connect-port", type=int, help="port to connect to for the file, if forwarded")
+    ap.add_argument("--no-reboot", action="store_true")
+    a = ap.parse_args()
+
+    data = open(a.image, "rb").read()
+    want = "%d bytes, crc32 %08x" % (len(data), zlib.crc32(data))
+    stem = a.name.rsplit(".", 1)[0] if "." in a.name.rsplit("/", 1)[-1] else a.name
+    new, old, final = "/sd/%s.new" % stem, "/sd/%s.old" % stem, "/sd/" + a.name
+    print("netupdate: %s, %s" % (a.image, want))
+
+    sh = Shell(a.host, a.shell_port, a.ssh_port, a.ssh)
+    if "not found" in sh.run("ls /sd"):
+        print("netupdate: no /sd yet, starting the SD card server")
+        print(sh.run("start sd", 60).strip())
+        time.sleep(3)
+        if "not found" in sh.run("ls /sd"):
+            raise SystemExit("netupdate: the board has no /sd (no card, or the SD card server failed)")
+    if "no /dev/board" in sh.run("led green on") and not a.no_reboot:
+        print(sh.run("start board", 30).strip())    # reboot goes through it
+
+    if "/" in a.name:
+        sh.run("mkdir /sd/" + a.name.rsplit("/", 1)[0])    # fails if it is there: fine
+    sh.send("recv %d %s" % (a.data_port, new))
+    sh.until(b"listening")
+    t0 = time.time()
+    with socket.create_connection((a.host, a.connect_port or a.data_port), timeout=10) as d:
+        d.sendall(data)
+    out = sh.until(b"nsk# ", 120)
+    if want not in out:
+        raise SystemExit("netupdate: the board received something else:%s" % out)
+    print("netupdate: sent in %.1f s" % (time.time() - t0))
+
+    out = sh.run("sum " + new, 120)                 # read back from the card
+    if want not in out:
+        raise SystemExit("netupdate: what is on the card differs:%s" % out)
+    print("netupdate: read back from the card and compared")
+
+    sh.run("mv %s %s" % (final, old))               # fails the first time: nothing to keep
+    out = sh.run("mv %s %s" % (new, final))
+    if "failed" in out:
+        raise SystemExit("netupdate: could not rename:%s" % out)
+    listing = sh.run("ls " + final.rsplit("/", 1)[0])
+    if not re.search(r"\b%d\s+%s\b" % (len(data), re.escape(a.name.rsplit("/", 1)[-1])), listing):
+        raise SystemExit("netupdate: %s is not in place:%s" % (a.name, listing))
+    print("netupdate: %s replaced; the previous one is %s" % (final, old))
+
+    if a.no_reboot:
+        return
+    sh.send("reboot")                               # the shell syncs first
+    print("netupdate: board is rebooting")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
