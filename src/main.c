@@ -41,9 +41,10 @@ void kmain(uint64_t dtb_pa, int firmware_el)
 
     uint64_t midr;
     __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
-    kprintf("cpu     : MIDR %lx (%s), running at EL%d\n", midr,
+    kprintf("cpu     : MIDR %lx (%s), entered at EL%d, running at EL%d\n", midr,
             ((midr >> 4) & 0xfff) == 0xd0b ? "Cortex-A76" :
-            ((midr >> 4) & 0xfff) == 0xd08 ? "Cortex-A72" : "?", current_el());
+            ((midr >> 4) & 0xfff) == 0xd08 ? "Cortex-A72" :
+            ((midr >> 4) & 0xfff) == 0xd05 ? "Cortex-A55" : "?", firmware_el, current_el());
     kprintf("image   : %p - %p (physical %lx)\n", __image_start, __image_end,
             V2P(__image_start));
 
@@ -59,8 +60,13 @@ void kmain(uint64_t dtb_pa, int firmware_el)
             "%lu pages for processes\n", mmu_tables_used(), (uint64_t)page_free_count());
 
     gic_init();
+#ifdef GICR_BASE
+    kprintf("gic     : v3, GICD %lx GICR %lx, %d interrupt lines\n",
+            (uint64_t)GICD_BASE, (uint64_t)GICR_BASE, gic_num_irqs());
+#else
     kprintf("gic     : GICD %lx GICC %lx, %d interrupt lines\n",
             (uint64_t)GICD_BASE, (uint64_t)GICC_BASE, gic_num_irqs());
+#endif
 
     __asm__ volatile("msr oslar_el1, xzr; isb");    /* debug exceptions (single-step) usable */
     timer_init();

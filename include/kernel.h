@@ -8,7 +8,7 @@
 #include "sync.h"
 #include "smp.h"
 
-#define NSK_VERSION     "0.14"
+#define NSK_VERSION     "0.15"
 
 #define MAX_THREADS     96          /* an idle system on four cores uses 26 */
 #define MAX_CHANNELS    32

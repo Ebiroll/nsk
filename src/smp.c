@@ -44,10 +44,16 @@ static void cpu_property(struct boot_cpu *cpu, const char *name, const uint8_t *
 /* Read CPU nodes beneath /cpus and the top-level PSCI method. */
 static int discover(const uint8_t *dt)
 {
-    if (!dt)
+    if (!dt || be32(dt) != 0xd00dfeed)
         return 0;
-    uint32_t total = be32(dt + 4), off = be32(dt + 8), strings = be32(dt + 12);
+    uint32_t total = be32(dt + 4);
+    if (total < 40)
+        return 0;
+    uint32_t off = be32(dt + 8), strings = be32(dt + 12);
     uint32_t strsize = be32(dt + 32), size = be32(dt + 36);
+    uint64_t boot_mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(boot_mpidr));
+    boot_mpidr &= 0xff00ffffffUL;
     if (total > 2 * 1024 * 1024 || off > total || strings > total ||
         size > total - off || strsize > total - strings)
         return 0;
@@ -74,7 +80,7 @@ static int discover(const uint8_t *dt)
             p += skip;
         } else if (token == 2) {         /* FDT_END_NODE */
             if (depth == 3 && cpu_node) {
-                if (node.mpidr != ~0UL && node.mpidr && !node.disabled && count < MAX_CPUS - 1)
+                if (node.mpidr != ~0UL && node.mpidr != boot_mpidr && !node.disabled && count < MAX_CPUS - 1)
                     discovered[++count] = node;
                 cpu_node = 0;
             }
@@ -107,6 +113,10 @@ static int discover(const uint8_t *dt)
 }
 
 #ifndef SPIN_TABLE
+/* SMCCC v1.0 lets the callee clobber x4-x17 */
+#define CPU_ON_CLOBBERS "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", \
+                        "x12", "x13", "x14", "x15", "x16", "x17"
+
 static long cpu_on(uint64_t mpidr, unsigned id)
 {
     register uint64_t x0 __asm__("x0") = 0xc4000003;     /* PSCI CPU_ON (64) */
@@ -114,9 +124,9 @@ static long cpu_on(uint64_t mpidr, unsigned id)
     register uint64_t x2 __asm__("x2") = V2P(secondary_entry);
     register uint64_t x3 __asm__("x3") = id;
     if (psci_conduit == PSCI_SMC)
-        __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory");
+        __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: CPU_ON_CLOBBERS);
     else
-        __asm__ volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory");
+        __asm__ volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: CPU_ON_CLOBBERS);
     return (int32_t)x0;
 }
 #endif
@@ -137,7 +147,7 @@ void smp_start(const void *dtb, int firmware_el)
         unsigned id = i;
 #ifdef SPIN_TABLE
         if (c->method != SPIN || c->mpidr >= MAX_CPUS || !c->release ||
-            c->release >= RAM_BASE + RAM_SIZE || (c->release & 7))
+            c->release < RAM_BASE || c->release >= RAM_BASE + RAM_SIZE || (c->release & 7))
             continue;
         id = c->mpidr;                   /* armstub passes no context ID */
         uint64_t *slot = (uint64_t *)c->release;   /* boot CPU still has its identity map */

@@ -25,12 +25,13 @@ void kernel_lock(void)
 {
     unsigned ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_RELAXED);
     while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != ticket)
-        __asm__ volatile("yield");
+        __asm__ volatile("wfe");
 }
 
 void kernel_unlock(void)
 {
     __atomic_store_n(&serving, __atomic_load_n(&serving, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+    __asm__ volatile("dsb ish; sev" ::: "memory");
 }
 
 volatile uint64_t ticks;
@@ -127,20 +128,44 @@ static void make_ready(struct thread *t)
     rq_insert(t, 0);
 }
 
+static void unlink_from(struct thread **head, struct thread *t)
+{
+    for (; *head; head = &(*head)->wnext)
+        if (*head == t) { *head = t->wnext; return; }
+}
+
+/* Queue by priority, FIFO within a priority. */
+static void insert_by_prio(struct thread **head, struct thread *t)
+{
+    while (*head && (*head)->prio >= t->prio)
+        head = &(*head)->wnext;
+    t->wnext = *head;
+    *head = t;
+}
+
+static struct thread *sync_list;         /* threads waiting on sync objects, by priority */
+
 static void set_prio(struct thread *t, int prio)
 {
     if (t->prio == prio)
         return;
+    struct thread **queue = 0;                  /* a wait queue kept sorted by priority */
+    if (t->state == STATE_MUTEX || t->state == STATE_CONDVAR || t->state == STATE_SEM)
+        queue = &sync_list;
+    else if (t->state == STATE_SEND && t->chan)
+        queue = &t->chan->send_q;
     if (t->state == STATE_READY) {
         rq_remove(t);
         t->prio = (uint8_t)prio;
         rq_insert(t, 0);
+    } else if (queue) {
+        unlink_from(queue, t);
+        t->prio = (uint8_t)prio;
+        insert_by_prio(queue, t);
     } else {
         t->prio = (uint8_t)prio;
     }
 }
-
-static struct thread *sync_list;         /* threads waiting on sync objects, by priority */
 
 /* Effective priority: the thread's running priority, raised to that of the
  * highest thread waiting for a mutex it holds (priority inheritance). */
@@ -277,9 +302,10 @@ static void quiesce_process(struct process *p)
         if (i == cpu_id() || !cpu->running || cpu->running->proc != p)
             continue;
         __atomic_store_n(&cpu->quiesce, 1, __ATOMIC_RELEASE);
+        __asm__ volatile("dsb ish; sev" ::: "memory");
         gic_resched(cpu->gic_target);
         while (__atomic_load_n(&cpu->quiesce, __ATOMIC_ACQUIRE))
-            __asm__ volatile("yield");
+            __asm__ volatile("wfe");
         struct thread *t = cpu->running;
         cpu->running = 0;
         make_ready(t);                   /* its frame is now usable on any CPU */
@@ -315,6 +341,11 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     ssize &= ~(size_t)15;
     if (ssize < MIN_STACK || ((uintptr_t)base & 15))
         return -EINVAL;
+    /* the TLS and TCB must leave room for STACK_MAGIC (and the stack check in leave()) */
+    size_t tls_image = (size_t)(__tbss_end - __tdata_start);
+    size_t tls_size = ALIGN16(sizeof(struct _thread_local_storage)) + ALIGN16(16 + tls_image);
+    if (tls_size >= ssize - 16)
+        return -EINVAL;
 
     struct thread *t = 0;
     for (int i = 0; i < MAX_THREADS && !t; i++)
@@ -347,7 +378,6 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
      *   __thread variables (.tdata copy, .tbss zeroed)
      *   16-byte TCB  <- TPIDR_EL0, and the initial stack pointer
      */
-    size_t tls_image = (size_t)(__tbss_end - __tdata_start);
     uint8_t *top = base + ssize;
     struct _thread_local_storage *tls =
         (struct _thread_local_storage *)(top - ALIGN16(sizeof(*tls)));
@@ -437,12 +467,6 @@ static struct thread *thread_by_id(long tid)
     if (tid < 1 || tid > MAX_THREADS || threads[tid - 1].state == STATE_DEAD)
         return 0;
     return &threads[tid - 1];
-}
-
-static void unlink_from(struct thread **head, struct thread *t)
-{
-    for (; *head; head = &(*head)->wnext)
-        if (*head == t) { *head = t->wnext; return; }
 }
 
 static void thread_kill(struct thread *t)
@@ -696,7 +720,13 @@ static long k_connect_detach(long coid)
 {
     if (coid < 1 || coid > MAX_CONNECTS || !connects[coid - 1])
         return -ESRCH;
+    if (conn_owner[coid - 1] != current->proc)
+        return -EPERM;
+    struct channel *ch = chan_by_id(connects[coid - 1]);
     connects[coid - 1] = 0;
+    conn_owner[coid - 1] = 0;
+    if (ch && ch->owner != current->proc)      /* the server drops what it kept for this connection */
+        pulse_send(ch, 10, _PULSE_CODE_DISCONNECT, (int)coid);
     return 0;
 }
 
@@ -734,7 +764,7 @@ static long k_path_attach(const char *upath, long chid)
  * else (the image filesystem). */
 static long k_path_open(const char *upath)
 {
-    char path[128];
+    char path[NAME_LEN];
     int best = -1;
     size_t best_len = 0;
     if (copy_in_str(current, path, upath, sizeof(path)) < 0)
@@ -920,10 +950,11 @@ static long k_info(long kind, long index, void *ubuf)
 }
 
 /* Copy a client's message into a server's receive buffer and wake the server. */
-static void deliver(struct thread *server, struct thread *client)
+static int deliver(struct thread *server, struct thread *client)
 {
     size_t n = client->sbytes < server->rbuf_len ? client->sbytes : server->rbuf_len;
-    xcopy(server, server->rbuf, client, client->smsg, n);   /* both checked at call time */
+    if (xcopy(server, server->rbuf, client, client->smsg, n))   /* a buffer may have been unmapped */
+        return -EFAULT;
     if (server->rinfo) {
         struct _msg_info mi = { 0 };
         mi.pid = client->proc ? client->proc->pid : 0;
@@ -934,12 +965,14 @@ static void deliver(struct thread *server, struct thread *client)
         mi.srcmsglen = (int32_t)client->sbytes;
         mi.dstmsglen = (int32_t)client->rbytes;
         mi.priority = client->prio;
-        xcopy(server, server->rinfo, 0, &mi, sizeof(mi));
+        if (xcopy(server, server->rinfo, 0, &mi, sizeof(mi)))
+            return -EFAULT;
     }
     server->ctx->x[0] = (uint64_t)client->tid;  /* rcvid */
     client->state = STATE_REPLY;
     server->run_prio = client->prio;            /* server inherits client priority */
     update_prio(server);
+    return 0;
 }
 
 static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, size_t rbytes)
@@ -958,15 +991,14 @@ static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, s
     if (ch->recv_q) {
         struct thread *s = ch->recv_q;
         ch->recv_q = s->wnext;
-        deliver(s, c);
+        if (deliver(s, c)) {                /* the server gives up on this message too */
+            s->ctx->x[0] = (uint64_t)-EFAULT;
+            make_ready(s);
+            return -EFAULT;
+        }
         hand_off(s);                        /* the server runs next, here */
     } else {
-        /* queue by priority, FIFO within a priority */
-        struct thread **pp = &ch->send_q;
-        while (*pp && (*pp)->prio >= c->prio)
-            pp = &(*pp)->wnext;
-        c->wnext = *pp;
-        *pp = c;
+        insert_by_prio(&ch->send_q, c);
         c->state = STATE_SEND;
     }
     return 0;   /* real value is written by MsgReply */
@@ -1004,7 +1036,11 @@ static long k_msg_receive(long chid, void *msg, size_t bytes, struct _msg_info *
     if (ch->send_q) {
         struct thread *c = ch->send_q;
         ch->send_q = c->wnext;
-        deliver(s, c);
+        if (deliver(s, c)) {
+            c->ctx->x[0] = (uint64_t)-EFAULT;
+            make_ready(c);
+            return -EFAULT;
+        }
         return c->tid;
     }
     struct thread **pp = &ch->recv_q;
@@ -1021,6 +1057,8 @@ static long k_msg_reply(long rcvid, long status, const void *msg, size_t bytes)
     if (!c || c->state != STATE_REPLY || !c->chan || c->chan->owner != current->proc)
         return -ESRCH;                      /* not a client of this process (any more) */
     size_t n = bytes < c->rbytes ? bytes : c->rbytes;
+    if (!msg && bytes)
+        return -EFAULT;
     if (msg && n && xcopy(c, c->rmsg, current, msg, n))
         return -EFAULT;
     c->ctx->x[0] = (uint64_t)status;
@@ -1089,11 +1127,7 @@ static void sync_wait(struct thread *t, int state, uint64_t addr)
     t->sync_proc = t->proc;
     t->sync_addr = addr;
     t->sync_owner = 0;
-    struct thread **pp = &sync_list;            /* by priority, FIFO within one */
-    while (*pp && (*pp)->prio >= t->prio)
-        pp = &(*pp)->wnext;
-    t->wnext = *pp;
-    *pp = t;
+    insert_by_prio(&sync_list, t);
 }
 
 static struct thread *sync_first(int state, struct process *p, uint64_t addr)
@@ -1398,7 +1432,7 @@ static long kernel_call(struct frame *f)
         return 0;
     case __KER_SCHED_SET: {
         struct thread *t = a0 ? thread_by_id(a0) : current;
-        if (!t || a2 < 1 || a2 >= NPRIO)
+        if (!t || a2 < 1 || a2 >= NPRIO || (a1 && a1 != SCHED_FIFO && a1 != SCHED_RR))
             return -EINVAL;
         if (a1) t->policy = (uint8_t)a1;
         t->base_prio = t->run_prio = (uint8_t)a2;
@@ -1712,8 +1746,9 @@ static void enter(struct frame *f, int svc)
             cpu->fp_loaded = 0;
             mmu_user_switch(0);
             __atomic_store_n(&cpu->quiesce, 0, __ATOMIC_RELEASE);
+            __asm__ volatile("dsb ish; sev" ::: "memory");
         }
-        __asm__ volatile("yield");
+        __asm__ volatile("wfe");
     }
 }
 

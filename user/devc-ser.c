@@ -10,7 +10,8 @@
  *   - all in one MsgReceive loop.
  *
  * Started by init with I/O privilege as: devc-ser <register base> <irq>.
- * The device is an ARM PL011. Input goes through the line discipline in
+ * The device is an ARM PL011, or, with bit 16 of the irq argument set, a
+ * 16550 with 32-bit registers: the DesignWare APB UART of Rockchip SoCs. Input goes through the line discipline in
  * nsk_tty.h: the driver echoes and edits, and a read returns a whole line.
  * A read with no finished line is simply not answered until there is one;
  * the reader stays REPLY-blocked meanwhile.
@@ -36,18 +37,56 @@
 #define INT_RX      (1u << 4)
 #define INT_RT      (1u << 6)       /* receive timeout */
 
+/* DesignWare 8250, registers 4 bytes apart */
+#define DW_RBR      (0x00 / 4)
+#define DW_THR      (0x00 / 4)
+#define DW_IER      (0x04 / 4)
+#define DW_IIR      (0x08 / 4)
+#define DW_LSR      (0x14 / 4)
+#define DW_USR      (0x7c / 4)
+#define IER_RX      (1u << 0)       /* data available and character timeout */
+#define IIR_BUSY    0x7             /* LCR written while busy: cleared by reading USR */
+#define LSR_DR      (1u << 0)
+#define LSR_THRE    (1u << 5)
+
 #define PULSE_RX    1
 
 static volatile uint32_t *uart;
+static int dw;                      /* the device is an 8250, not a PL011 */
 static struct tty tty;
 static int reader;                  /* rcvid of a read waiting for a line, or 0 */
 static uint32_t reader_want;
 
 static void tx(char c)
 {
+    if (dw) {
+        while (!(uart[DW_LSR] & LSR_THRE))
+            ;
+        uart[DW_THR] = (uint8_t)c;
+        return;
+    }
     while (uart[UART_FR] & FR_TXFF)
         ;
     uart[UART_DR] = (uint8_t)c;
+}
+
+/* Take everything received. On the 8250 the interrupt clears itself once
+ * the FIFO is empty; it stays asserted for the busy-detect quirk until USR
+ * is read. */
+static void rx_drain(void)
+{
+    if (dw) {
+        if ((uart[DW_IIR] & 0xf) == IIR_BUSY)
+            (void)uart[DW_USR];
+        while (uart[DW_LSR] & LSR_DR)
+            tty_input(&tty, (char)uart[DW_RBR]);
+        return;
+    }
+    /* Acknowledge before draining. An arrival after the last RXFE
+     * check must still assert the interrupt when the GIC unmasks it. */
+    uart[UART_ICR] = INT_RX | INT_RT;
+    while (!(uart[UART_FR] & FR_RXFE))
+        tty_input(&tty, (char)uart[UART_DR]);       /* echoes and edits */
 }
 
 static void tx_echo(void *ctx, const char *s, unsigned n)
@@ -70,7 +109,8 @@ static int answer_reader(int rcvid, uint32_t want)
 int main(void)
 {
     uint64_t base = (uint64_t)__nsk_arg[0];
-    int irq = (int)__nsk_arg[1];
+    int irq = (int)(__nsk_arg[1] & 0xffff);
+    dw = (__nsk_arg[1] >> 16) == 1;
 
     uart = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base);
     if (uart == MAP_FAILED)
@@ -87,8 +127,12 @@ int main(void)
     SchedSet(0, 0, SCHED_FIFO, 21);             /* a driver's own priority; while serving a
                                                    client it runs at the client's */
     tty_init(&tty, 1, tx_echo, 0);
-    uart[UART_ICR] = INT_RX | INT_RT;
-    uart[UART_IMSC] = INT_RX | INT_RT;          /* receive interrupts on */
+    if (dw) {
+        uart[DW_IER] = IER_RX;                  /* receive interrupts on */
+    } else {
+        uart[UART_ICR] = INT_RX | INT_RT;
+        uart[UART_IMSC] = INT_RX | INT_RT;      /* receive interrupts on */
+    }
 
     static union {
         uint16_t         type;
@@ -104,11 +148,7 @@ int main(void)
         if (rcvid == 0) {                       /* pulse: the UART interrupted */
             if (msg.pulse.code != PULSE_RX)
                 continue;
-            /* Acknowledge before draining. An arrival after the last RXFE
-             * check must still assert the interrupt when the GIC unmasks it. */
-            uart[UART_ICR] = INT_RX | INT_RT;
-            while (!(uart[UART_FR] & FR_RXFE))
-                tty_input(&tty, (char)uart[UART_DR]);       /* echoes and edits */
+            rx_drain();
             InterruptUnmask(irq, id);
             if (reader && answer_reader(reader, reader_want))
                 reader = 0;

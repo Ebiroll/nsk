@@ -1,7 +1,10 @@
-/* ARM PL011 UART, kernel side: set-up and polled output for kprintf only
- * (what QNX calls the debug callout). Everything else, input included, is
- * the job of the driver process user/devc-ser.c. */
+/* ARM PL011 UART, or with UART_DW_BASE a DesignWare 8250 (Rockchip), kernel
+ * side: set-up and polled output for kprintf only (what QNX calls the debug
+ * callout). Everything else, input included, is the job of the driver
+ * process user/devc-ser.c. */
 #include "kernel.h"
+
+#ifndef UART_DW_BASE
 
 #define DR      0x00
 #define FR      0x18
@@ -53,3 +56,38 @@ void uart_putc(char c)
         ;
     mmio_w32(REG(DR), (uint32_t)(uint8_t)c);
 }
+
+#else /* DesignWare APB UART: a 16550 with 32-bit registers (reg-shift 2) */
+
+#define THR     0x00
+#define IER     0x04
+#define FCR     0x08
+#define LSR     0x14
+
+#define LSR_THRE (1u << 5)          /* room in the transmit FIFO */
+#define LSR_TEMT (1u << 6)          /* transmitter idle */
+
+#define REG(o)  (UART_DW_BASE + (o))
+
+/* The boot loader has set the clock, the pins and the baud rate (1.5 Mbit/s
+ * on Rockchip boards): only the FIFOs and interrupts are ours. Returns 0:
+ * no PL011 divisor to report. */
+uint32_t uart_init(void)
+{
+    for (int i = 0; i < 1000000 && !(mmio_r32(REG(LSR)) & LSR_TEMT); i++)
+        ;                                           /* U-Boot's last characters */
+    mmio_w32(REG(IER), 0);
+    mmio_w32(REG(FCR), 0x7);                        /* FIFOs on and emptied, RX irq at 1 byte */
+    return 0;
+}
+
+void uart_putc(char c)
+{
+    if (c == '\n')
+        uart_putc('\r');
+    while (!(mmio_r32(REG(LSR)) & LSR_THRE))
+        ;
+    mmio_w32(REG(THR), (uint32_t)(uint8_t)c);
+}
+
+#endif

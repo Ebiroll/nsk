@@ -140,16 +140,23 @@ void mmu_init(void)
     uint64_t ram_end = RAM_BASE + RAM_SIZE;
     const uint64_t K = KERNEL_BASE;
 
+#ifndef NO_MAP_BELOW_TEXT
     if (text > RAM_BASE)                            /* firmware data, maybe the DTB */
         map(kl1, K + RAM_BASE, RAM_BASE, text - RAM_BASE, MEM_RO, 0);
+#endif
     map(kl1, K + text, text, text_end - text, MEM_RX, 0);
     map(kl1, K + text_end, text_end, ro_end - text_end, MEM_RO, 0);
     map(kl1, K + ro_end, ro_end, heap - ro_end, MEM_RW, 0);
     map(kl1, K + heap, heap, heap_end - heap, MEM_RW, 1);
     map(kl1, K + heap_end, heap_end, ram_end - heap_end, MEM_RW, 0);    /* page pool, DTB */
-    map_device(UART_PL011_BASE);
+    map_device(UART_BASE);
     map_device(GICD_BASE);
+#ifdef GICR_BASE
+    for (uint64_t pa = GICR_BASE & ~(MB2 - 1); pa < GICR_BASE + GICR_SIZE; pa += MB2)
+        map_device(pa);                             /* the redistributors */
+#else
     map_device(GICC_BASE);
+#endif
 
     /* One-to-one map of the GiB we are running in, until kmain drops it. */
     boot_l1[(text >> 30) & 511] = (text & ~(GB - 1)) | MEM_BOOT | DESC_BLOCK;

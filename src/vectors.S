@@ -99,7 +99,7 @@ thread_bad:
 kernel_fault:
     SAVE_FRAME
     bl      exc_kernel                  /* prints and halts */
-1:  wfe
+1:  wfi
     b       1b
 
 /* x0 = frame to resume (inside a struct thread). Leaves SP_EL1 just past
