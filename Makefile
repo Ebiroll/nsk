@@ -1,4 +1,4 @@
-# nsk -- build with:  make BOARD=virt | rpi4 | rpi5     (default: virt)
+# nsk -- build with:  make BOARD=virt | virt3 | rpi4 | rpi5 | rock5b   (default: virt)
 # Toolchain: clang + ld.lld (any recent LLVM). For GCC set
 #   CC=aarch64-none-elf-gcc LD=aarch64-none-elf-ld OBJCOPY=aarch64-none-elf-objcopy TARGET=
 
@@ -18,15 +18,19 @@ LD := ld.lld
 endif
 
 LOAD_ADDR_virt := 0x40080000
+LOAD_ADDR_virt3 := 0x40080000
 LOAD_ADDR_rpi4 := 0x80000
 LOAD_ADDR_rpi5 := 0x200000
+LOAD_ADDR_rock5b := 0x400000
 IMG_rpi4       := kernel8.img
 IMG_rpi5       := kernel_2712.img
 IMG_virt       := nsk.bin
+IMG_virt3      := nsk.bin
+IMG_rock5b     := nsk.bin
 
 LOAD_ADDR := $(LOAD_ADDR_$(BOARD))
 ifeq ($(LOAD_ADDR),)
-$(error unknown BOARD '$(BOARD)', use virt, rpi4 or rpi5)
+$(error unknown BOARD '$(BOARD)', use virt, virt3, rpi4, rpi5 or rock5b)
 endif
 
 O := build/$(BOARD)$(if $(filter 1,$(FP_STRICT)),-strict)

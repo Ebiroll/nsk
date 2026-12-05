@@ -1,8 +1,10 @@
 #!/bin/sh
-# Run nsk in QEMU.  usage: ./run.sh [virt|rpi4|rpi5] [gdb]
+# Run nsk in QEMU.  usage: ./run.sh [virt|virt3|rpi4|rpi5] [gdb]
+#   virt3: virt with a GICv3, entered at EL2 (EL2=0: at EL1)
 #   QEMU=/path/to/qemu-system-aarch64 ./run.sh rpi5
 #   PCAP=genet.pcap ./run.sh rpi4      (Pi 4: capture network traffic)
 #   SD=sd.img ./run.sh rpi4            (Pi 4: an SD card image, see tools/mksd.sh)
+#   ICOUNT=1 ./run.sh virt             (deterministic 1 GHz virtual clock, see below)
 # The raw image (with its arm64 Image header) is loaded with the Linux boot
 # protocol: QEMU passes the DTB in x0 and hands the GIC to the non-secure
 # world, as the Pi firmware does. KERNEL=build/<board>/nsk.elf overrides.
@@ -13,6 +15,7 @@ QEMU=${QEMU:-qemu-system-aarch64}
 ELF=build/$BOARD/nsk.elf
 case "$BOARD" in
   virt) IMG=build/virt/nsk.bin ;;
+  virt3) IMG=build/virt3/nsk.bin ;;
   rpi4) IMG=build/rpi4/kernel8.img ;;
   rpi5) IMG=build/rpi5/kernel_2712.img ;;
 esac
@@ -20,6 +23,8 @@ make -s BOARD=$BOARD >/dev/null || exit 1
 
 case "$BOARD" in
   virt) MACHINE="-M virt,gic-version=2 -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
+  virt3) V=",virtualization=on"; [ "$EL2" = 0 ] && V=""
+         MACHINE="-M virt,gic-version=3$V -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
   rpi4) MACHINE="-M raspi4b"
         # Ethernet on QEMU's user network. The terminal on guest port 23 is
         # reachable as localhost:$NET_PORT (NET_PORT=0: no port forwarding).
@@ -54,6 +59,14 @@ esac
 # the board's card slot).
 if [ -n "$SD" ]; then
   MACHINE="$MACHINE -drive id=sdcard,if=none,format=raw,file=$SD"
+fi
+
+# ICOUNT=1: time is counted in instructions (one per ns, a 1 GHz guest) and
+# idle time is skipped, instead of following the host's clock. The timing
+# self tests then do not depend on how busy the host is: use it on a host
+# with fewer free cores than the guest has CPUs.
+if [ "$ICOUNT" = 1 ]; then
+  MACHINE="$MACHINE -icount shift=0,sleep=off"
 fi
 
 DBG=""

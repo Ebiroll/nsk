@@ -16,6 +16,9 @@
 #define SCR_NS             (1 << 0)
 #define SCR_RW             (1 << 10)
 #define SCTLR_EL1_RES1     0x30d00800   /* MMU, caches, alignment checks off */
+#ifndef IMAGE_FLAGS
+#define IMAGE_FLAGS        0x2          /* little endian, 4K pages, at RAM base + TEXT_OFFSET */
+#endif
 
     .section .text.boot, "ax"
     .global _start
@@ -27,7 +30,7 @@ _start:
     .word   0                           /* code1 */
     .quad   TEXT_OFFSET                 /* text_offset: load at RAM base + this */
     .quad   __image_size                /* image_size, including BSS and heap */
-    .quad   0x2                         /* flags: little endian, 4K pages */
+    .quad   IMAGE_FLAGS                 /* flags: little endian, 4K pages */
     .quad   0, 0, 0                     /* res2-4 */
     .ascii  "ARM\x64"                   /* magic */
     .word   0                           /* res5 */
@@ -64,6 +67,19 @@ setup_el:
     b       el1_entry
 
 from_el3:
+#ifdef GICR_BASE
+    /* GICv3: the system-register interface for every level below. Interrupt
+     * groups are left as they are: gic.c puts them in Group 1, which works
+     * when the GIC has a single security state (GICD_CTLR.DS). */
+    mrs     x2, S3_6_C12_C12_5          /* ICC_SRE_EL3 */
+    orr     x2, x2, #0xf                /* SRE, DFB, DIB, Enable (lower levels) */
+    msr     S3_6_C12_C12_5, x2
+    isb
+    mrs     x2, S3_4_C12_C9_5           /* ICC_SRE_EL2 */
+    orr     x2, x2, #0xf
+    msr     S3_4_C12_C9_5, x2
+    isb
+#else
     /* Put every interrupt in Group 1 (non-secure) so that EL1 owns the GIC
      * once we drop out of the secure world. Harmless without security ext. */
     ldr     x2, =GICD_BASE              /* a constant, not a symbol: fine */
@@ -80,6 +96,7 @@ from_el3:
     str     w3, [x2]                    /* GICC_CTLR */
     mov     w3, #0xff
     str     w3, [x2, #4]                /* GICC_PMR */
+#endif
 
     msr     cptr_el3, xzr               /* no FP/SIMD traps */
     mov     x2, #(SCR_RW | SCR_NS)
@@ -97,6 +114,15 @@ from_el3:
     eret
 
 from_el2:
+#ifdef GICR_BASE
+    /* GICv3: let EL1 use the GIC system registers, without traps, and keep
+     * the virtual CPU interface out of the way. */
+    mrs     x2, S3_4_C12_C9_5           /* ICC_SRE_EL2 */
+    orr     x2, x2, #0xf                /* SRE, DFB, DIB, Enable (EL1 access) */
+    msr     S3_4_C12_C9_5, x2
+    isb
+    msr     S3_4_C12_C11_0, xzr         /* ICH_HCR_EL2 */
+#endif
     mov     x2, #HCR_RW
     msr     hcr_el2, x2
     mov     x2, #3                      /* EL1PCTEN | EL1PCEN: EL1 may use CNTP */

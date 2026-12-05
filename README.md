@@ -21,7 +21,7 @@ The SMP kernel runs on up to four CPUs. QEMU `virt`, `raspi4b` and `raspi5b` pas
 ```sh
 # needs clang, ld.lld, llvm-objcopy (LLVM 14 or newer) and qemu-system-aarch64
 # Ubuntu: sudo apt install clang lld llvm      (optional: gdb-multiarch telnet)
-make BOARD=rpi5                                  # or virt / rpi4
+make BOARD=rpi5                                  # or virt / virt3 / rpi4 / rock5b
 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi5     # also with Ethernet: nc localhost 2323
 # quit QEMU: Ctrl-A x
 ```
@@ -29,6 +29,17 @@ QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi5     # also with Ethern
 On the Pi 4 machine there is also a remote shell: `./run.sh rpi4`, then `nc localhost 2323` or `telnet localhost 2323` in a second terminal (QEMU needs slirp; see [docs/BSP-RPI4.md](docs/BSP-RPI4.md)). `PCAP=genet.pcap ./run.sh rpi4` also writes the network traffic to a capture file for Wireshark.
 
 Stock QEMU 8.x runs `virt` with `./run.sh virt` (four CPUs by default). Set `SMP=1`, `2`, `3` or `4` to choose the CPU count on `virt`. The fork also runs the Pi machines. The boot banner reports the online mask. A four-core boot prints `4 CPUs online, runmask 0xf`.
+
+The self tests measure time (sleep, preemption, priority inheritance, and deadlines for the test processes). QEMU normally runs on the host's clock, so on a host with fewer free cores than the guest has CPUs, the vCPUs get descheduled and these tests fail at random. `ICOUNT=1` gives a deterministic 1 GHz virtual clock (`-icount shift=0,sleep=off`: one instruction per nanosecond, idle time skipped). With it, all 46 tests pass on a 2-core host:
+
+```sh
+ICOUNT=1 SMP=4 ./run.sh virt
+ICOUNT=1 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi4
+```
+
+`-icount` runs every vCPU on one host thread, so the guest is slower in wall-clock time.
+
+`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which is not yet run on hardware: see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md).
 
 ### Debugging
 

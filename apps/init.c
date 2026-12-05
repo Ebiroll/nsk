@@ -613,7 +613,7 @@ void *init_main(void *arg)
 
     /* The serial driver is a process, as in QNX. Like `devc-serpl011` it is
      * told where its device is: register base and interrupt number. */
-    serial_pid = nsk_run_io("/proc/boot/devc-ser", (long)UART_PL011_BASE, UART_IRQ);
+    serial_pid = nsk_run_io("/proc/boot/devc-ser", (long)UART_BASE, UART_IRQ | DEVC_SER_KIND);
     for (int i = 0; i < 100 && !name_exists("/dev/ser1"); i++)
         delay(1);                                   /* wait for its name to appear */
     /* The network process: lwIP, and on boards with Ethernet its driver.
