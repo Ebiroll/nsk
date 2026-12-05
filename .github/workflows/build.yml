@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        board: [virt, rpi4, rpi5]
+        board: [virt, virt3, rpi4, rpi5, rock5b]
     
     steps:
     - uses: actions/checkout@v4
@@ -19,7 +19,7 @@ jobs:
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y clang lld llvm qemu-system-aarch64 gdb-multiarch telnet
+        sudo apt-get install -y clang lld llvm
     
     - name: Build NSK for ${{ matrix.board }}
       run: make BOARD=${{ matrix.board }}
@@ -30,31 +30,44 @@ jobs:
         ls -lh build/${{ matrix.board }}/nsk.bin || ls -lh build/${{ matrix.board }}/kernel*.img || true
     
     - name: Archive build artifacts
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       if: always()
       with:
         name: nsk-${{ matrix.board }}-build
         path: build/${{ matrix.board }}/
         retention-days: 7
 
+  # The 46 self tests at boot, on the QEMU machines stock QEMU has: virt
+  # (GICv2) and virt3 (GICv3, entered at EL2 as on U-Boot boards). The Pi
+  # machines need the QEMU fork (see README.md). Ubuntu 24.04's QEMU (8.2)
+  # passes; 6.2 (Ubuntu 22.04) fails "reschedule IPI" under -icount.
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build
-    
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [virt, virt3]
+
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Install test dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y clang lld llvm qemu-system-aarch64 gdb-multiarch
-    
-    - name: Build NSK for virt
-      run: make BOARD=virt
-    
-    - name: Run tests with QEMU (timeout 60s)
-      run: timeout 60 ./run.sh virt || true
-      continue-on-error: true
+        sudo apt-get install -y clang lld llvm qemu-system-arm
+
+    - name: Self tests on ${{ matrix.board }}, 4 CPUs, deterministic clock
+      run: SMP=4 tools/ci-test.sh ${{ matrix.board }} 1500
+      timeout-minutes: 30
+
+    - name: Archive the boot log
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: nsk-${{ matrix.board }}-test-log
+        path: build/${{ matrix.board }}-test.log
+        retention-days: 7
 
   lint:
     runs-on: ubuntu-latest
