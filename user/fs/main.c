@@ -1,7 +1,9 @@
 /*
  * devb-sdmmc: the SD card as a file server. One process holds the block
  * driver (sdhci.c) and the FAT filesystem (FatFs, third_party/fatfs), and
- * registers the card's first FAT partition as /sd. In QNX these are
+ * registers the card's first FAT partition as /sd. A card with no FAT
+ * partition, as on the ROCK 5B with a Linux card, may have an ext2/3/4 one: that is served
+ * read-only (ext4.c). In QNX these are
  * devb-sdmmc-bcm2711 and the fs-dos.so it loads, also in one process.
  *
  * Programs use it with open, read, write, close, opendir, readdir, unlink
@@ -21,6 +23,8 @@
 #include <nsk.h>
 #include "iomsg.h"
 #include "sdhci.h"
+#include "ext4.h"
+#include "part.h"
 #include "ff.h"
 #include "diskio.h"
 
@@ -158,6 +162,174 @@ static int next_entry(struct open_file *o, struct dirent *d)
     return 1;
 }
 
+/* ---- the same card, when its partition is ext2/3/4: read-only ------------------ */
+
+static int sd_rd(uint64_t sector, void *buf, unsigned count)
+{
+    return sd_read((uint32_t)sector, buf, count);
+}
+
+/* Looks for an ext2/3/4 file system: in the partitions, or on the whole disk. */
+static int find_ext4(void)
+{
+    struct part pt[16];
+    int n = part_scan(sd_rd, pt, 16);
+    for (int i = 0; i < n; i++)
+        if (!ext4_probe(sd_rd, pt[i].start) && !ext4_mount(sd_rd, pt[i].start))
+            return 1;
+    if (n <= 0 && !ext4_probe(sd_rd, 0) && !ext4_mount(sd_rd, 0))
+        return 1;
+    return 0;
+}
+
+struct ext_file {
+    int             coid;               /* 0: free */
+    struct ext4_ino ino;
+    uint64_t        pos;                /* the read position, or the directory position */
+};
+static struct ext_file efiles[MAX_OPEN];
+
+static struct ext_file *efind(int coid)
+{
+    for (int i = 0; i < MAX_OPEN; i++)
+        if (efiles[i].coid == coid)
+            return &efiles[i];
+    return 0;
+}
+
+static void serve_ext4(int chid)
+{
+    static union {
+        uint16_t           type;
+        struct _pulse      pulse;
+        struct _io_connect connect;
+        struct _io_read    rd;
+        struct _io_lseek   seek;
+        char               raw[sizeof(struct _io_connect) + 2 * IO_PATH_MAX + 32];
+        char               wbuf[sizeof(struct _io_write) + IO_WRITE_MAX];
+    } msg;
+    static char data[READ_MAX];
+    struct _msg_info info;
+
+    for (;;) {
+        int rcvid = MsgReceive(chid, &msg, sizeof(msg), &info);
+        if (rcvid == 0) {
+            struct ext_file *gone = msg.pulse.code == _PULSE_CODE_DISCONNECT &&
+                                    msg.pulse.value.sival_int ? efind(msg.pulse.value.sival_int) : 0;
+            if (gone)
+                gone->coid = 0;
+            continue;
+        }
+        if (rcvid < 0)
+            continue;
+        struct ext_file *o = efind(info.coid);
+
+        switch (msg.type) {
+        case _IO_CONNECT: {
+            msg.raw[sizeof(msg.raw) - 1] = 0;
+            const char *path = strip(msg.raw + sizeof(msg.connect));
+            if (!path) {
+                MsgError(rcvid, ENOENT);
+            } else if (msg.connect.subtype != _IO_CONNECT_OPEN ||
+                       (msg.connect.ioflag & 3) != O_RDONLY ||
+                       (msg.connect.ioflag & (O_CREAT | O_TRUNC | O_APPEND))) {
+                MsgError(rcvid, EROFS);         /* read-only */
+            } else {
+                if (o)
+                    o->coid = 0;                /* a connection id is reused after a close */
+                o = efind(0);
+                struct ext4_ino ino;
+                int e = o ? ext4_lookup(path, &ino) : -ENFILE;
+                if (e < 0) {
+                    MsgError(rcvid, -e);
+                } else {
+                    o->ino = ino;
+                    o->pos = 0;
+                    o->coid = info.coid;
+                    MsgError(rcvid, 0);
+                }
+            }
+            break;
+        }
+        case _IO_READ:
+            if (!o) {
+                MsgError(rcvid, EBADF);
+            } else if ((o->ino.mode & EXT4_S_IFMT) == EXT4_S_IFDIR) {
+                struct dirent d;
+                struct ext4_ino ent;
+                char name[sizeof(d.d_name)];
+                int r;
+                do                              /* skip . and .. */
+                    r = ext4_readdir(&o->ino, &o->pos, name, sizeof(name), &ent);
+                while (r > 0 && (!strcmp(name, ".") || !strcmp(name, "..")));
+                if (r <= 0) {
+                    MsgReply(rcvid, 0, 0, 0);
+                } else {
+                    unsigned type = ent.mode & EXT4_S_IFMT;
+                    memset(&d, 0, sizeof(d));
+                    d.d_ino = ent.ino;
+                    d.d_mode = (type == EXT4_S_IFDIR ? S_IFDIR : S_IFREG) | (ent.mode & 0777);
+                    d.d_size = (uint32_t)ent.size;
+                    d.d_reclen = sizeof(d);
+                    d.d_namelen = (uint16_t)strlen(name);
+                    memcpy(d.d_name, name, d.d_namelen);
+                    MsgReply(rcvid, sizeof(d), &d, sizeof(d));
+                }
+            } else if (msg.rd.xtype == _IO_XTYPE_READDIR) {
+                MsgError(rcvid, ENOTDIR);
+            } else {
+                int r = ext4_read(&o->ino, o->pos, data, msg.rd.nbytes < READ_MAX ? msg.rd.nbytes : READ_MAX);
+                if (r < 0) {
+                    MsgError(rcvid, -r);
+                } else {
+                    o->pos += (uint64_t)r;
+                    MsgReply(rcvid, r, data, r);
+                }
+            }
+            break;
+        case _IO_WRITE:
+            MsgError(rcvid, o ? EROFS : EBADF);
+            break;
+        case _IO_LSEEK:
+            if (!o || (o->ino.mode & EXT4_S_IFMT) == EXT4_S_IFDIR) {
+                MsgError(rcvid, !o ? EBADF : EISDIR);
+            } else {
+                struct _io_lseek *ls = (struct _io_lseek *)&msg;
+                int64_t pos = ls->whence == 0 ? ls->offset :
+                              ls->whence == 1 ? (int64_t)o->pos + ls->offset :
+                              ls->whence == 2 ? (int64_t)o->ino.size + ls->offset : -1;
+                if (pos < 0) {
+                    MsgError(rcvid, EINVAL);
+                } else {
+                    o->pos = (uint64_t)pos;
+                    MsgReply(rcvid, 0, &o->pos, sizeof(o->pos));
+                }
+            }
+            break;
+        case _IO_STAT:
+            if (!o) {
+                MsgError(rcvid, EBADF);
+            } else {
+                int dir = (o->ino.mode & EXT4_S_IFMT) == EXT4_S_IFDIR;
+                struct _io_stat_reply st = { (dir ? S_IFDIR : S_IFREG) | (o->ino.mode & 0777),
+                                             o->ino.ino, dir ? 0 : o->ino.size };
+                MsgReply(rcvid, 0, &st, sizeof(st));
+            }
+            break;
+        case _IO_SYNC:
+            MsgReply(rcvid, 0, 0, 0);
+            break;
+        case _IO_CLOSE:
+            if (o)
+                o->coid = 0;
+            MsgReply(rcvid, 0, 0, 0);
+            break;
+        default:
+            MsgError(rcvid, ENOSYS);
+        }
+    }
+}
+
 /* The controller's input clock, from the board server's line of text
  * ("... emmc2 100000000 Hz"), or 0 if there is no such server. */
 static uint32_t board_clock(void)
@@ -198,14 +370,22 @@ int main(void)
         return 2;
     }
     FRESULT r = f_mount(&fs, "", 1);
-    if (r != FR_OK) {
-        printf("devb-sdmmc: card of %lu MB, but no FAT partition on it (%d)\n",
+    int ext = 0;
+    if (r != FR_OK && !(ext = find_ext4())) {
+        printf("devb-sdmmc: card of %lu MB, but no FAT or ext2/3/4 partition on it (%d)\n",
                (unsigned long)(sd_sectors() / 2048), (int)r);
         return 3;
     }
     int chid = ChannelCreate(0);
     if (chid < 0 || nsk_path_attach(MOUNT, chid) < 0)
         return 4;
+    if (ext) {
+        printf("devb-sdmmc: ext2/3/4 file system of %lu MiB mounted at " MOUNT ", read-only%s\n",
+               (unsigned long)(ext4_total_bytes() >> 20),
+               ext4_needs_recovery() ? " (its journal is not replayed: files may be out of date)" : "");
+        serve_ext4(chid);
+        return 0;
+    }
     printf("devb-sdmmc: card of %lu MB, %s partition of %lu MB mounted at " MOUNT "\n",
            (unsigned long)(sd_sectors() / 2048), kinds[fs.fs_type <= 4 ? fs.fs_type : 0],
            (unsigned long)((uint64_t)(fs.n_fatent - 2) * fs.csize / 2048));

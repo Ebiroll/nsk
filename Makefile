@@ -83,7 +83,13 @@ USER_BINS   += $(O)/user/io-net
 
 # devb-sdmmc: the SD card as a file server = our driver (user/fs) + FatFs
 FATFS       := third_party/fatfs
-FS_SRCS     := $(wildcard user/fs/*.c) $(FATFS)/ff.c $(FATFS)/ffunicode.c
+# the card controller: the Pi's SDHCI (sdhci.c), or the RK3588's DesignWare one (dwmmc.c)
+ifeq ($(BOARD),rock5b)
+FS_BOARD_SRCS := $(filter-out user/fs/sdhci.c,$(wildcard user/fs/*.c))
+else
+FS_BOARD_SRCS := $(filter-out user/fs/dwmmc.c,$(wildcard user/fs/*.c))
+endif
+FS_SRCS     := $(FS_BOARD_SRCS) $(FATFS)/ff.c $(FATFS)/ffunicode.c
 FS_OBJS     := $(patsubst %.c,$(O)/fs/%.o,$(FS_SRCS))
 FS_CFLAGS   := $(USER_CFLAGS) -Iuser/fs -I$(FATFS)
 USER_BINS   += $(O)/user/devb-sdmmc

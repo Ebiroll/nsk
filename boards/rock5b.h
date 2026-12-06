@@ -3,6 +3,8 @@
  * Linux's rk3588-base.dtsi. Not run on the board yet. */
 #define BOARD_NAME        "radxa-rock5b"
 #define UART_DW_BASE      0xFEB50000UL  /* UART2, the debug header, 1.5 Mbit/s from U-Boot */
+#define SDMMC_BASE        0xFE2C0000UL  /* the SD card slot (dw_mmc): see user/fs/dwmmc.c */
+#define RTL_CFG_BASE      0xF4000000UL  /* config window of pcie@fe190000: the RTL8125, see user/net/rtl8125.c */
 #define UART_IRQ          365           /* SPI 333 */
 #define GICD_BASE         0xFE600000UL  /* GIC-600: a GICv3 */
 #define GICR_BASE         0xFE680000UL
@@ -15,6 +17,8 @@
 #define IMAGE_FLAGS       0xa           /* little endian, 4K pages, anywhere in RAM */
 #define NO_MAP_BELOW_TEXT 1             /* TF-A's memory: not mapped at all, not even read-only */
 #define RAM_BASE          0x0UL
-#define RAM_SIZE          0x40000000UL  /* the first GiB is mapped */
+#define RAM_SIZE          0xF0000000UL  /* RAM below the peripheral window (0xf0000000 and up) is mapped:
+                                           U-Boot puts the device tree near the top of the first 4 GiB
+                                           (about 0xecb83000) unless fdt_high says otherwise */
 #define POOL_END          0x08400000UL  /* below where OP-TEE goes (0x08400000) if the boot
                                            loader has one, and U-Boot's fdt_addr_r (0x0a100000) */

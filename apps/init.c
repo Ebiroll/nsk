@@ -636,6 +636,21 @@ void *init_main(void *arg)
         printf("init: no RP1: no Ethernet, loopback only\n");
         nsk_run("/proc/boot/io-net", 0, 0);
     }
+#elif defined(RTL_CFG_BASE)
+    /* The ROCK 5B's Ethernet is a PCIe chip that U-Boot must have enumerated
+     * (boot.scr does "pci enum"). Reading the config window of a link that is
+     * not up may fault, so a throw-away process looks first. */
+    fault_expected = 1;
+    nsk_run_io("/proc/boot/probe", (long)RTL_CFG_BASE, 0);
+    for (int i = 0; i < 300 && !name_exists("/dev/probe"); i++)
+        delay(1);
+    fault_expected = 0;
+    if (name_exists("/dev/probe")) {
+        nsk_run_io("/proc/boot/io-net", (long)RTL_CFG_BASE, 2 << 16);   /* driver 2, polled */
+    } else {
+        printf("init: no PCIe Ethernet (U-Boot did not run pci enum?): loopback only\n");
+        nsk_run("/proc/boot/io-net", 0, 0);
+    }
 #else
     nsk_run("/proc/boot/io-net", 0, 0);         /* loopback only */
 #endif
@@ -679,6 +694,9 @@ void *init_main(void *arg)
 #ifdef EMMC2_BASE
     nsk_run_on("/proc/boot/devb-sdmmc", (long)EMMC2_BASE, 0, NSK_RUN_IO, "/dev/ser1");
     nsk_run_on("/proc/boot/dumper", 0, 0, 0, "/dev/ser1");  /* core files, on that card */
+#endif
+#ifdef SDMMC_BASE                           /* ROCK 5B: the card slot, read-only for now */
+    nsk_run_on("/proc/boot/devb-sdmmc", (long)SDMMC_BASE, 0, NSK_RUN_IO, "/dev/ser1");
 #endif
 
     /* The remote shell over SSH. After the two above: it keeps its key on the

@@ -2,7 +2,7 @@
 
 A small, from-scratch microkernel that follows QNX Neutrino's design: priority-based preemptive scheduling, synchronous message passing, pulses, and interrupts delivered as events. It targets QEMU `virt`, Raspberry Pi 4 and Raspberry Pi 5. It contains no QNX code. The kernel-call API in `include/neutrino.h` uses QNX's names and argument order, so the test programs read like QNX code.
 
-The SMP kernel runs on up to four CPUs. QEMU `virt`, `raspi4b` and `raspi5b` pass 46 boot tests with four CPUs. The preceding single-core build passed 44 boot tests on a physical Raspberry Pi 4 and supported Ethernet, the remote shell and SD updates. Hardware validation of SMP is pending.
+The SMP kernel runs on up to four CPUs. QEMU `virt`, `raspi4b` and `raspi5b` pass 46 boot tests with four CPUs. On a physical Raspberry Pi 4 the SMP build (0.14, 0.15) also passes all 46 tests with four CPUs and supports Ethernet, SSH and telnet, SD updates and trial boots (`tryboot`). The Raspberry Pi 5 has been run only under QEMU.
 
 ## What it is now, in one picture
 
@@ -39,7 +39,7 @@ ICOUNT=1 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi4
 
 `-icount` runs every vCPU on one host thread, so the guest is slower in wall-clock time.
 
-`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which is not yet run on hardware: see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md).
+`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd` by a driver not yet run on the board; no network yet): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md).
 
 ### Debugging
 
@@ -155,7 +155,7 @@ Programs are built with `-g` and frame pointers; the copies inside the image are
 
 ## Booting on real hardware
 
-**Single-core hardware results.** A Raspberry Pi 4 Model B booted NSK from SD with these steps and passed all 44 tests in that build. With an Ethernet cable to a home router, `io-net` brings the link up at 1000 Mbit/s and gets an address by DHCP; `ping` and the remote shell on port 23 work from another machine. The Pi 5 has not been tried at all.
+**Hardware results.** A Raspberry Pi 4 Model B booted NSK from SD with these steps; the first single-core build passed 44 tests, the SMP builds pass all 46. With an Ethernet cable to a home router, `io-net` brings the link up at 1000 Mbit/s and gets an address by DHCP; `ping` and the remote shell on port 23 work from another machine. The Pi 5 has not been tried at all.
 
 There is no separate IFS file to install. The image filesystem is linked into the kernel, so the one file `build/rpi4/kernel8.img` (Pi 4) or `build/rpi5/kernel_2712.img` (Pi 5) is the whole system, in the place where a QNX BSP has `ifs-rpi4.bin`. On the card it is called `nsk-rpi4.img` or `nsk-rpi5.img`: a Raspberry Pi OS card already has a `kernel8.img`, which is Linux. The Pi firmware loads it from the FAT partition of the SD card, exactly as it loads a QNX IFS or a Linux kernel.
 
@@ -218,9 +218,23 @@ make BOARD=rpi4
 tools/netupdate.py 192.168.1.135          # the address io-net printed
 ```
 
-What it does, using the remote shell: `recv` stores the file as `/sd/nsk-rpi4.new`; `sum` reads it back from the card and the script compares size and CRC-32 with its own; only then `mv` makes it `nsk-rpi4.img`, keeping the previous image as `nsk-rpi4.old`; `reboot`. `--no-reboot` leaves out the last step, and `image --name file` sends any other file. If a new image does not boot, put the card in the PC and rename `nsk-rpi4.old` back.
+What it does, using the remote shell: `recv` stores the file as `/sd/nsk-rpi4.new`; `sum` reads it back from the card and the script compares size and CRC-32 with its own; only then `mv` makes it `nsk-rpi4.img`, keeping the previous image as `nsk-rpi4.old`; `reboot`. `--no-reboot` leaves out the last step, and `image --name file` sends any other file. If a new image does not boot, put the card in the PC and rename `nsk-rpi4.old` back, or send new images with `--tryboot` (below) so that this is never needed.
 
 The board server turns the green LED on and the red one off when it starts.
+
+### Trying a new image once (tryboot)
+
+A bad image sent the normal way needs the card in a PC. The firmware has a one-shot flag for this (the Raspberry Pi documentation calls it [tryboot](https://www.raspberrypi.com/documentation/computers/config_txt.html)): when it is set, the next start reads `tryboot.txt` instead of `config.txt`, and the firmware clears the flag before it starts what that file names. A crash or reset after it, or a power cycle, therefore brings back `config.txt` and the old kernel.
+
+```sh
+tools/netupdate.py 192.168.1.135 --tryboot
+```
+
+This sends the image as `/sd/nsk-try.img` (not the file `config.txt` names), makes `/sd/tryboot.txt` from `config.txt` with only the `kernel=` line changed (an existing `tryboot.txt` is left alone), and restarts the board with `reboot tryboot`. If the new kernel comes up and behaves, send it again without `--tryboot` to make it the normal one. `--name` changes the file name used on the card.
+
+By hand, on the board: `reboot tryboot` (or `reboot 0 tryboot`, the form Linux uses; the partition number must be 0) or `shutdown tryboot`. The board server sets the flag by posting the firmware mailbox tag `0x00038064` ("set reboot flags", bit 0 = tryboot) and then resets as usual; if the firmware refuses the tag, nothing reboots. That tag is not in the public firmware documentation: it is the one the Raspberry Pi Linux kernel uses.
+
+Checked on a real Pi 4: a trial image reported `nsk 0.15-try` after `reboot tryboot` (the serial log shows the firmware reading `tryboot.txt` and loading `nsk-try.img`), and the next plain `reboot` started the normal kernel again. Not checked: `shutdown tryboot`. On a Pi 4 Model B revision 1.0 or 1.1 the flag is kept in the EEPROM, which must then not be write-protected. On the Pi 5 it is untried.
 
 Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sdcard`), `SD=sd.img ./run.sh rpi4` uses it, and `tools/netupdate.py localhost --shell-port 2323 --connect-port 2324` talks to it.
 
@@ -259,7 +273,8 @@ Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sd
 | `start tunnel` | start the reverse tunnel of `/sd/tunnel.conf` (also started at boot): see "SSH from anywhere" |
 | `sendfile <port> <file>` | the opposite of `recv`: `nc <address> <port> > file` on the other machine fetches the file |
 | `sync` | write out what the SD card server still holds for open files (closing a file does it too) |
-| `led <green\|red> <on\|off>`, `reboot`, `shutdown` | Pi 4 only: the board's LEDs; reset the board; stop it so that it can be unplugged (both sync first; after `shutdown` the firmware halts until the power is cycled). `cat /dev/board` prints revision, MAC address, temperature, the clock frequency of the cores and whether the firmware is throttling them |
+| `led <green\|red> <on\|off>`, `reboot [tryboot]`, `shutdown [tryboot]` | Pi 4 only: the board's LEDs; reset the board (with `tryboot`: start from `tryboot.txt` once, see "Trying a new image once"); stop it so that it can be unplugged (both sync first; after `shutdown` the firmware halts until the power is cycled). `cat /dev/board` prints revision, MAC address, temperature, the clock frequency of the cores and whether the firmware is throttling them |
+| `temp` | Pi 4: the SoC temperature, the cores' clock in MHz and the firmware's throttling flags (`0`: not throttled), e.g. `temperature 47.2 C, cores 1500 MHz, throttled 0` |
 | `uptime` | time since boot |
 | `exit` | leave a remote shell (the console shell stays) |
 
@@ -318,7 +333,7 @@ Measured on the Raspberry Pi 4 build (`BOARD=rpi4`), idle after boot with 9 proc
 
 | What | Size |
 |---|---|
-| Kernel source (`src/`) | 3,559 lines |
+| Kernel source (`src/`) | 4,311 lines (3,559 before SMP; the other figures in this table are from that build) |
 | Kernel code, with the self tests and the image filesystem server that are linked into it | 68 KiB |
 | Kernel static data | 276 KiB, of which 128 KiB is the system log |
 | Kernel heap, reserved / in use | 4 MiB / 85 KiB |
@@ -531,7 +546,8 @@ user/board.c               Pi 4: LEDs, firmware mailbox, reboot (/dev/board)
 user/fs/                   devb-sdmmc: SDHCI driver, FAT file server for /sd
 third_party/fatfs/         FatFs R0.15a (ChaN, BSD-style licence), unchanged; our ffconf.h is in user/fs
 tools/tunnel-server.py     the public end of the reverse tunnel: run it on a machine anyone can reach
-tools/netupdate.py         host tool: send a new image to a running board, reboot it
+tools/netupdate.py         host tool: send a new image to a running board, reboot it (`--tryboot`: boot it once)
+tools/ext4test.c           host test of the ext2/3/4 reader: `cc -o ext4test tools/ext4test.c`, then `ext4test image.img dir [auto]` compares an image made by `mke2fs -d dir` with `dir`
 tools/mksd.sh              host tool: an SD card image for QEMU
 docs/SOCKETS.md            sockets: what works, how it works
 third_party/lwip/          lwIP 2.2.1 (BSD licence), unchanged

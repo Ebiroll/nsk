@@ -30,6 +30,7 @@
 #include "sock.h"
 #include "genet.h"
 #include "gem.h"
+#include "rtl8125.h"
 
 #include "lwip/init.h"
 #include "lwip/netif.h"
@@ -78,6 +79,8 @@ static const struct driver {
     { "GENET", genet_init, genet_link, genet_send, genet_recv, genet_irq_ack, 0, 0 },   /* Pi 4 */
     { "GEM (in RP1)", gem_init, gem_link, gem_send, gem_recv, gem_irq_ack, gem_irq_setup,
       NSK_INTR_FLAGS_EDGE },                                                            /* Pi 5 */
+    { "RTL8125 (PCIe)", rtl8125_init, rtl8125_link, rtl8125_send, rtl8125_recv, rtl8125_irq_ack,
+      0, 0 },                                                                           /* ROCK 5B */
 }, *drv = &drivers[0];
 
 static err_t link_output(struct netif *netif, struct pbuf *p)
@@ -139,7 +142,7 @@ int main(void)
 {
     uint64_t base = (uint64_t)__nsk_arg[0];
     int irq = (int)(__nsk_arg[1] & 0xffff), id = -1;    /* 0: no interrupt, the tick polls */
-    drv = &drivers[(__nsk_arg[1] >> 16) & 1];
+    drv = &drivers[(__nsk_arg[1] >> 16) & 3];
     uint8_t mac[6];
     struct sigevent ev;
     pthread_t t;

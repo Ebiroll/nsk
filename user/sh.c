@@ -586,8 +586,38 @@ static void board(const char *text)
         return;
     }
     if (write(fd, text, strlen(text)) < 0)
-        printf("board: '%s' refused (led green|red on|off, clock <MHz>, reboot, shutdown)\n", text);
+        printf("board: '%s' refused (led green|red on|off, clock <MHz>, reboot [tryboot], shutdown [tryboot])\n", text);
     close(fd);
+}
+
+/* "temp": the SoC temperature from the board server's status line
+ * ("revision .., MAC .., 47.2 C, emmc2 .., cores 1500 MHz (measured ..), throttled 0"). */
+static void temp(void)
+{
+    char buf[200];
+    int fd = open("/dev/board", O_RDONLY);
+    if (fd < 0) {
+        printf("no /dev/board on this board\n");
+        return;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        printf("temp: no answer from the board server\n");
+        return;
+    }
+    buf[n] = 0;
+    char *c = strstr(buf, " C,"), *cores = strstr(buf, "cores "), *thr = strstr(buf, "throttled ");
+    if (!c) {
+        printf("temp: no temperature in: %s", buf);
+        return;
+    }
+    char *start = c;
+    while (start > buf && start[-1] != ' ')
+        start--;
+    *c = 0;
+    int mhz = cores ? atoi(cores + 6) : 0;
+    printf("temperature %s C, cores %d MHz, throttled %s", start, mhz, thr ? thr + 10 : "?\n");
 }
 
 static void help(void)
@@ -613,7 +643,8 @@ static void help(void)
         "  dmesg [file]        the system log: all console output since boot, crash reports too",
         "                      (a name without / is stored in /sd/log; cores are in /sd/core)",
         "  sync                write files held back to the card",
-        "  led <green|red> <on|off>, reboot, shutdown      (boards with /dev/board)",
+        "  temp                Pi 4: SoC temperature, core clock, throttling (also in cat /dev/board)",
+        "  led <green|red> <on|off>, reboot [tryboot], shutdown      (boards with /dev/board)",
         "  clock <MHz>         Pi 4: the cores' frequency, e.g. 1500 or 600; cat /dev/board shows it",
         "  send <text>         MsgSend text to the echo server",
         "  bench               1000 message round trips",
@@ -646,6 +677,8 @@ static void run_line(char *line)
         ls(arg);
     } else if (!strcmp(line, "cat") && *arg) {
         cat(arg);
+    } else if (!strcmp(line, "temp")) {
+        temp();
     } else if (!strcmp(line, "uptime")) {
         uint64_t ns = ClockTime();
         printf("up %lu.%03lu s\n", ns / 1000000000UL, (ns / 1000000UL) % 1000);
@@ -729,10 +762,14 @@ static void run_line(char *line)
     } else if (!strcmp(line, "sync")) {
         sync();
     } else if (!strcmp(line, "reboot") || !strcmp(line, "shutdown")) {
+        /* optional argument "tryboot" (or "0 tryboot"): the next start uses tryboot.txt, once */
+        char cmd[48];
+        snprintf(cmd, sizeof(cmd), *arg ? "%s %s" : "%s", line, arg);
         sync();                                     /* files on the card */
-        printf(line[0] == 'r' ? "rebooting\n" : "shutting down: unplug when the green LED is off\n");
+        printf(line[0] == 'r' ? "rebooting%s\n" : "shutting down: unplug when the green LED is off%s\n",
+               strstr(arg, "tryboot") ? " (tryboot: tryboot.txt, once)" : "");
         usleep(100000);                             /* let the line out */
-        board(line);
+        board(cmd);
     } else if (!strcmp(line, "clock") && *arg) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "clock %s", arg);

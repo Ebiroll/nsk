@@ -60,6 +60,7 @@
 #define TAG_GET_CLOCK_MEASURED 0x00030047
 #define TAG_GET_THROTTLED   0x00030046
 #define TAG_SET_CLOCK_RATE  0x00038002
+#define TAG_SET_REBOOT_FLAGS 0x00038064   /* bit 0: tryboot (undocumented; see Linux firmware: raspberrypi) */
 #define CLOCK_ARM           3
 #define CLOCK_EMMC2         12          /* the SD card controller's input clock */
 #define TAG_SET_GPIO_STATE  0x00038041
@@ -204,8 +205,24 @@ static int command(char *line)
     char *end = line + strlen(line);
     while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' '))
         *--end = 0;
-    if (!strcmp(line, "reboot") || !strcmp(line, "shutdown")) {
-        reboot(line[0] == 's');
+    if (!strncmp(line, "reboot", 6) || !strncmp(line, "shutdown", 8)) {
+        /* "reboot", "reboot tryboot" or "reboot 0 tryboot" (and the same for
+         * shutdown). tryboot: the firmware loads tryboot.txt instead of
+         * config.txt once, on the next start; it clears the flag before it
+         * starts what that file names, so a crash or reset after it brings
+         * back config.txt. The flag is set first: if the firmware refuses, nothing reboots. */
+        int halt = line[0] == 's';
+        const char *rest = line + (halt ? 8 : 6);
+        if (*rest && *rest != ' ')
+            return -EINVAL;
+        if (strstr(rest, "tryboot")) {
+            uint32_t flags[1] = { 1 };
+            if (property(TAG_SET_REBOOT_FLAGS, flags, 1))
+                return -EIO;
+        } else if (*rest && strcmp(rest, " 0")) {
+            return -EINVAL;
+        }
+        reboot(halt);
         return 0;
     }
     if (!strncmp(line, "clock ", 6)) {

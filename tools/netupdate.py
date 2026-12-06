@@ -4,12 +4,20 @@
     tools/netupdate.py 192.168.1.135                    # build/rpi4/kernel8.img, then reboot
     tools/netupdate.py 192.168.1.135 --no-reboot
     tools/netupdate.py 192.168.1.135 some.file --name some.fil --no-reboot
+    tools/netupdate.py 192.168.1.135 --tryboot          # a trial boot: see below
 
 It talks to the board's remote shell and uses its recv, sum, mv and reboot
 commands: over telnet (port 23), or through your ssh client when the board
 has SSH keys and telnet is therefore off (your key must be one of them). The file is stored under a temporary name,
 read back from the card and compared (size and CRC-32) before it replaces
 the old one, which is kept as <name>.old.
+
+--tryboot is the fail-safe way: the image goes to /sd/nsk-try.img (not the file
+config.txt names), /sd/tryboot.txt is made from config.txt with its kernel= line
+pointing there (if there is none yet), and the board restarts with "reboot
+tryboot". The firmware then uses tryboot.txt for that one start only; if the new
+kernel hangs or crashes, power-cycle and the old config.txt and kernel are back.
+To keep a good new kernel, run netupdate again without --tryboot.
 """
 import argparse, os, re, select, socket, subprocess, sys, time, zlib
 
@@ -71,18 +79,39 @@ class Shell:
         return self.until(b"nsk# ", timeout)
 
 
+def make_tryboot_txt(sh, a):
+    """Make /sd/tryboot.txt from config.txt, naming the new image, unless there is one."""
+    if re.search(r"\btryboot\.txt\b", sh.run("ls /sd")):
+        print("netupdate: /sd/tryboot.txt is there already, left as it is (check its kernel= line)")
+        return
+    cfg = sh.run("cat /sd/config.txt").replace("\r", "")
+    lines = [l for l in cfg.split("\n")[1:] if not l.startswith("cat ")]   # the echoed command
+    if not any(l.startswith("kernel=") for l in lines):
+        raise SystemExit("netupdate: cannot read kernel= from /sd/config.txt:%s" % cfg)
+    text = "\n".join("kernel=" + a.name if l.startswith("kernel=") else l for l in lines).strip() + "\n"
+    sh.send("recv %d /sd/tryboot.txt" % a.data_port)
+    sh.until(b"listening")
+    with socket.create_connection((a.host, a.connect_port or a.data_port), timeout=10) as d:
+        d.sendall(text.encode())
+    sh.until(b"nsk# ", 30)
+    print("netupdate: /sd/tryboot.txt made from config.txt, kernel=%s" % a.name)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("host", help="the board's address")
     ap.add_argument("image", nargs="?", default="build/rpi4/kernel8.img")
-    ap.add_argument("--name", default="nsk-rpi4.img", help="file name on the card (in /sd)")
+    ap.add_argument("--name", help="file name on the card (in /sd); default nsk-rpi4.img, nsk-try.img with --tryboot")
     ap.add_argument("--shell-port", type=int, default=23)
     ap.add_argument("--ssh", action="store_true", help="use ssh even if telnet answers")
     ap.add_argument("--ssh-port", type=int, default=22)
     ap.add_argument("--data-port", type=int, default=2300, help="port the board listens on for the file")
     ap.add_argument("--connect-port", type=int, help="port to connect to for the file, if forwarded")
     ap.add_argument("--no-reboot", action="store_true")
+    ap.add_argument("--tryboot", action="store_true", help="boot the new image once, through tryboot.txt")
     a = ap.parse_args()
+    if a.name is None:
+        a.name = "nsk-try.img" if a.tryboot else "nsk-rpi4.img"
 
     data = open(a.image, "rb").read()
     want = "%d bytes, crc32 %08x" % (len(data), zlib.crc32(data))
@@ -126,7 +155,13 @@ def main():
         raise SystemExit("netupdate: %s is not in place:%s" % (a.name, listing))
     print("netupdate: %s replaced; the previous one is %s" % (final, old))
 
+    if a.tryboot:
+        make_tryboot_txt(sh, a)
     if a.no_reboot:
+        return
+    if a.tryboot:
+        sh.send("reboot tryboot")                   # the shell syncs first
+        print("netupdate: board is rebooting into %s, once (power-cycle to get config.txt back)" % a.name)
         return
     sh.send("reboot")                               # the shell syncs first
     print("netupdate: board is rebooting")
