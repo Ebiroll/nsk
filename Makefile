@@ -63,7 +63,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb
 USER_BINS   := $(patsubst %,$(O)/user/%,$(USER_PROGS))
 USER_LIB    := $(patsubst user/lib/%.c,$(O)/user/lib/%.o,$(wildcard user/lib/*.c))
 USER_CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \

@@ -26,3 +26,7 @@ void *mmap_device_memory(void *addr, size_t len, int prot, int flags, uint64_t p
  * address stored in *phys for the device. Needs I/O privilege. (In QNX:
  * mmap() with MAP_PHYS | MAP_ANON, then mem_offset().) */
 void *nsk_dma_alloc(size_t len, uint64_t *phys);
+/* Cached DMA memory, for bulk data: call nsk_dma_sync() on a buffer after
+ * writing it for the device, and before reading what the device wrote. */
+void *nsk_dma_alloc_cached(size_t len, uint64_t *phys);
+void  nsk_dma_sync(const void *p, size_t len);

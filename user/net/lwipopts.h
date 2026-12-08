@@ -35,19 +35,21 @@
 
 /* memory: all static, inside the io-net process */
 #define MEM_ALIGNMENT               8
-#define MEM_SIZE                    (128 * 1024)
+#define MEM_SIZE                    (512 * 1024)
 #define MEMP_NUM_PBUF               32
 #define MEMP_NUM_UDP_PCB            12  /* DNS takes one */
 #define MEMP_NUM_TCP_PCB            24
 #define MEMP_NUM_TCP_PCB_LISTEN     8
-#define MEMP_NUM_TCP_SEG            64
+#define MEMP_NUM_TCP_SEG            256
 #define PBUF_POOL_SIZE              64
 #define PBUF_POOL_BUFSIZE           1600
 
 #define TCP_MSS                     1460
 #define TCP_WND                     (8 * TCP_MSS)
-#define TCP_SND_BUF                 (8 * TCP_MSS)
-#define TCP_SND_QUEUELEN            32
+/* what one connection may have on its way: with 8 segments a sender got
+ * 1 MB/s, too little for camera frames */
+#define TCP_SND_BUF                 (44 * TCP_MSS)
+#define TCP_SND_QUEUELEN            176
 #define TCP_LISTEN_BACKLOG          0
 
 #define LWIP_STATS                  0

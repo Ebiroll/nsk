@@ -39,7 +39,7 @@ ICOUNT=1 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi4
 
 `-icount` runs every vCPU on one host thread, so the guest is slower in wall-clock time.
 
-`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd` by a driver not yet run on the board; no network yet): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md).
+`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md).
 
 ### Debugging
 
@@ -218,11 +218,39 @@ make BOARD=rpi4                           # or BOARD=rpi5
 tools/netupdate.py 192.168.1.135          # the address io-net printed
 ```
 
-The script asks the board which one it is (`cat /dev/board`; `--board rpi4|rpi5` says it instead) and sends `build/rpi4/kernel8.img` as `nsk-rpi4.img` or `build/rpi5/kernel_2712.img` as `nsk-rpi5.img`, the names in `sdcard/*/config.txt`. It warns if `config.txt` on the card boots another file. It uses telnet, or your `ssh` client when the board has keys (`--ssh-option OPT` passes `-o OPT` to ssh).
+The script asks the board which one it is (`cat /dev/board`; `--board rpi4|rpi5` says it instead) and sends `build/rpi4/kernel8.img` as `nsk-rpi4.img` or `build/rpi5/kernel_2712.img` as `nsk-rpi5.img`, the names in `sdcard/*/config.txt`. It warns if `config.txt` on the card boots another file. It uses telnet, or your `ssh` client when the board has keys (`--ssh-option OPT` passes `-o OPT` to ssh). On a ROCK 5B (it finds that from the kernel's log, or `--board rock5b`) it sends `build/rock5b/nsk.bin` as `nsk.bin`, the file U-Boot loads from the card's root; this needs a FAT card, an ext4 one is read-only.
 
 What it does, using the remote shell: `recv` stores the file as `/sd/nsk-rpi4.new`; `sum` reads it back from the card and the script compares size and CRC-32 with its own; only then `mv` makes it `nsk-rpi4.img`, keeping the previous image as `nsk-rpi4.old`; `reboot`. On the Pi 5 the board server (`user/board.c`) runs too, started by init: `reboot`, `shutdown`, `clock`, `temp` and `/dev/random` as on the Pi 4 (its LEDs are not driven yet), and `fan`. `--no-reboot` leaves out the last step, and `image --name file` sends any other file. If a new image does not boot, put the card in the PC and rename `nsk-rpi4.old` back, or send new images with `--tryboot` (below) so that this is never needed.
 
 The board server turns the green LED on and the red one off when it starts.
+
+### ROCK 5B: serving nsk.bin to U-Boot (TFTP)
+
+On the ROCK 5B, U-Boot can fetch `nsk.bin` from the PC, so a new build needs no card or stick. `tools/tftpd.py` is a read-only TFTP server that needs only Python 3 and serves the build folder as it is:
+
+```sh
+make BOARD=rock5b
+python3 tools/tftpd.py build/rock5b 192.168.1.242    # this PC's address; on Linux with sudo (port 69)
+```
+
+Under WSL 2 start it with the Windows Python (`python.exe tools/tftpd.py ...`), since WSL has a network of its own. The PC's firewall must let UDP port 69 in; `Loading: T T T` on the board means it does not. On Windows, once, in an administrator PowerShell:
+
+```
+New-NetFirewallRule -DisplayName "TFTP for NSK" -Direction Inbound -Protocol UDP -LocalPort 69 -Action Allow
+```
+
+At the U-Boot prompt, with the device tree already at 0x12000000:
+
+```
+pci enum
+setenv autoload no
+dhcp
+setenv serverip 192.168.1.242
+tftpboot 0x400000 nsk.bin
+booti 0x400000 - 0x12000000
+```
+
+[docs/UBOOT-ROCK5B.md](docs/UBOOT-ROCK5B.md) puts U-Boot and the device tree into the board's SPI flash and saves a boot order (SD card, USB drive, then this TFTP server), so that all of this happens by itself at power-on.
 
 ### Pi 5: clock, temperature and fan
 
@@ -566,6 +594,8 @@ user/fs/                   devb-sdmmc: SDHCI driver, FAT file server for /sd
 third_party/fatfs/         FatFs R0.15a (ChaN, BSD-style licence), unchanged; our ffconf.h is in user/fs
 tools/tunnel-server.py     the public end of the reverse tunnel: run it on a machine anyone can reach
 tools/netupdate.py         host tool: send a new image to a running board, reboot it (`--tryboot`: boot it once)
+tools/tftpd.py             host tool: read-only TFTP server, for U-Boot on the ROCK 5B to load nsk.bin from
+docs/UBOOT-ROCK5B.md       ROCK 5B: U-Boot in SPI flash, and a boot order that starts NSK by itself
 tools/ext4test.c           host test of the ext2/3/4 reader: `cc -o ext4test tools/ext4test.c`, then `ext4test image.img dir [auto]` compares an image made by `mke2fs -d dir` with `dir`
 tools/mksd.sh              host tool: an SD card image for QEMU
 docs/SOCKETS.md            sockets: what works, how it works

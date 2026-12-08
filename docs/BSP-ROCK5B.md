@@ -2,7 +2,7 @@
 
 `make BOARD=rock5b` builds `build/rock5b/nsk.bin`, an arm64 `Image` that U-Boot starts with `booti`.
 
-**State:** runs on a real ROCK 5B (first boot 2026-12-06). U-Boot 2026.04 (Armbian build, with TF-A v2.13) started it with `booti` at EL2; it printed `4 CPUs online`, `gic: v3` and passed all 46 self tests, with the 1.5 Mbaud console at the debug UART pins. The GICv3 code also runs as `BOARD=virt3` under QEMU. Not done: Ethernet (the board's NIC is a PCIe Realtek RTL8125, not the Pi's GENET), SD/eMMC, and a clock setting: the cores run at whatever clock the boot loader left, so timings (a 6.2 us message round trip in the first run, against about 3 us on a Pi 4) say little yet.
+**State:** runs on a real ROCK 5B (first boot 2026-12-06). U-Boot 2026.04 (Armbian build, with TF-A v2.13) started it with `booti` at EL2; it printed `4 CPUs online`, `gic: v3` and passed all 46 self tests, with the 1.5 Mbaud console at the debug UART pins. The GICv3 code also runs as `BOARD=virt3` under QEMU. The SD slot (read-only ext4) and the Ethernet (a PCIe Realtek RTL8125, `user/net/rtl8125.c`, polled; link came up at 100 Mbit/s) work too. The driver relies on U-Boot having run `pci enum`, which also gives the chip's BAR2 (PCI 0x40100000, CPU 0xa_0010_0000). Not done: eMMC, Ethernet interrupts, and a clock setting: the cores run at whatever clock the boot loader left, so timings (a 6.2 us message round trip in the first run, against about 3 us on a Pi 4) say little yet.
 
 **How it was started the first time.** The card in the SD slot was an Armbian one (U-Boot in the raw gap before its ext4 partition, which this U-Boot reads from `/boot/boot.scr`). Armbian itself did not boot (its root device name was wrong), but U-Boot did, so NSK was loaded by hand from a FAT USB stick and the Armbian card's own device tree, at the U-Boot prompt:
 
@@ -29,13 +29,15 @@ U-Boot here has `bootdelay` 0: to reach the prompt, hold a key down from before 
 
 Memory below the kernel (0 to 0x400000, where TF-A lives) is not mapped at all (`NO_MAP_BELOW_TEXT`), so that no access, not even a speculative one, reaches secure memory.
 
-No drivers for Ethernet or the LEDs yet: the network is loopback only.
+No driver for the LEDs yet. For the network, run `pci enum` in U-Boot before `booti` (boot.scr does); otherwise io-net says nothing answers and stays loopback only.
 
 **The SD slot (`/sd`).** `devb-sdmmc` serves the card in the slot, read-only, through a driver for the RK3588's DesignWare SD controller (`user/fs/dwmmc.c`, registers at 0xfe2c0000). It takes the controller over as U-Boot left it (U-Boot has just read from the card: the card is selected, 4 bits wide, the clock is running), so it touches neither the clock tree nor the pins and does not start the card again. Consequences: it needs U-Boot to have used the card (a boot from USB or eMMC with the card unused is not enough), it does not know the card's size, it assumes an SDHC/SDXC card, and it is polled FIFO I/O with no DMA. Writing is not implemented. If the controller does not answer, the log shows `dwmmc: no answer.` with the controller's registers.
 
 The server finds a partition on the card (MBR or GPT; FAT first, then ext2/3/4) and mounts it at `/sd`. The ext2/3/4 reader (`user/fs/ext4.c`) is read-only and needs no journal support to read a cleanly unmounted file system; it does not replay a journal, so after a crash it can show older data (the log says so). It handles 1 to 64 KiB blocks, extents and the old block maps, large directories, and symbolic links. It refuses inline data, encryption and a few other rare features. On the Armbian card of the first boot, `ls /sd/boot`, `cat /sd/boot/armbianEnv.txt` and so on show the Linux root file system. The reader is tested on the PC against images from `mke2fs -d` (ext2, ext3 and ext4, block sizes 1 to 4 KiB, 300 extents, sparse files, a 3,000-entry directory, symlinks) with `tools/ext4test.c`, and under QEMU through the emulated Pi 4 SD controller; the dw_mmc driver has run on the board: controller version 270a, a 32-bit FIFO, hold register on, and the Armbian card's 60 GB ext4 root file system listed and read under `/sd` (4 CPUs, 46 of 46 tests, the same boot).
 
 ## Booting
+
+[UBOOT-ROCK5B.md](UBOOT-ROCK5B.md) describes how U-Boot was put into the board's SPI flash, with a saved boot order that starts NSK from the SD card, a USB drive or a TFTP server without any typing. What follows is the manual way.
 
 You need U-Boot on the board (SPI flash or the card), mainline or Radxa's. Connect a 3.3 V USB serial adapter to the debug UART pins of the 40-pin header (pin 6 GND, pin 8 TX, pin 10 RX) and open it at **1500000** baud, e.g. `picocom -b 1500000 /dev/ttyUSB0`.
 

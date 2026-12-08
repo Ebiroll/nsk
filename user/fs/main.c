@@ -45,10 +45,21 @@ DRESULT disk_read(BYTE drive, BYTE *buf, LBA_t sector, UINT count)
     return sd_read((uint32_t)sector, buf, count) ? RES_ERROR : RES_OK;
 }
 
+static FATFS fs;
+
 DRESULT disk_write(BYTE drive, const BYTE *buf, LBA_t sector, UINT count)
 {
     (void)drive;
-    return sd_write((uint32_t)sector, buf, count) ? RES_ERROR : RES_OK;
+    if (!sd_write((uint32_t)sector, buf, count))
+        return RES_OK;
+    /* FatFs keeps a sector it could not write, tries again before every
+     * later read, and so fails those too: one refused write would make the
+     * whole card unreadable. Drop it; the caller still gets the error. */
+    static int said;
+    if (!said++)
+        printf("devb-sdmmc: writing to the card failed; the change is lost\n");
+    fs.wflag = 0;
+    return RES_ERROR;
 }
 
 DRESULT disk_ioctl(BYTE drive, BYTE cmd, void *buf)
@@ -72,7 +83,6 @@ struct open_file {
     DIR  dir;
 };
 static struct open_file files[MAX_OPEN];
-static FATFS fs;
 
 static struct open_file *find(int coid)
 {
@@ -148,7 +158,12 @@ static int do_open(struct open_file *o, const char *path, uint32_t flags)
 static int next_entry(struct open_file *o, struct dirent *d)
 {
     FILINFO st;
-    if (f_readdir(&o->dir, &st) != FR_OK || !st.fname[0])
+    FRESULT r = f_readdir(&o->dir, &st);
+    if (r != FR_OK) {
+        printf("devb-sdmmc: reading a directory failed (FatFs error %d)\n", (int)r);
+        return 0;
+    }
+    if (!st.fname[0])
         return 0;
     size_t n = strlen(st.fname);
     if (n >= sizeof(d->d_name))

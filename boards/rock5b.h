@@ -4,7 +4,8 @@
 #define BOARD_NAME        "radxa-rock5b"
 #define UART_DW_BASE      0xFEB50000UL  /* UART2, the debug header, 1.5 Mbit/s from U-Boot */
 #define SDMMC_BASE        0xFE2C0000UL  /* the SD card slot (dw_mmc): see user/fs/dwmmc.c */
-#define RTL_CFG_BASE      0xF4000000UL  /* config window of pcie@fe190000: the RTL8125, see user/net/rtl8125.c */
+#define RTL_BASE          0xA00100000UL /* the RTL8125's registers (BAR2 as U-Boot sets it: PCI 0x40100000 in
+                                           pcie@fe190000's 64-bit window at 0xa_0000_0000), see user/net/rtl8125.c */
 #define UART_IRQ          365           /* SPI 333 */
 #define GICD_BASE         0xFE600000UL  /* GIC-600: a GICv3 */
 #define GICR_BASE         0xFE680000UL

@@ -187,6 +187,7 @@ void mmu_enable(void)
     uint64_t sctlr;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1UL << 0) | (1UL << 2) | (1UL << 12); /* MMU, data cache, instruction cache */
+    sctlr |= 1UL << 26;                             /* UCI: EL0 may clean and invalidate its own cache lines (drivers with cached DMA buffers) */
     __asm__ volatile("msr sctlr_el1, %0; isb" :: "r"(sctlr) : "memory");
 }
 
@@ -373,14 +374,14 @@ int mmu_user_map_device(struct process *p, uint64_t va, uint64_t pa)
 /* Map one page of DMA memory at va: ordinary RAM, but uncached, so that
  * the device and the driver always see the same bytes. The kernel never
  * touches it through its own (cached) mapping while it is mapped here. */
-int mmu_user_map_dma(struct process *p, uint64_t va, void *page)
+int mmu_user_map_dma(struct process *p, uint64_t va, void *page, int cached)
 {
     uint64_t *e = user_pte(p, va, 1);
     if (!e)
         return -ENOMEM;
     if (*e & 1)
         return -EINVAL;
-    *e = V2P(page) | ATTR_IDX(2) | AF | SH_INNER | NG | AP_USER | PXN | UXN | SW_DMA | DESC_PAGE;
+    *e = V2P(page) | ATTR_IDX(cached ? 1 : 2) | AF | SH_INNER | NG | AP_USER | PXN | UXN | SW_DMA | DESC_PAGE;
     __asm__ volatile("dsb ishst" ::: "memory");
     return 0;
 }
@@ -407,7 +408,7 @@ void mmu_user_unmap(struct process *p, uint64_t va, size_t pages)
             /* No CPU may use the old translation once the page enters the pool. */
             __asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
                              :: "r"(va >> 12) : "memory");
-            if (!(old & SW_DEVICE))
+            if (!(old & (SW_DEVICE | SW_DMA)))  /* DMA memory: see mmu_user_destroy() */
                 page_free(P2V(old & ADDR_MASK));
         }
     }
@@ -433,7 +434,14 @@ uint64_t mmu_user_next(struct process *p, uint64_t va)
     return ~0UL;
 }
 
-/* Free every page and table of a process's lower half. */
+/* Free every page and table of a process's lower half.
+ *
+ * DMA memory is not freed. Its device may still be using it: a driver that
+ * is killed, or that ends without stopping its controller, leaves a USB or
+ * Ethernet controller writing into those pages. Back in the pool they would
+ * be handed to another process or to the kernel and be overwritten there
+ * (this froze the ROCK 5B when a running camera driver was slain). So they
+ * are lost until the next boot: a few MB per driver start. */
 void mmu_user_destroy(struct process *p)
 {
     if (this_cpu()->ttbr0 == V2P(p->l1))
@@ -447,7 +455,7 @@ void mmu_user_destroy(struct process *p)
                 continue;
             uint64_t *l3 = P2V(l2[j] & ADDR_MASK);
             for (int k = 0; k < 512; k++)
-                if ((l3[k] & 1) && !(l3[k] & SW_DEVICE))
+                if ((l3[k] & 1) && !(l3[k] & (SW_DEVICE | SW_DMA)))
                     page_free(P2V(l3[k] & ADDR_MASK));
             page_free(l3);
         }

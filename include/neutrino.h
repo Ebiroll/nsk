@@ -58,6 +58,7 @@ enum {
     __KER_NSK_RUN_IMAGE,
     __KER_NSK_RUNMASK,
     __KER_NSK_CPU,
+    __KER_NSK_POWER,
     __KER_NCALLS
 };
 
@@ -361,6 +362,11 @@ static inline int nsk_run_on(const char *path, long arg0, long arg1, int flags, 
 /* End process `pid` and everything it holds, as a fault in it would. This
  * is what the shell's slay uses. (QNX: SignalKill() with SIGTERM/SIGKILL;
  * NSK has no signals, so there is nothing for the process to catch.) */
+/* Reset (0) or power off (1) the board through the firmware (PSCI), on boards
+ * without a board server. Returns only if that is not possible: -ENOSYS. */
+static inline int nsk_power(int off)
+{ return (int)__kercall(__KER_NSK_POWER, off, 0, 0, 0, 0); }
+
 static inline int nsk_kill(int pid)
 { return (int)__kercall(__KER_NSK_KILL, pid, 0, 0, 0, 0); }
 

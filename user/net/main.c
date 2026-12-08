@@ -41,6 +41,7 @@
 #include "netif/ethernet.h"
 
 #define PULSE_IRQ       1
+#define PULSE_POLL      3           /* from the ticker, between ticks, when there is no interrupt */
 #define PULSE_TICK      2
 
 static int chid, coid;
@@ -75,12 +76,13 @@ static const struct driver {
     uint32_t (*irq_ack)(void);
     int      (*irq_setup)(void);    /* for a driver that finds its interrupt itself; else NULL */
     unsigned   irq_flags;
+    void     (*tick)(void);     /* once a second, or NULL */
 } drivers[] = {
-    { "GENET", genet_init, genet_link, genet_send, genet_recv, genet_irq_ack, 0, 0 },   /* Pi 4 */
+    { "GENET", genet_init, genet_link, genet_send, genet_recv, genet_irq_ack, 0, 0, 0 },   /* Pi 4 */
     { "GEM (in RP1)", gem_init, gem_link, gem_send, gem_recv, gem_irq_ack, gem_irq_setup,
-      NSK_INTR_FLAGS_EDGE },                                                            /* Pi 5 */
+      NSK_INTR_FLAGS_EDGE, 0 },                                                            /* Pi 5 */
     { "RTL8125 (PCIe)", rtl8125_init, rtl8125_link, rtl8125_send, rtl8125_recv, rtl8125_irq_ack,
-      0, 0 },                                                                           /* ROCK 5B */
+      0, 0, rtl8125_tick },                                                                           /* ROCK 5B */
 }, *drv = &drivers[0];
 
 static err_t link_output(struct netif *netif, struct pbuf *p)
@@ -112,8 +114,15 @@ static void receive_frames(void)
     size_t len;
     while ((len = drv->recv(frame)) != 0) {
         struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
-        if (!p)
-            continue;                                   /* out of buffers: drop */
+        if (!p) {                                       /* out of buffers: drop */
+            static unsigned dropped, said;
+            dropped++;
+            if (ClockTime() / 1000000000ULL != said) {
+                said = (unsigned)(ClockTime() / 1000000000ULL);
+                printf("io-net: out of packet buffers, %u frames dropped so far\n", dropped);
+            }
+            continue;
+        }
         pbuf_take(p, frame, (u16_t)len);
         if (nif.input(p, &nif) != ERR_OK)
             pbuf_free(p);
@@ -128,12 +137,19 @@ static void status_changed(struct netif *netif)
 
 /* ---- main loop -------------------------------------------------------------------- */
 
+static volatile int polled;                 /* the MAC has no interrupt: the ticker asks for polls */
+
 static void *ticker(void *arg)
 {
     (void)arg;
-    for (;;) {
-        usleep(10000);
-        MsgSendPulse(coid, 10, PULSE_TICK, 0);
+    for (unsigned n = 0;; n++) {
+        if (!polled) {
+            usleep(10000);
+            MsgSendPulse(coid, 10, PULSE_TICK, 0);
+        } else {                                /* no interrupt: look for frames every ms */
+            usleep(1000);
+            MsgSendPulse(coid, 10, n % 10 ? PULSE_POLL : PULSE_TICK, 0);
+        }
     }
     return 0;
 }
@@ -163,6 +179,7 @@ int main(void)
         else
             printf("polled");
         printf(", MAC %02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        polled = !irq;
         if (irq) {
             SIGEV_PULSE_INIT(&ev, coid, 21, PULSE_IRQ, 0);
             id = InterruptAttachEvent(irq, &ev, drv->irq_flags);
@@ -199,6 +216,8 @@ int main(void)
 
         if (rcvid > 0) {
             sock_message(rcvid, &info, &msg);
+            if (polled)
+                receive_frames();               /* a busy sender must see its ACKs */
         } else if (rcvid < 0) {
             continue;
         } else if (msg.pulse.code == _PULSE_CODE_DISCONNECT) {
@@ -210,7 +229,11 @@ int main(void)
             drv->irq_ack();
             receive_frames();
             InterruptUnmask(irq, id);
+        } else if (msg.pulse.code == PULSE_POLL) {
+            receive_frames();
         } else if (msg.pulse.code == PULSE_TICK) {
+            if (base && drv->tick && ticks % 100 == 0)
+                drv->tick();
             if (base && ticks++ % 50 == 0) {    /* twice a second: has the link changed? */
                 int speed = 0, now = drv->link(&speed);
                 if (now != link) {

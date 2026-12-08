@@ -332,7 +332,7 @@ long proc_munmap(struct process *p, uint64_t va, size_t len)
 /* DMA memory for a driver: physically contiguous, uncached, with its
  * physical address reported so it can be given to the device. (QNX:
  * mmap() with MAP_PHYS | MAP_ANON, then mem_offset().) */
-long proc_mmap_dma(struct process *p, size_t len, uint64_t *phys)
+long proc_mmap_dma(struct process *p, size_t len, uint64_t *phys, int cached)
 {
     if (!p || !p->io)
         return -EPERM;
@@ -344,7 +344,7 @@ long proc_mmap_dma(struct process *p, size_t len, uint64_t *phys)
         return -ENOMEM;
     uint64_t va = p->dev_next;
     for (size_t i = 0; i < pages; i++) {
-        int r = mmu_user_map_dma(p, va + i * PAGE_SIZE, mem + i * PAGE_SIZE);
+        int r = mmu_user_map_dma(p, va + i * PAGE_SIZE, mem + i * PAGE_SIZE, cached);
         if (r) {                                    /* out of page-table memory */
             for (size_t j = i; j < pages; j++)      /* the mapped part goes with the process */
                 page_free(mem + j * PAGE_SIZE);

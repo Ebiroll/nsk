@@ -131,6 +131,21 @@ static long cpu_on(uint64_t mpidr, unsigned id)
 }
 #endif
 
+long psci_power(int off)
+{
+#ifdef SPIN_TABLE
+    (void)off;
+    return -ENOSYS;
+#else
+    register uint64_t x0 __asm__("x0") = off ? 0x84000008 : 0x84000009;   /* SYSTEM_OFF, SYSTEM_RESET */
+    if (psci_conduit == PSCI_SMC)
+        __asm__ volatile("smc #0" : "+r"(x0) :: CPU_ON_CLOBBERS);
+    else if (psci_conduit == PSCI_HVC)
+        __asm__ volatile("hvc #0" : "+r"(x0) :: CPU_ON_CLOBBERS);
+    return -ENOSYS;
+#endif
+}
+
 void smp_start(const void *dtb, int firmware_el)
 {
     int count = discover(dtb);

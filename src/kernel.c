@@ -1420,6 +1420,8 @@ static long kernel_call(struct frame *f)
     }
     case __KER_NSK_CPU:
         return cpu_id();
+    case __KER_NSK_POWER:
+        return psci_power((int)a0);
     case __KER_NSK_RUNMASK: {
         unsigned old = current->runmask;
         if ((unsigned long)a0 & ~(unsigned long)online_cpus)
@@ -1564,7 +1566,7 @@ static long kernel_call(struct frame *f)
         uint64_t phys = 0;
         if (!user_ok(current, (void *)a1, sizeof(phys), 1))
             return -EFAULT;
-        long va = proc_mmap_dma(current->proc, (size_t)a0, &phys);
+        long va = proc_mmap_dma(current->proc, (size_t)a0, &phys, a2 == 1);
         if (va > 0)
             xcopy(current, (void *)a1, 0, &phys, sizeof(phys));
         return va;

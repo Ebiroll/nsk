@@ -8,7 +8,7 @@
 #include "sync.h"
 #include "smp.h"
 
-#define NSK_VERSION     "0.15"
+#define NSK_VERSION     "0.16"
 
 #define MAX_THREADS     96          /* an idle system on four cores uses 26 */
 #define MAX_CHANNELS    32
@@ -204,7 +204,7 @@ void  mmu_drop_identity(void);
 void  mmu_user_switch(struct process *p);
 int   mmu_user_map(struct process *p, uint64_t va, void *page, int writable, int executable);
 int   mmu_user_map_device(struct process *p, uint64_t va, uint64_t pa);
-int   mmu_user_map_dma(struct process *p, uint64_t va, void *page);
+int   mmu_user_map_dma(struct process *p, uint64_t va, void *page, int cached);
 void *page_alloc_contig(size_t pages);
 void *mmu_user_ptr(struct process *p, uint64_t va, int write);
 void  mmu_user_destroy(struct process *p);
@@ -227,7 +227,7 @@ size_t page_free_count(void);
 int   proc_spawn(const char *path, long arg0, long arg1, int io, const char *stdio);
 int   proc_spawn_image(const uint8_t *image, size_t size, const char *path, long arg0, long arg1,
                        int io, const char *stdio);
-long  proc_mmap_dma(struct process *p, size_t len, uint64_t *phys);
+long  proc_mmap_dma(struct process *p, size_t len, uint64_t *phys, int cached);
 long  proc_mmap_anon(struct process *p, size_t len);
 long  proc_munmap(struct process *p, uint64_t va, size_t len);
 long  proc_mmap_device(struct process *p, uint64_t pa, size_t len);

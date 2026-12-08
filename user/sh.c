@@ -52,6 +52,8 @@ static void ls(const char *path)
         n++;
         if (S_ISDIR(e->d_mode))
             printf("  d%03o %8s  %s/\n", e->d_mode & 0777, "-", e->d_name);
+        else if (S_ISCHR(e->d_mode))
+            printf("  c%03o %8s  %s\n", e->d_mode & 0777, "-", e->d_name);
         else if (S_ISLNK(e->d_mode))
             printf("  l%03o %8s  %s@\n", e->d_mode & 0777, "-", e->d_name);
         else
@@ -492,7 +494,12 @@ static void dmesg(const char *path)
         printf("dmesg: cannot create %s (error %d)\n", path, errno);
         return;
     }
-    while ((n = nsk_log_read(&pos, buf, sizeof(buf))) > 0)
+    /* Printing to the console adds to the log, so read only up to where it
+     * ended when we started, or dmesg would chase its own output forever. */
+    uint64_t stop = 0;
+    while (nsk_log_read(&stop, buf, sizeof(buf)) > 0)
+        ;
+    while (pos < stop && (n = nsk_log_read(&pos, buf, pos + sizeof(buf) > stop ? (size_t)(stop - pos) : sizeof(buf))) > 0)
         if (write(out, buf, (size_t)n) != n)
             break;
     if (*path) {
@@ -838,7 +845,13 @@ static void run_line(char *line)
         printf(line[0] == 'r' ? "rebooting%s\n" : "shutting down: unplug when the green LED is off%s\n",
                strstr(arg, "tryboot") ? " (tryboot: tryboot.txt, once)" : "");
         usleep(100000);                             /* let the line out */
-        board(cmd);
+        int fd = open("/dev/board", O_WRONLY);
+        if (fd >= 0) {
+            close(fd);
+            board(cmd);
+        } else if (nsk_power(line[0] == 's') == -ENOSYS) {      /* no board server: the firmware (PSCI) */
+            printf("%s: this board cannot do it\n", line);
+        }
     } else if (!strcmp(line, "clock") && *arg) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "clock %s", arg);

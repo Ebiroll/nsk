@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <nsk.h>
 #include "iomsg.h"
+#include "nskinfo.h"
 
 /*
  * File descriptors are connection ids, as in QNX, and read() and write()
@@ -118,18 +119,61 @@ int close(int fd)
 
 /* ---- directories ------------------------------------------------------------ */
 
-struct _dir { int fd; struct dirent ent; };
+/* A directory is what its server lists, plus the names that servers have
+ * registered below it: /dev/ser1 shows up in /dev, and /dev and /sd in /.
+ * QNX's path manager does this merge; here the C library does it, from the
+ * kernel's name table. A directory can consist of registered names only
+ * (/dev): then there is no server behind it and fd is -1. */
+struct _dir { int used, fd, next; char path[64]; struct dirent ent; };
 static struct _dir dirs[4];                     /* no malloc yet: a few at a time */
+
+/* The part of a registered name directly below dir, or 0: "ser1" for
+ * /dev/ser1 in /dev, "dev" for it in /. *leaf says if the name ends there. */
+static const char *name_below(const char *dir, const char *name, size_t *len, int *leaf)
+{
+    size_t n = strlen(dir);
+    if (strncmp(name, dir, n) || name[n] != '/' || !name[n + 1])
+        return 0;
+    const char *part = name + n + 1, *end = strchr(part, '/');
+    *len = end ? (size_t)(end - part) : strlen(part);
+    *leaf = !end;
+    return part;
+}
+
+static int max_names(void)
+{
+    struct nsk_sys_info sys;
+    return nsk_info(NSK_INFO_SYS, 0, &sys) ? 0 : sys.max_names;
+}
 
 DIR *opendir(const char *path)
 {
     for (int i = 0; i < 4; i++)
-        if (!dirs[i].fd) {
-            int fd = open(path, O_RDONLY);
-            if (fd < 0)
+        if (!dirs[i].used) {
+            struct _dir *d = &dirs[i];
+            size_t n = strlen(path);
+            while (n && path[n - 1] == '/')
+                n--;                            /* "/" becomes "", "/dev/" "/dev" */
+            if (n >= sizeof(d->path)) {
+                errno = EINVAL;
                 return 0;
-            dirs[i].fd = fd;
-            return &dirs[i];
+            }
+            memcpy(d->path, path, n);
+            d->path[n] = 0;
+            d->next = 0;
+            d->fd = open(path, O_RDONLY);
+            if (d->fd < 0) {                    /* no server: registered names, then? */
+                struct nsk_name_info nm;
+                size_t len;
+                int leaf, found = 0, max = max_names();
+                for (int k = 0; k < max && !found; k++)
+                    found = !nsk_info(NSK_INFO_NAME, k, &nm) &&
+                            name_below(d->path, nm.path, &len, &leaf);
+                if (!found)
+                    return 0;                   /* errno is open's */
+            }
+            d->used = 1;
+            return d;
         }
     errno = ENFILE;
     return 0;
@@ -137,17 +181,46 @@ DIR *opendir(const char *path)
 
 struct dirent *readdir(DIR *d)
 {
-    struct _io_read hdr = { _IO_READ, sizeof(hdr), sizeof(d->ent), _IO_XTYPE_READDIR, 0 };
-    long r = MsgSend(d->fd, &hdr, sizeof(hdr), &d->ent, sizeof(d->ent));
-    if (r < 0)
-        fail(r);
-    return r > 0 ? &d->ent : 0;
+    if (d->fd >= 0 && d->next == 0) {
+        struct _io_read hdr = { _IO_READ, sizeof(hdr), sizeof(d->ent), _IO_XTYPE_READDIR, 0 };
+        long r = MsgSend(d->fd, &hdr, sizeof(hdr), &d->ent, sizeof(d->ent));
+        if (r > 0)
+            return &d->ent;
+        if (r < 0) {
+            fail(r);
+            return 0;                           /* a file, or the server failed */
+        }
+    }
+    int max = max_names();
+    while (d->next < max) {
+        struct nsk_name_info nm, other;
+        size_t len, olen;
+        int leaf, oleaf, k = d->next++, seen = 0;
+        const char *part, *o;
+        if (nsk_info(NSK_INFO_NAME, k, &nm) || !(part = name_below(d->path, nm.path, &len, &leaf)))
+            continue;
+        for (int j = 0; j < k && !seen; j++)    /* /dev only once in / */
+            seen = !nsk_info(NSK_INFO_NAME, j, &other) &&
+                   (o = name_below(d->path, other.path, &olen, &oleaf)) != 0 &&
+                   olen == len && !memcmp(o, part, len);
+        if (seen || len >= sizeof(d->ent.d_name))
+            continue;
+        memset(&d->ent, 0, sizeof(d->ent));
+        memcpy(d->ent.d_name, part, len);
+        d->ent.d_namelen = (uint16_t)len;
+        d->ent.d_reclen = sizeof(d->ent);
+        /* a name in /dev is a device; elsewhere it is where a filesystem sits */
+        int dev = leaf && !strncmp(nm.path, "/dev/", 5);
+        d->ent.d_mode = dev ? S_IFCHR | 0666 : S_IFDIR | 0755;
+        return &d->ent;
+    }
+    return 0;
 }
 
 int closedir(DIR *d)
 {
-    int r = close(d->fd);
-    d->fd = 0;
+    int r = d->fd >= 0 ? close(d->fd) : 0;
+    d->used = 0;
     return r;
 }
 
@@ -161,6 +234,29 @@ void *nsk_dma_alloc(size_t len, uint64_t *phys)
         return MAP_FAILED;
     }
     return (void *)r;
+}
+
+/* The same, but cached: fast to read and write (uncached memory is some ten
+ * times slower), and the driver must call nsk_dma_sync() on a buffer before
+ * the device reads what the driver wrote, and before the driver reads what
+ * the device wrote. */
+void *nsk_dma_alloc_cached(size_t len, uint64_t *phys)
+{
+    long r = __kercall(__KER_MMAP_DMA, (long)len, (long)phys, 1, 0, 0);
+    if (r < 0) {
+        errno = (int)-r;
+        return MAP_FAILED;
+    }
+    return (void *)r;
+}
+
+/* Write the cache's copy of [p, p+len) to memory and forget it. */
+void nsk_dma_sync(const void *p, size_t len)
+{
+    uintptr_t a = (uintptr_t)p & ~63ul, end = (uintptr_t)p + len;
+    for (; a < end; a += 64)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 long write(int fd, const void *buf, size_t n)

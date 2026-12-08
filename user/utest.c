@@ -148,9 +148,18 @@ static void t_files(void)
     CHECK(d && closedir(d) == 0);
     d = opendir("/");
     files = 0;
-    while (d && readdir(d))
+    int has_dev = 0;
+    while (d && (e = readdir(d)) != 0) {
         files++;
-    CHECK(files == 2);                                      /* etc and proc */
+        has_dev += !strcmp(e->d_name, "dev") && S_ISDIR(e->d_mode);
+    }
+    CHECK(files >= 3 && has_dev == 1);                      /* etc, proc; dev from the registered names */
+    if (d) closedir(d);
+    d = opendir("/dev");                                    /* registered names only, no server */
+    int has_ser = 0;
+    while (d && (e = readdir(d)) != 0)
+        has_ser += !strcmp(e->d_name, "ser1") && S_ISCHR(e->d_mode);
+    CHECK(d && has_ser == 1);
     if (d) closedir(d);
     CHECK(opendir("/nowhere") == 0);
 

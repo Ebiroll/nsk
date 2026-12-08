@@ -486,10 +486,13 @@ static void test_driver(void)
     int id = InterruptAttachEvent(irq, &ev, 0);              /* free again? */
     InterruptDetach(id);
     ChannelDestroy(chid);
+    /* devtest's 4 pages of DMA memory stay away on purpose: a device may
+     * still be writing there (see mmu_user_destroy) */
+    int back = pages - free_pages() == 4;
     ksnprintf(d, sizeof(d), "client got %ld, name %s, irq %d, pages %s", r, gone ? "LEFT" : "gone", id,
-              pages == free_pages() ? "back" : "LEAKED");
+              back ? "back, DMA memory kept" : "LEAKED");
     result("driver process cleanup", pid > 0 && seen == (1u | (1u << 1) | (1u << 2)) && coid > 0 &&
-           r == -ESRCH && !gone && id == irq && pages == free_pages(), d);
+           r == -ESRCH && !gone && id == irq && back, d);
 
     int unpriv = nsk_run("/proc/boot/devtest", 0, 0);       /* without privilege: exits at once */
     delay(10);
@@ -656,19 +659,20 @@ void *init_main(void *arg)
         printf("init: no RP1: no Ethernet, loopback only\n");
         nsk_run("/proc/boot/io-net", 0, 0);
     }
-#elif defined(RTL_CFG_BASE)
+#elif defined(RTL_BASE)
     /* The ROCK 5B's Ethernet is a PCIe chip that U-Boot must have enumerated
-     * (boot.scr does "pci enum"). Reading the config window of a link that is
-     * not up may fault, so a throw-away process looks first. */
+     * (boot.scr does "pci enum"). Reading registers that are not there may
+     * fault, so a throw-away process looks first (TxConfig, offset 0x40). */
     fault_expected = 1;
-    nsk_run_io("/proc/boot/probe", (long)RTL_CFG_BASE, 0);
+    nsk_run_io("/proc/boot/probe", (long)RTL_BASE + 0x40, 0);
     for (int i = 0; i < 300 && !name_exists("/dev/probe"); i++)
         delay(1);
     fault_expected = 0;
     if (name_exists("/dev/probe")) {
-        nsk_run_io("/proc/boot/io-net", (long)RTL_CFG_BASE, 2 << 16);   /* driver 2, polled */
+        nsk_run_io("/proc/boot/io-net", (long)RTL_BASE, 2 << 16);   /* driver 2, polled */
     } else {
-        printf("init: no PCIe Ethernet (U-Boot did not run pci enum?): loopback only\n");
+        printf("init: nothing answers at %lx (U-Boot did not run pci enum?): no Ethernet, loopback only\n",
+               (unsigned long)RTL_BASE);
         nsk_run("/proc/boot/io-net", 0, 0);
     }
 #else

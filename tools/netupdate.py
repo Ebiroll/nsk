@@ -105,16 +105,21 @@ def make_tryboot_txt(sh, a):
     print("netupdate: /sd/tryboot.txt made from config.txt, kernel=%s" % a.name)
 
 
-BOARDS = {"rpi4": "build/rpi4/kernel8.img", "rpi5": "build/rpi5/kernel_2712.img"}
+BOARDS = {"rpi4": "build/rpi4/kernel8.img", "rpi5": "build/rpi5/kernel_2712.img",
+          "rock5b": "build/rock5b/nsk.bin"}
+NAMES = {"rock5b": "nsk.bin"}                       # what U-Boot loads; the Pis: nsk-<board>.img
 
 
 def which_board(sh):
-    """rpi4 or rpi5, from what /dev/board says; None if it cannot tell."""
+    """rpi4 or rpi5, from what /dev/board says, or rock5b from the kernel's
+    first lines in the log; None if it cannot tell."""
     out = sh.run("cat /dev/board", 30)
     if "raspberrypi5" in out:
         return "rpi5"
     if "revision" in out:                           # the Pi 4 board server's status line
         return "rpi4"
+    if "radxa-rock5b" in sh.run("dmesg", 60):       # "board   : radxa-rock5b"
+        return "rock5b"
     return None
 
 
@@ -130,7 +135,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("host", help="the board's address")
     ap.add_argument("image", nargs="?", help="default: the board's kernel image in build/<board>/")
-    ap.add_argument("--board", choices=sorted(BOARDS), help="rpi4 or rpi5; default: ask the board")
+    ap.add_argument("--board", choices=sorted(BOARDS), help="rpi4, rpi5 or rock5b; default: ask the board")
     ap.add_argument("--name", help="file name on the card (in /sd); default nsk-<board>.img, nsk-try.img with --tryboot")
     ap.add_argument("--shell-port", type=int, default=23)
     ap.add_argument("--ssh", action="store_true", help="use ssh even if telnet answers")
@@ -148,12 +153,12 @@ def main():
     # read as /dev/random and never end)
     board = a.board or which_board(sh)
     if board is None and (a.image is None or a.name is None):
-        raise SystemExit("netupdate: cannot tell which board this is: give --board rpi4 or --board rpi5")
+        raise SystemExit("netupdate: cannot tell which board this is: give --board rpi4, rpi5 or rock5b")
     print("netupdate: board %s" % (board or "(not known: using the image and name given)"))
     if a.image is None:
         a.image = BOARDS[board]
     if a.name is None:
-        a.name = "nsk-try.img" if a.tryboot else "nsk-%s.img" % board
+        a.name = "nsk-try.img" if a.tryboot else NAMES.get(board, "nsk-%s.img" % board)
 
     data = open(a.image, "rb").read()
     want = "%d bytes, crc32 %08x" % (len(data), zlib.crc32(data))
@@ -166,7 +171,8 @@ def main():
         time.sleep(3)
         if "not found" in sh.run("ls /sd"):
             raise SystemExit("netupdate: the board has no /sd (no card, or the SD card server failed)")
-    if board != "rpi5" and "no /dev/board" in sh.run("led green on") and not a.no_reboot:
+    # the Pi 4's board server does the reboot; the ROCK 5B resets through its firmware
+    if board == "rpi4" and "no /dev/board" in sh.run("led green on") and not a.no_reboot:
         print(sh.run("start board", 30).strip())    # reboot goes through it (Pi 4)
     if a.name.endswith(".img") and not a.tryboot:
         check_config(sh, a.name)

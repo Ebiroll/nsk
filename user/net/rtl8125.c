@@ -4,11 +4,13 @@
  * rtl8169.c, which drives the same chip.
  *
  * Like the Pi 5's RP1, the chip sits behind PCIe and NSK does not bring the
- * link up: U-Boot does ("pci enum", which boot.scr runs). U-Boot also
- * assigns the BARs, so the driver reads BAR2 from the chip's configuration
- * space through the controller's config window, makes sure memory space
- * and bus mastering are on, and uses that. DMA addresses are plain physical
- * addresses (the RK3588's inbound window passes RAM through below 4 GiB).
+ * link up: U-Boot does ("pci enum", which boot.scr runs), and it also
+ * assigns the BARs and turns on memory space and bus mastering. The driver
+ * is given the CPU address of BAR2. On the board seen, U-Boot put it at PCI
+ * address 0x40100000, in the 64-bit window that the controller
+ * (pcie@fe190000) shows to the CPU at 0xa_0000_0000: 0xa_0010_0000. DMA
+ * addresses are plain physical addresses (the controller's inbound window
+ * passes RAM through below 4 GiB).
  */
 #include <errno.h>
 #include <stdio.h>
@@ -17,8 +19,6 @@
 #include <sys/mman.h>
 #include <nsk.h>
 #include "rtl8125.h"
-
-#define FALLBACK_BAR    0xf4200000UL    /* where U-Boot normally puts BAR2 */
 
 #define MAC0            0x00
 #define MAR0            0x08
@@ -50,8 +50,8 @@
 #define LS              0x10000000u
 #define RX_ERR          0x00200000u     /* RES */
 
-#define NRX             16
-#define NTX             8
+#define NRX             64
+#define NTX             64
 #define BUF_SIZE        2048
 #define MAX_FRAME       1518
 
@@ -69,60 +69,39 @@ static inline void wr8(uint32_t o, uint8_t v) { reg[o] = v; }
 static inline void wr16(uint32_t o, uint16_t v) { *(volatile uint16_t *)(reg + o) = v; }
 static inline uint16_t rd16(uint32_t o) { return *(volatile uint16_t *)(reg + o); }
 
-int rtl8125_init(uint64_t cfg_window, uint8_t mac[6])
+static uint64_t ring_phys, rx_phys, tx_phys;
+static uint8_t my_mac[6];
+static unsigned rx_frames, tx_frames, tx_full, tx_full_run, rx_bad, quiet_ticks, resets, resyncs, overruns;
+
+/* Reset the chip and set up both rings. At first start it also reads the
+ * MAC address; later (a recovery) it writes the same address back. */
+static int hw_start(int first)
 {
-    uint64_t bar = FALLBACK_BAR, ring_phys, rx_phys, tx_phys;
-
-    volatile uint32_t *cfg = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0,
-                                                cfg_window);
-    if (cfg == MAP_FAILED)
-        return -errno;
-    if (cfg[0] != 0x812510ec) {                 /* vendor 10ec, device 8125 */
-        printf("rtl8125: config window at %lx shows %08x, not the RTL8125\n",
-               (unsigned long)cfg_window, cfg[0]);
-        return -ENOENT;
-    }
-    uint32_t bar2 = cfg[0x18 / 4];
-    if (!(bar2 & 1) && (bar2 & ~0xfu))          /* a memory BAR with an address */
-        bar = bar2 & ~0xfu;
-    printf("rtl8125: BAR2 %lx, command %04x\n", (unsigned long)bar, cfg[4 / 4] & 0xffff);
-    cfg[4 / 4] = (cfg[4 / 4] & 0xffff) | 0x6;   /* memory space, bus master */
-
-    reg = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, bar);
-    volatile struct desc *rings = nsk_dma_alloc((NRX + NTX) * sizeof(struct desc) + 256, &ring_phys);
-    rx_buf = nsk_dma_alloc(NRX * BUF_SIZE, &rx_phys);
-    tx_buf = nsk_dma_alloc(NTX * BUF_SIZE, &tx_phys);
-    if ((void *)reg == MAP_FAILED || (void *)rings == MAP_FAILED ||
-        rx_buf == MAP_FAILED || tx_buf == MAP_FAILED)
-        return -errno;
-    /* descriptor rings must be 256-byte aligned */
-    uint64_t skew = (256 - (ring_phys & 255)) & 255;
-    rings = (volatile struct desc *)((uint8_t *)rings + skew);
-    ring_phys += skew;
-
     wr8(CHIPCMD, CMD_RESET);
     int i;
     for (i = 0; i < 1000 && (rd8(CHIPCMD) & CMD_RESET); i++)
         usleep(10);
     uint32_t tc = rd32(TXCONFIG);
-    unsigned xid = (((tc & 0x7c000000) + ((tc & 0x00800000) << 2)) >> 24) & 0xff;
-    printf("rtl8125: TxConfig %08x (chip version %02x)\n", tc, xid);
+    if (first) {
+        unsigned xid = (((tc & 0x7c000000) + ((tc & 0x00800000) << 2)) >> 24) & 0xff;
+        printf("rtl8125: TxConfig %08x (chip version %02x)\n", tc, xid);
+    }
     if (tc == 0xffffffffu || i == 1000)
         return -ENOENT;
 
-    for (int k = 0; k < 6; k++)
-        mac[k] = rd8(MAC0 + k);
-    if (!(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) || (mac[0] & 1)) {
-        static const uint8_t fallback[6] = { 0x02, 0x4e, 0x53, 0x4b, 0x00, 0x06 };
-        memcpy(mac, fallback, 6);
-        wr8(CFG9346, 0xc0);
+    if (first) {
         for (int k = 0; k < 6; k++)
-            wr8(MAC0 + k, mac[k]);
-        wr8(CFG9346, 0x00);
+            my_mac[k] = rd8(MAC0 + k);
+        if (!(my_mac[0] | my_mac[1] | my_mac[2] | my_mac[3] | my_mac[4] | my_mac[5]) || (my_mac[0] & 1)) {
+            static const uint8_t fallback[6] = { 0x02, 0x4e, 0x53, 0x4b, 0x00, 0x06 };
+            memcpy(my_mac, fallback, 6);
+            wr8(CFG9346, 0xc0);
+            for (int k = 0; k < 6; k++)
+                wr8(MAC0 + k, my_mac[k]);
+            wr8(CFG9346, 0x00);
+        }
     }
 
-    rxd = rings;
-    txd = rings + NRX;
     for (unsigned k = 0; k < NRX; k++) {
         uint64_t b = rx_phys + (uint64_t)k * BUF_SIZE;
         rxd[k].vlan = 0;
@@ -138,10 +117,14 @@ int rtl8125_init(uint64_t cfg_window, uint8_t mac[6])
         txd[k].status = k == NTX - 1 ? EOR : 0;
     }
     rx_slot = tx_slot = 0;
+    __asm__ volatile("dmb sy" ::: "memory");
 
     wr16(INTRMASK, 0);                          /* polled */
     wr16(INTRSTATUS, 0xffff);
     wr8(CFG9346, 0xc0);
+    if (!first)
+        for (int k = 0; k < 6; k++)
+            wr8(MAC0 + k, my_mac[k]);
     wr16(RXMAXSIZE, 0x0800);
     wr32(RXCONFIG, (7u << 13) | (7u << 8) | 0x0e |       /* FIFO, DMA burst; broadcast+multicast+mine */
                    (rd32(RXCONFIG) & 0xff7e1880u));
@@ -157,6 +140,64 @@ int rtl8125_init(uint64_t cfg_window, uint8_t mac[6])
     return 0;
 }
 
+int rtl8125_init(uint64_t bar, uint8_t mac[6])
+{
+    reg = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, bar);
+    volatile struct desc *rings = nsk_dma_alloc((NRX + NTX) * sizeof(struct desc) + 256, &ring_phys);
+    rx_buf = nsk_dma_alloc(NRX * BUF_SIZE, &rx_phys);
+    tx_buf = nsk_dma_alloc(NTX * BUF_SIZE, &tx_phys);
+    if ((void *)reg == MAP_FAILED || (void *)rings == MAP_FAILED ||
+        rx_buf == MAP_FAILED || tx_buf == MAP_FAILED)
+        return -errno;
+    /* descriptor rings must be 256-byte aligned */
+    uint64_t skew = (256 - (ring_phys & 255)) & 255;
+    rings = (volatile struct desc *)((uint8_t *)rings + skew);
+    ring_phys += skew;
+    rxd = rings;
+    txd = rings + NRX;
+
+    int r = hw_start(1);
+    if (r == 0)
+        memcpy(mac, my_mac, 6);
+    return r;
+}
+
+/* Called once a second. A receiver that hears nothing at all for a long
+ * time on a live network has probably stopped: say what the chip reports,
+ * then reset it and start again. */
+void rtl8125_tick(void)
+{
+    static unsigned last_rx;
+    if (rx_frames != last_rx) {
+        last_rx = rx_frames;
+        quiet_ticks = 0;
+    } else {
+        quiet_ticks++;
+    }
+    uint16_t isr = rd16(INTRSTATUS);
+    wr16(INTRSTATUS, isr);                      /* write 1 to clear: the next look is news */
+    if (isr & 0x50) {                           /* no free descriptor, or the FIFO ran over */
+        if (overruns++ < 8)
+            printf("rtl8125: receiver overrun (ISR %04x), %u frames so far\n", isr, rx_frames);
+    }
+    if (quiet_ticks < 10 && tx_full_run < 20)
+        return;
+    printf("rtl8125: %s: ISR %04x CMD %02x PHY %04x RXCFG %08x rx slot %u tx slot %u desc %08x "
+           "rx %u tx %u txfull %u bad %u resyncs %u overruns %u resets %u: resetting\n",
+           tx_full_run >= 20 ? "transmitter stuck" : "no frames for 10 s",
+           isr, rd8(CHIPCMD), rd16(PHYSTATUS), rd32(RXCONFIG), rx_slot,
+           tx_slot, txd[tx_slot].status, rx_frames, tx_frames, tx_full, rx_bad, resyncs, overruns, resets);
+    printf("rtl8125: rx descriptors:");
+    for (unsigned k = 0; k < NRX; k++)
+        if (!(rxd[k].status & OWN) || k == rx_slot)
+            printf(" %u:%08x", k, rxd[k].status);
+    printf("\n");
+    resets++;
+    quiet_ticks = 0;
+    tx_full_run = 0;
+    hw_start(0);
+}
+
 int rtl8125_link(int *speed)
 {
     uint8_t st = rd8(PHYSTATUS);
@@ -170,8 +211,14 @@ int rtl8125_link(int *speed)
 int rtl8125_send(const void *frame, size_t len)
 {
     volatile struct desc *d = &txd[tx_slot];
-    if (d->status & OWN)
+    for (int i = 0; i < 2000 && (d->status & OWN); i++)        /* a burst: the chip sends a frame in 12 us */
+        __asm__ volatile("yield");
+    if (d->status & OWN) {
+        tx_full++;
+        tx_full_run++;
         return -EAGAIN;
+    }
+    tx_full_run = 0;
     if (len > MAX_FRAME)
         return -EINVAL;
     uint8_t *buf = tx_buf + tx_slot * BUF_SIZE;
@@ -181,8 +228,11 @@ int rtl8125_send(const void *frame, size_t len)
         len = 60;
     }
     d->vlan = 0;
+    __asm__ volatile("dmb sy" ::: "memory");
     d->status = OWN | FS | LS | (tx_slot == NTX - 1 ? EOR : 0) | (uint32_t)len;
     tx_slot = (tx_slot + 1) % NTX;
+    tx_frames++;
+    __asm__ volatile("dmb sy" ::: "memory");
     wr8(TXPOLL, 0x01);
     return 0;
 }
@@ -192,15 +242,31 @@ size_t rtl8125_recv(void *out)
     for (;;) {
         volatile struct desc *d = &rxd[rx_slot];
         uint32_t st = d->status;
-        if (st & OWN)
-            return 0;
+        if (st & OWN) {
+            /* Nothing here. If the chip has filled a descriptor further on,
+             * it and we no longer agree on the place: go to where it is. */
+            unsigned k;
+            for (k = 1; k < NRX && (rxd[(rx_slot + k) % NRX].status & OWN); k++)
+                ;
+            if (k == NRX)
+                return 0;
+            if (resyncs++ < 8)
+                printf("rtl8125: receive ring out of step: at %u, the chip at %u\n",
+                       rx_slot, (rx_slot + k) % NRX);
+            rx_slot = (rx_slot + k) % NRX;
+            continue;
+        }
         size_t len = st & 0x3fff;               /* includes the 4-byte CRC */
         int good = (st & FS) && (st & LS) && !(st & RX_ERR) && len > 4 && len - 4 <= MAX_FRAME;
         if (good) {
             len -= 4;
             memcpy(out, rx_buf + rx_slot * BUF_SIZE, len);
+            rx_frames++;
+        } else {
+            rx_bad++;
         }
         d->vlan = 0;
+        __asm__ volatile("dmb sy" ::: "memory");
         d->status = OWN | (rx_slot == NRX - 1 ? EOR : 0) | BUF_SIZE;
         rx_slot = (rx_slot + 1) % NRX;
         if (good)

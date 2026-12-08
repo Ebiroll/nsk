@@ -30,6 +30,7 @@ static inline unsigned cpu_id(void)
 static inline struct cpu *this_cpu(void) { return &cpus[cpu_id()]; }
 
 void smp_start(const void *dtb, int firmware_el);
+long psci_power(int off);       /* PSCI SYSTEM_RESET or SYSTEM_OFF; returns -ENOSYS if there is none */
 void kernel_lock(void);
 void kernel_unlock(void);
 #endif

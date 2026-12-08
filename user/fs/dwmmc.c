@@ -10,10 +10,11 @@
  * the clock tree (the SoC's clock controller) or the pins, and does not
  * start the card again. It does not know the card's size (that needs the
  * card's address, which only the initialisation sequence sees); sd_sectors()
- * is 0. Cards are taken to be block addressed (SDHC and SDXC).
+ * is 0. Block or byte addressing (SDHC/SDXC or an older card of 2 GB or less) is found
+ * by reading a sector whose content is known from sector 0, both ways.
  *
  * Polled, programmed I/O through the data FIFO, one command per transfer.
- * Read-only for now: sd_write() refuses.
+ * Writing is one block per command (WRITE_BLOCK): slow, and simple.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +51,7 @@
 
 #define ST_FIFO_COUNT(s) (((s) >> 17) & 0x1fff)
 #define ST_DATA_BUSY    (1u << 9)
+#define ST_FIFO_FULL    (1u << 3)
 
 #define CMD_RESP        (1u << 6)
 #define CMD_RESP_LONG   (1u << 7)
@@ -153,6 +155,8 @@ static int read_data(uint8_t *buf, unsigned bytes)
     }
 }
 
+static int byte_addressed;                      /* SDSC: the argument is a byte offset */
+
 static int transfer(uint32_t sector, uint8_t *buf, unsigned count)
 {
     if (wait_clear(R_STATUS, ST_DATA_BUSY, 500))
@@ -160,11 +164,66 @@ static int transfer(uint32_t sector, uint8_t *buf, unsigned count)
     wr(R_BLKSIZ, 512);
     wr(R_BYTCNT, count * 512);
     uint32_t flags = CMD_RESP | CMD_CRC | CMD_DATA | CMD_WAIT_PREV | (count > 1 ? CMD_AUTO_STOP : 0);
-    if (command(count > 1 ? 18 : 17, sector, flags, 0) || read_data(buf, count * 512)) {
+    if (command(count > 1 ? 18 : 17, byte_addressed ? sector * 512 : sector, flags, 0) || read_data(buf, count * 512)) {
         recover();
         return -1;
     }
     return 0;
+}
+
+/* Is this sector the start of a FAT volume? */
+static int fat_start(const uint8_t *b)
+{
+    return b[510] == 0x55 && b[511] == 0xaa && (b[0] == 0xeb || b[0] == 0xe9) && b[11] == 0 && b[12] == 2;
+}
+
+/* Does `sector` hold what we expect there (kind 0: a FAT volume's start or an
+ * ext2/3/4 superblock two sectors on; kind 1: the first sector of a FAT, which
+ * begins with the media byte and 0xff)? */
+static int expected_at(uint32_t sector, int kind, uint8_t media)
+{
+    static uint8_t b[512];
+    if (transfer(sector, b, 1))
+        return 0;
+    if (kind == 1)
+        return b[0] == media && b[1] == 0xff;
+    if (fat_start(b))
+        return 1;
+    return !transfer(sector + 2, b, 1) && b[56] == 0x53 && b[57] == 0xef;
+}
+
+/* SDHC and SDXC cards take a sector number, older cards (2 GB and less) a
+ * byte offset, and without the card's start-up sequence nothing says which
+ * this one is. So look for something whose place is known from sector 0
+ * (the same either way): the first partition, or a FAT's first sector. */
+static void find_addressing(const uint8_t *s0)
+{
+    uint32_t where = 0;
+    int kind = 0;
+    uint8_t media = 0;
+    if (fat_start(s0)) {                            /* no partition table: the volume starts at 0 */
+        where = (uint32_t)(s0[14] | s0[15] << 8);   /* reserved sectors: the FAT comes next */
+        kind = 1;
+        media = s0[21];
+    } else if (s0[510] == 0x55 && s0[511] == 0xaa) {
+        for (int i = 0; i < 4 && !where; i++) {
+            const uint8_t *e = s0 + 446 + 16 * i;
+            if (e[4])
+                where = (uint32_t)e[8] | (uint32_t)e[9] << 8 | (uint32_t)e[10] << 16 | (uint32_t)e[11] << 24;
+        }
+    }
+    if (!where)
+        return;
+    if (expected_at(where, kind, media))
+        return;                                     /* sector numbers: the usual case */
+    byte_addressed = 1;
+    if (expected_at(where, kind, media)) {
+        printf("dwmmc: an old card (2 GB or less): addressed by byte\n");
+        return;
+    }
+    byte_addressed = 0;
+    printf("dwmmc: cannot tell how the card is addressed (looked at sector %u): taking sector numbers\n",
+           (unsigned)where);
 }
 
 int sd_read(uint32_t sector, uint8_t *buf, unsigned count)
@@ -173,8 +232,12 @@ int sd_read(uint32_t sector, uint8_t *buf, unsigned count)
         unsigned n = count > 128 ? 128 : count;     /* 64 KiB per command */
         int tries = 3;
         while (transfer(sector, buf, n))
-            if (!--tries)
+            if (!--tries) {
+                static unsigned said;
+                if (said++ < 8)
+                    printf("dwmmc: reading %u sectors at %u failed\n", n, (unsigned)sector);
                 return -1;
+            }
         sector += n;
         buf += 512 * n;
         count -= n;
@@ -182,10 +245,71 @@ int sd_read(uint32_t sector, uint8_t *buf, unsigned count)
     return 0;
 }
 
+/* One 512-byte block to the card: WRITE_BLOCK, the data pushed into the
+ * FIFO as it has room, then the wait while the card programs it. */
+static int write_block(uint32_t sector, const uint8_t *buf)
+{
+    if (wait_clear(R_STATUS, ST_DATA_BUSY, 2000))
+        recover();
+    wr(R_BLKSIZ, 512);
+    wr(R_BYTCNT, 512);
+    uint32_t flags = CMD_RESP | CMD_CRC | CMD_DATA | CMD_WRITE | CMD_WAIT_PREV;
+    if (command(24, byte_addressed ? sector * 512 : sector, flags, 0))
+        goto fail;
+    unsigned done = 0, unit = fifo_unit;
+    uint64_t end = ClockTime() + 1000000000ull;
+    while (done < 512) {
+        uint32_t st = rd(R_RINTSTS);
+        if ((st & INT_ERRORS) || ClockTime() > end)
+            goto fail;
+        if (rd(R_STATUS) & ST_FIFO_FULL)
+            continue;
+        if (unit == 8) {
+            uint64_t w;
+            memcpy(&w, buf + done, 8);
+            *(volatile uint64_t *)(reg + data_off) = w;
+        } else if (unit == 2) {
+            uint16_t w;
+            memcpy(&w, buf + done, 2);
+            *(volatile uint16_t *)(reg + data_off) = w;
+        } else {
+            uint32_t w;
+            memcpy(&w, buf + done, 4);
+            wr(data_off, w);
+        }
+        done += unit;
+    }
+    end = ClockTime() + 2000000000ull;
+    for (;;) {                                      /* "data transfer over": the card took the block */
+        uint32_t st = rd(R_RINTSTS);
+        if (st & INT_ERRORS)
+            goto fail;
+        if (st & INT_DATA_DONE)
+            break;
+        if (ClockTime() > end)
+            goto fail;
+    }
+    if (wait_clear(R_STATUS, ST_DATA_BUSY, 2000))   /* the card holds the line while it programs */
+        goto fail;
+    return 0;
+fail:
+    recover();
+    return -1;
+}
+
 int sd_write(uint32_t sector, const uint8_t *buf, unsigned count)
 {
-    (void)sector; (void)buf; (void)count;
-    return -1;                                      /* not yet */
+    for (unsigned i = 0; i < count; i++) {
+        int tries = 3;
+        while (write_block(sector + i, buf + 512 * i))
+            if (!--tries) {
+                static unsigned said;
+                if (said++ < 8)
+                    printf("dwmmc: writing sector %u failed\n", (unsigned)(sector + i));
+                return -1;
+            }
+    }
+    return 0;
 }
 
 uint64_t sd_sectors(void)
@@ -217,6 +341,7 @@ int sd_init(uint64_t reg_base, uint32_t clock_hz)
         if (!transfer(0, probe, 1)) {
             printf("dwmmc: controller version %x, %u-bit FIFO, hold register %s\n", (unsigned)ver,
                    fifo_unit * 8, hold ? "on" : "off");
+            find_addressing(probe);
             return 0;
         }
     }
