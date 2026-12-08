@@ -1,0 +1,126 @@
+libpeer ICE: peer-reflexive candidates, and a clean start for each offer.
+
+- A valid binding request from an address that is none of the remote
+  candidates adds it as a peer-reflexive candidate (RFC 8445 7.3.1.3), and it
+  is checked at once. Browsers hide their own addresses behind mDNS names;
+  without this, a browser on the same network as the device (or behind a
+  NAT that maps it differently than for STUN) could never connect.
+- The pair being checked is kept until it succeeds or fails, so such a
+  triggered check is not overtaken by older pairs.
+- agent_clear_candidates() also forgets the selected and nominated pairs:
+  before, the next session skipped ICE and used the last one's path.
+
+diff --git a/src/agent.c b/src/agent.c
+index d3a41a2..63e1487 100644
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -21,6 +21,10 @@ void agent_clear_candidates(Agent* agent) {
+   agent->local_candidates_count = 0;
+   agent->remote_candidates_count = 0;
+   agent->candidate_pairs_num = 0;
++  /* a new session: nothing of the last one's checks */
++  agent->nominated_pair = NULL;
++  agent->selected_pair = NULL;
++  agent->binding_request_pending = 0;
+ }
+ 
+ int agent_create(Agent* agent) {
+@@ -362,6 +366,59 @@ int agent_send_binding_request(Agent* agent) {
+   return ret;
+ }
+ 
++/* A valid check came from addr. If that is none of the peer's candidates
++ * (a browser hides its own addresses behind mDNS names, and a NAT may map
++ * it differently), it is a peer-reflexive candidate (RFC 8445 7.3.1.3):
++ * add it, and check it at once (a triggered check) instead of after all
++ * the other pairs. */
++static void agent_learn_peer_reflexive(Agent* agent, Address* addr) {
++  char addr_string[ADDRSTRLEN];
++  IceCandidate* c;
++  IceCandidatePair* pair;
++  int i;
++  for (i = 0; i < agent->remote_candidates_count; i++) {
++    Address* a = &agent->remote_candidates[i].addr;
++    if (a->family == addr->family && a->port == addr->port &&
++        (addr->family != AF_INET || a->sin.sin_addr.s_addr == addr->sin.sin_addr.s_addr) &&
++        (addr->family != AF_INET6 || memcmp(&a->sin6.sin6_addr, &addr->sin6.sin6_addr, 16) == 0)) {
++      return;
++    }
++  }
++  if (agent->remote_candidates_count >= AGENT_MAX_CANDIDATES ||
++      agent->candidate_pairs_num >= AGENT_MAX_CANDIDATE_PAIRS || agent->local_candidates_count == 0) {
++    return;
++  }
++  c = &agent->remote_candidates[agent->remote_candidates_count++];
++  memset(c, 0, sizeof(*c));
++  snprintf(c->foundation, sizeof(c->foundation), "prflx%d", agent->remote_candidates_count);
++  c->component = 1;
++  snprintf(c->transport, sizeof(c->transport), "UDP");
++  c->type = ICE_CANDIDATE_TYPE_PRFLX;
++  c->priority = (110u << 24) | (65535u << 8) | 255u;
++  memcpy(&c->addr, addr, sizeof(Address));
++
++  pair = &agent->candidate_pairs[agent->candidate_pairs_num++];
++  memset(pair, 0, sizeof(*pair));
++  pair->local = &agent->local_candidates[0];
++  pair->remote = c;
++  pair->priority = pair->local->priority + c->priority;
++  pair->state = ICE_CANDIDATE_STATE_FROZEN;
++
++  addr_to_string(addr, addr_string, sizeof(addr_string));
++  LOGI("peer-reflexive candidate %s:%d", addr_string, addr->port);
++
++  if (agent->nominated_pair && agent->nominated_pair->state == ICE_CANDIDATE_STATE_SUCCEEDED) {
++    return;
++  }
++  if (agent->nominated_pair && agent->nominated_pair->state == ICE_CANDIDATE_STATE_INPROGRESS) {
++    agent->nominated_pair->state = ICE_CANDIDATE_STATE_FROZEN;  // tried again later
++  }
++  agent->binding_request_pending = 0;
++  agent->nominated_pair = pair;
++  pair->state = ICE_CANDIDATE_STATE_INPROGRESS;
++  pair->conncheck = 0;
++}
++
+ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* addr) {
+   StunMessage msg;
+   StunHeader* header;
+@@ -372,6 +429,9 @@ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* ad
+         memcpy(agent->transaction_id, header->transaction_id, sizeof(header->transaction_id));
+         agent_create_binding_response(agent, &msg, addr);
+         agent_socket_send(agent, addr, msg.buf, msg.size);
++        if (agent->selected_pair == NULL) {
++          agent_learn_peer_reflexive(agent, addr);
++        }
+       }
+       break;
+     default:
+@@ -521,6 +581,19 @@ int agent_connectivity_check(Agent* agent) {
+ 
+ int agent_select_candidate_pair(Agent* agent) {
+   int i;
++  IceCandidatePair* pair = agent->nominated_pair;
++  /* go on with the pair being checked: it may be a triggered check, out of order */
++  if (pair && pair >= agent->candidate_pairs && pair < agent->candidate_pairs + agent->candidate_pairs_num) {
++    if (pair->state == ICE_CANDIDATE_STATE_SUCCEEDED) {
++      return 0;
++    }
++    if (pair->state == ICE_CANDIDATE_STATE_INPROGRESS) {
++      if (++pair->conncheck < AGENT_CONNCHECK_MAX) {
++        return 0;
++      }
++      pair->state = ICE_CANDIDATE_STATE_FAILED;
++    }
++  }
+   for (i = 0; i < agent->candidate_pairs_num; i++) {
+     if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_FROZEN) {
+       // nominate this pair
+@@ -536,7 +609,7 @@ int agent_select_candidate_pair(Agent* agent) {
+       agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_FAILED;
+     } else if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_FAILED) {
+     } else if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_SUCCEEDED) {
+-      // agent->selected_pair = &agent->candidate_pairs[i];
++      agent->nominated_pair = &agent->candidate_pairs[i];
+       return 0;
+     }
+   }

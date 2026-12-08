@@ -19,6 +19,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include "nskinfo.h"
+#include "sockmsg.h"
 
 static void cat(const char *path)
 {
@@ -585,8 +586,14 @@ static void board(const char *text)
         printf("no /dev/board on this board\n");
         return;
     }
-    if (write(fd, text, strlen(text)) < 0)
-        printf("board: '%s' refused (led green|red on|off, clock <MHz>, reboot [tryboot], shutdown [tryboot])\n", text);
+    if (write(fd, text, strlen(text)) >= 0)
+        ;
+    else if (errno == EPERM)
+        printf("board: the firmware kept the cores' clock (see 'temp'); "
+               "force_turbo=1 in config.txt pins it at the maximum\n");
+    else
+        printf("board: '%s' refused (led green|red on|off (Pi 4), clock <MHz>, fan <0-255>|auto (Pi 5), "
+               "reboot [tryboot], shutdown [tryboot])\n", text);
     close(fd);
 }
 
@@ -594,7 +601,7 @@ static void board(const char *text)
  * ("revision .., MAC .., 47.2 C, emmc2 .., cores 1500 MHz (measured ..), throttled 0"). */
 static void temp(void)
 {
-    char buf[200];
+    char buf[256];
     int fd = open("/dev/board", O_RDONLY);
     if (fd < 0) {
         printf("no /dev/board on this board\n");
@@ -620,6 +627,50 @@ static void temp(void)
     printf("temperature %s C, cores %d MHz, throttled %s", start, mhz, thr ? thr + 10 : "?\n");
 }
 
+/* ip: the network interfaces, as io-net sees them. */
+static void ip_cmd(void)
+{
+    int fd = nsk_path_open("/dev/socket");
+    if (fd < 0) {
+        printf("ip: no network process (/dev/socket)\n");
+        return;
+    }
+    struct _io_sock m = { _IO_SOCK, SOCK_OP_IFINFO, 0, 0, 0, 0 };
+    struct sock_ifinfo list[SOCK_IF_MAX];
+    long n = MsgSend(fd, &m, sizeof(m), list, sizeof(list));
+    ConnectDetach(fd);
+    if (n < 0) {
+        printf("ip: io-net does not answer (%ld)\n", n);
+        return;
+    }
+    for (long i = 0; i < n && i < SOCK_IF_MAX; i++) {
+        struct sock_ifinfo *f = &list[i];
+        struct in_addr a = { f->addr }, k = { f->mask }, g = { f->gw };
+        int bits = 0;
+        for (uint32_t v = ntohl(f->mask); v & 0x80000000u; v <<= 1)
+            bits++;
+        int loop = f->name[0] == 'l';
+        printf("%-4s %s, %s%s%s", f->name, f->flags & SOCK_IF_UP ? "UP" : "DOWN",
+               loop ? "loopback" : f->flags & SOCK_IF_LINK ? "link up" : "NO LINK (cable?)",
+               f->flags & SOCK_IF_DEFAULT ? ", default route" : "", f->flags & SOCK_IF_DHCP ? ", DHCP" : "");
+        if (f->mtu)
+            printf(", mtu %u", f->mtu);
+        printf("\n");
+        if (!loop)
+            printf("     ether %02x:%02x:%02x:%02x:%02x:%02x\n",
+                   f->mac[0], f->mac[1], f->mac[2], f->mac[3], f->mac[4], f->mac[5]);
+        if (f->addr) {
+            printf("     inet %s/%d", inet_ntoa(a), bits);
+            printf(" (mask %s)", inet_ntoa(k));
+            if (f->gw && !loop)
+                printf(" gateway %s", inet_ntoa(g));
+            printf("\n");
+        } else {
+            printf("     no address%s\n", f->name[0] != 'l' && (f->flags & SOCK_IF_LINK) ? " yet (DHCP is asking)" : "");
+        }
+    }
+}
+
 static void help(void)
 {
     static const char *const text[] = {
@@ -627,12 +678,14 @@ static void help(void)
         "  ps                  threads (* = inherited priority, fp = has FP context), names",
         "  top                 the same, live: CPU and memory bars, busiest threads first",
         "  free                memory: total, used, free",
+        "  ip                  network interfaces: link, MAC and IP addresses",
+        "  jtag [on|off]       the CPU debug port (SWD/JTAG): state, pins, how to switch it on",
         "  ls [dir]            list a directory, e.g. ls /proc/boot",
         "  cat <file>          print a file",
         "  run <file> [a0 [a1]]  run a program, e.g. run /proc/boot/hello or run /sd/myprog",
         "                      (runio: with I/O privilege, as a driver)",
         "  debug <file> [port] run a program under a gdb server (port 2345): see its message",
-        "  start board | sd    Pi 4: the LED/reboot server (/dev/board); the SD card (/sd)",
+        "  start board | sd    Pi 4: the board server (/dev/board), if it is not running; the SD card (/sd)",
         "  cp <from> <to>, mv <from> <to>, rm <file>, mkdir <dir>, sum <file>   (writing: /sd only)",
         "  recv <port> <file>  store what a TCP connection sends: nc <address> <port> < file",
         "  sendfile <port> <file>  the other way: nc <address> <port> > file",
@@ -643,9 +696,10 @@ static void help(void)
         "  dmesg [file]        the system log: all console output since boot, crash reports too",
         "                      (a name without / is stored in /sd/log; cores are in /sd/core)",
         "  sync                write files held back to the card",
-        "  temp                Pi 4: SoC temperature, core clock, throttling (also in cat /dev/board)",
-        "  led <green|red> <on|off>, reboot [tryboot], shutdown      (boards with /dev/board)",
-        "  clock <MHz>         Pi 4: the cores' frequency, e.g. 1500 or 600; cat /dev/board shows it",
+        "  temp                Pi 4/5: SoC temperature, core clock, throttling, fan (also in cat /dev/board)",
+        "  led <green|red> <on|off>   Pi 4; reboot [tryboot], shutdown   (boards with /dev/board)",
+        "  clock <MHz>         Pi 4/5: the cores' frequency, e.g. 1500 or 600; cat /dev/board shows it",
+        "  fan <0-255>|auto    Pi 5: the fan at a fixed speed (0 off, 255 full), or by temperature",
         "  send <text>         MsgSend text to the echo server",
         "  bench               1000 message round trips",
         "  spin <prio> <ms>    busy thread (above prio 20 it starves this shell for a while)",
@@ -698,7 +752,15 @@ static void run_line(char *line)
             nsk_kill(pid);
         }
     } else if (!strcmp(line, "start") && *arg) {
-        /* The Pi 4's optional servers, with their register addresses. */
+        /* The Pi 4's optional servers, with their register addresses. Not
+         * when one is running already: init starts them, and on the Pi 5
+         * those addresses are RAM. */
+        int fd = !strcmp(arg, "board") ? open("/dev/board", O_RDONLY) : !strcmp(arg, "sd") ? open("/sd", O_RDONLY) : -1;
+        if (fd >= 0) {
+            close(fd);
+            printf("start: %s is running already\n", arg);
+            return;
+        }
         int pid = !strcmp(arg, "board") ? nsk_run_io("/proc/boot/board", 0xfe000000L, 0) :
                   !strcmp(arg, "sd") ? nsk_run_io("/proc/boot/devb-sdmmc", 0xfe340000L, 0) :
                   !strcmp(arg, "tunnel") ? nsk_run("/proc/boot/relay", 0, 0) : -EINVAL;
@@ -722,6 +784,13 @@ static void run_line(char *line)
         else
             printf("run: %s: %s (%d)\n", arg, pid == -ENOENT ? "not found" :
                    pid == -ENOEXEC ? "not an aarch64 ELF executable" : "failed", pid);
+    } else if (!strcmp(line, "jtag")) {
+        long op = !*arg ? 0 : !strcmp(arg, "on") ? 1 : !strcmp(arg, "off") ? 2 : -1;
+        int pid = op < 0 ? -EINVAL : launch("/proc/boot/jtag", op, 0, NSK_RUN_IO);
+        if (pid < 0)
+            printf(op < 0 ? "usage: jtag [on|off]\n" : "jtag: cannot start (%d)\n", pid);
+    } else if (!strcmp(line, "ip") || !strcmp(line, "ifconfig")) {
+        ip_cmd();
     } else if (!strcmp(line, "free")) {
         free_cmd();
     } else if (!strcmp(line, "dmesg")) {
@@ -773,6 +842,10 @@ static void run_line(char *line)
     } else if (!strcmp(line, "clock") && *arg) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "clock %s", arg);
+        board(cmd);
+    } else if (!strcmp(line, "fan") && *arg) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "fan %s", arg);
         board(cmd);
     } else if (!strcmp(line, "led") && *arg) {
         char cmd[64];

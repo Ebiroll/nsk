@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<!--
+  The NSK WebRTC viewer: video from the board and a shell on it, through a
+  public MQTT broker, with ed25519 keys like sshd's (see signaling.c).
+
+  Open it from disk or any web server, with termlib/ beside it (the build
+  puts both in build/webrtc/viewer). Needs a browser with Ed25519 in
+  WebCrypto: Chrome 137, Firefox 129, Safari 17 or later.
+
+  This browser's key is made on the first visit and kept in IndexedDB; it
+  cannot be read out, only used. Its public half is shown as an
+  authorized_keys line. Get it onto the board by pairing (the board runs
+  "run /proc/boot/webrtc 2" and prints a code), or put the line in
+  /sd/authorized_keys yourself.
+
+  The board's key is remembered the first time (as ssh does); if it ever
+  changes, the page refuses to connect.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NSK viewer</title>
+<script src="termlib/termlib.js"></script>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; background: #fafafa; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  input { font: inherit; padding: 4px 6px; }
+  #id { width: 16em; } #code { width: 6em; }
+  button { font: inherit; padding: 4px 12px; }
+  #status { font-weight: 600; }
+  .bad { color: #b00020; } .good { color: #1b7f3b; }
+  code, .mono { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  #panes { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+  video { background: #000; width: 640px; max-width: 100%; aspect-ratio: 4/3; }
+  #termBox { position: relative; width: 660px; height: 380px; }
+  #termDiv { position: absolute; }
+  .term { font-family: ui-monospace, "Courier New", monospace; font-size: 12px; color: #cfe8cf; }
+  .termReverse { color: #111; background: #cfe8cf; }
+  details { margin-top: 12px; }
+  small { color: #666; }
+</style>
+</head>
+<body>
+<h1>NSK viewer</h1>
+<div class="row">
+  <label>Board <input id="id" placeholder="nsk-..." spellcheck="false"></label>
+  <label>Pairing code <input id="code" placeholder="(none)" inputmode="numeric" maxlength="6"></label>
+  <button id="go">Connect</button>
+  <button id="stop" disabled>Disconnect</button>
+  <span id="status">not connected</span>
+</div>
+<div class="row"><small>Board key: <span id="hostfp" class="mono">(not yet seen)</span></small>
+  <button id="forget" title="Forget the remembered key of this board">Forget</button></div>
+<div class="row"><small>This browser's key (an authorized_keys line):</small>
+  <span id="mykey" class="mono">...</span> <button id="copy">Copy</button></div>
+<div id="panes">
+  <video id="video" autoplay playsinline muted></video>
+  <div><div id="termBox"><div id="termDiv"></div></div>
+    <small>Click the terminal to type. <span id="rtt"></span></small></div>
+</div>
+<details><summary>Log</summary><pre id="log" class="mono"></pre></details>
+<p><small>Terminal: <a href="https://www.masswerk.at/termlib/">termlib.js</a> by
+  Norbert Landsteiner, mass:werk (its readme and samples are in termlib/).</small></p>
+
+<script>
+"use strict";
+const BROKER = "wss://broker.emqx.io:8084/mqtt";
+const STUN = "stun:stun.l.google.com:19302";
+const $ = (id) => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function log(s) { $("log").textContent += new Date().toISOString().slice(11, 23) + " " + s + "\n"; }
+function status(s, cls) { $("status").textContent = s; $("status").className = cls || ""; log(s); }
+
+/* ---- base64 and keys -------------------------------------------------------- */
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const b64nopad = (u8) => b64(u8).replace(/=+$/, "");
+
+function sshBlob(pk) {
+  const blob = new Uint8Array(51);
+  blob.set([0, 0, 0, 11]); blob.set(enc.encode("ssh-ed25519"), 4);
+  blob.set([0, 0, 0, 32], 15); blob.set(pk, 19);
+  return blob;
+}
+async function fingerprint(pk) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", sshBlob(pk)));
+  return "SHA256:" + b64nopad(h);
+}
+
+/* This browser's key pair, in IndexedDB (the private half cannot be exported) */
+function idb() {
+  return new Promise((ok, fail) => {
+    const r = indexedDB.open("nsk-viewer", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("keys");
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => fail(r.error);
+  });
+}
+async function idbGet(db, k) {
+  return new Promise((ok, fail) => {
+    const r = db.transaction("keys").objectStore("keys").get(k);
+    r.onsuccess = () => ok(r.result); r.onerror = () => fail(r.error);
+  });
+}
+async function idbPut(db, k, v) {
+  return new Promise((ok, fail) => {
+    const t = db.transaction("keys", "readwrite");
+    t.objectStore("keys").put(v, k);
+    t.oncomplete = () => ok(); t.onerror = () => fail(t.error);
+  });
+}
+let me = null, mePub = null;
+async function myKey() {
+  if (me) return me;
+  const db = await idb();
+  me = await idbGet(db, "me");
+  if (!me) {
+    me = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+    await idbPut(db, "me", me);
+  }
+  mePub = new Uint8Array(await crypto.subtle.exportKey("raw", me.publicKey));
+  return me;
+}
+async function sign(text) {
+  return b64(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, me.privateKey, enc.encode(text))));
+}
+async function verify(pk, sig, text) {
+  const k = await crypto.subtle.importKey("raw", pk, { name: "Ed25519" }, false, ["verify"]);
+  return crypto.subtle.verify({ name: "Ed25519" }, k, unb64(sig), enc.encode(text));
+}
+
+/* ---- MQTT 3.1.1 over a WebSocket: just what signaling needs (QoS 0) ---------- */
+class Mqtt {
+  constructor(url, onPublish, onClose) {
+    this.onPublish = onPublish; this.onClose = onClose;
+    this.buf = new Uint8Array(0);
+    this.ws = new WebSocket(url, "mqtt");
+    this.ws.binaryType = "arraybuffer";
+    this.ready = new Promise((ok, fail) => { this.ok = ok; this.fail = fail; });
+    this.ws.onopen = () => {
+      const id = "nskv-" + b64nopad(crypto.getRandomValues(new Uint8Array(6))).replace(/[+/]/g, "x");
+      this.send(0x10, [...this.str("MQTT"), 4, 0x02, 0, 60, ...this.str(id)]);  // clean session, keepalive 60 s
+      this.ping = setInterval(() => this.send(0xc0, []), 30000);
+    };
+    this.ws.onmessage = (e) => this.data(new Uint8Array(e.data));
+    this.ws.onclose = () => { clearInterval(this.ping); this.fail(new Error("broker closed")); this.onClose(); };
+    this.ws.onerror = () => this.fail(new Error("cannot reach the broker"));
+  }
+  str(s) { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; }
+  send(type, body) {
+    const len = []; let n = body.length;
+    do { let d = n & 127; n >>= 7; if (n) d |= 128; len.push(d); } while (n);
+    if (this.ws.readyState === 1) this.ws.send(new Uint8Array([type, ...len, ...body]));
+  }
+  subscribe(topic) { this.send(0x82, [0, 1, ...this.str(topic), 0]); }
+  publish(topic, text) { this.send(0x30, [...this.str(topic), ...enc.encode(text)]); }
+  close() { try { this.send(0xe0, []); this.ws.close(); } catch (e) {} }
+  data(chunk) {
+    const b = new Uint8Array(this.buf.length + chunk.length);
+    b.set(this.buf); b.set(chunk, this.buf.length); this.buf = b;
+    for (;;) {
+      let n = 0, mul = 1, i = 1;
+      for (;; i++) {
+        if (i >= this.buf.length) return;
+        n += (this.buf[i] & 127) * mul; mul *= 128;
+        if (!(this.buf[i] & 128)) break;
+      }
+      const start = i + 1;
+      if (this.buf.length < start + n) return;
+      const type = this.buf[0] >> 4, p = this.buf.subarray(start, start + n);
+      this.buf = this.buf.slice(start + n);
+      if (type === 2) (p[1] === 0 ? this.ok() : this.fail(new Error("broker refused: " + p[1])));
+      else if (type === 3) {
+        const tl = p[0] << 8 | p[1];           // QoS 0 (all we subscribe with): no packet id
+        this.onPublish(dec.decode(p.subarray(2, 2 + tl)), dec.decode(p.subarray(2 + tl)));
+      }
+    }
+  }
+}
+
+/* ---- the terminal ------------------------------------------------------------- */
+let term = null, termEnded = false, esc = 0;
+function termOpen() {
+  if (term) return;
+  term = new Terminal({
+    termDiv: "termDiv", x: 0, y: 0, cols: 80, rows: 24, rowHeight: 15,
+    bgColor: "#111", frameColor: "#444", greeting: "", closeOnESC: false, crsrBlinkMode: true,
+    handler: termKey,
+    initHandler: function () { this.charMode = true; this.lock = false; this.cursorOn(); },
+  });
+  term.open();
+  /* termlib reads the keyboard everywhere: not while a field of the page has focus */
+  for (const f of document.querySelectorAll("input")) {
+    f.addEventListener("focus", () => { TermGlobals.keylock = true; });
+    f.addEventListener("blur", () => { TermGlobals.keylock = false; });
+  }
+}
+function termKey() {
+  const k = this.inputChar, K = TermGlobals.termKey;
+  let s = null;
+  if (k === K.CR) s = "\r";
+  else if (k === K.BS) s = "\x7f";
+  else if (k === K.UP) s = "\x1b[A";
+  else if (k === K.DOWN) s = "\x1b[B";
+  else if (k === K.LEFT || k === K.RIGHT || k === K.DEL || k === K.ESC) s = null;
+  else if (k === K.TAB) s = " ";
+  else s = String.fromCharCode(k);
+  if (s === null || !dc || dc.readyState !== "open") return;
+  if (termEnded) { termEnded = false; dc.send("o"); return; }  // any key: a new shell
+  dc.send("t" + s);
+}
+/* Output: printable runs typed as they are; \r, \n and \b move the cursor;
+   other control characters and escape sequences are dropped. */
+function termWrite(s) {
+  if (!term) return;
+  term.cursorOff();
+  let run = "";
+  const flush = () => { if (run) { term.type(run); run = ""; } };
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (esc === 1) { esc = ch === "[" ? 2 : 0; continue; }
+    if (esc === 2) { if (c >= 0x40 && c <= 0x7e) esc = 0; continue; }
+    if (c === 0x1b) { flush(); esc = 1; }
+    else if (ch === "\n") { flush(); term.newLine(); }
+    else if (ch === "\r") { flush(); term.cursorSet(term.r, 0); }
+    else if (c === 8) { flush(); if (term.c > 0) term.cursorSet(term.r, term.c - 1); }
+    else if (c >= 32) run += ch;
+  }
+  flush();
+  term.cursorOn();
+}
+
+/* ---- the session ------------------------------------------------------------------ */
+let mqtt = null, pc = null, dc = null, pingTimer = null, session = 0;
+
+function stop(why) {
+  session++;
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = null;
+  if (dc) try { dc.close(); } catch (e) {}
+  if (pc) try { pc.close(); } catch (e) {}
+  if (mqtt) mqtt.close();
+  dc = pc = mqtt = null;
+  $("go").disabled = false; $("stop").disabled = true;
+  if (why) status(why[0], why[1]);
+}
+
+function waitGathering(pc) {
+  return new Promise((ok) => {
+    if (pc.iceGatheringState === "complete") return ok();
+    const t = setTimeout(ok, 3000);
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(t); ok(); }
+    });
+  });
+}
+
+async function connect() {
+  const id = $("id").value.trim(), code = $("code").value.trim();
+  if (!/^[A-Za-z0-9_.-]{1,40}$/.test(id)) return status("give the board's name (webrtc prints it)", "bad");
+  if (code && !/^\d{6}$/.test(code)) return status("the pairing code has 6 digits", "bad");
+  history.replaceState(null, "", "?id=" + encodeURIComponent(id));
+  stop();
+  const my = ++session;
+  $("go").disabled = true; $("stop").disabled = false;
+  await myKey();
+
+  const nonce = b64nopad(crypto.getRandomValues(new Uint8Array(16)));
+  let offerSeen = null;
+  const answered = new Promise((ok, fail) => { offerSeen = { ok, fail }; });
+  status("connecting to the broker");
+  mqtt = new Mqtt(BROKER, (topic, text) => {
+    let m; try { m = JSON.parse(text); } catch (e) { return; }
+    if (m.to !== nonce) return;
+    if (m.type === "offer") offerSeen.ok(m);
+    else if (m.type === "denied") offerSeen.fail(new Error("the board refused: " + m.reason));
+  }, () => { if (my === session && !pc) stop(["the broker connection closed", "bad"]); });
+  try { await mqtt.ready; } catch (e) { return stop([e.message, "bad"]); }
+  mqtt.subscribe(`nsk/${id}/out`);
+  await new Promise((r) => setTimeout(r, 300));          // the subscription before the hello
+
+  const hello = `nsk-webrtc hello\n${id}\n${nonce}\n${code}`;
+  mqtt.publish(`nsk/${id}/in`, JSON.stringify({ type: "hello", key: b64(mePub), nonce, sig: await sign(hello) }));
+  status("asking the board");
+  const timer = setTimeout(() => offerSeen.fail(new Error("no answer from the board: is webrtc running there?")), 15000);
+  let offer;
+  try { offer = await answered; } catch (e) { return stop([e.message, "bad"]); } finally { clearTimeout(timer); }
+  if (my !== session) return;
+
+  /* the board's key: the one remembered, or remembered now */
+  const hk = unb64(offer.hostkey), fp = await fingerprint(hk);
+  const pinned = localStorage.getItem("nsk-host:" + id);
+  if (pinned && pinned !== offer.hostkey)
+    return stop([`THE BOARD'S KEY HAS CHANGED (now ${fp}). Someone may be pretending to be it. ` +
+                 "If you know why (a new card), press Forget and connect again.", "bad"]);
+  if (!(await verify(hk, offer.sig, `nsk-webrtc offer\n${id}\n${nonce}\n${offer.nonce}\n${offer.sdp}`)))
+    return stop(["the offer's signature is wrong: refused", "bad"]);
+  if (!pinned) { localStorage.setItem("nsk-host:" + id, offer.hostkey); log("remembered the board's key " + fp); }
+  $("hostfp").textContent = fp + (pinned ? " (as remembered)" : " (new: compare with the board's console)");
+  if (code) { $("code").value = ""; log("paired"); }
+
+  pc = new RTCPeerConnection({ iceServers: [{ urls: STUN }] });
+  pc.ontrack = (e) => { $("video").srcObject = e.streams[0] || new MediaStream([e.track]); };
+  pc.oniceconnectionstatechange = () => {
+    const s = pc.iceConnectionState;
+    if (s === "connected" || s === "completed") status("connected", "good");
+    else if (s === "failed" || s === "disconnected" || s === "closed") status("connection " + s, "bad");
+    else status("connection " + s);
+  };
+  dc = pc.createDataChannel("nsk");
+  dc.onopen = () => {
+    log("data channel open");
+    termOpen(); termEnded = false; dc.send("o");
+    let sent = 0;
+    pingTimer = setInterval(() => { sent = performance.now(); dc.send("ping"); }, 5000);
+    dc.onmessage = (e) => {
+      const m = typeof e.data === "string" ? e.data : dec.decode(e.data);
+      if (m === "pong") $("rtt").textContent = `round trip ${(performance.now() - sent).toFixed(0)} ms`;
+      else if (m[0] === "t") termWrite(m.slice(1));
+      else if (m === "x") { termWrite("\r\n[the shell ended: press a key for a new one]\r\n"); termEnded = true; }
+    };
+  };
+  dc.onclose = () => { if (my === session) status("the data channel closed", "bad"); };
+
+  await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  await waitGathering(pc);
+  /* libpeer reads one fingerprint, and checks it is SHA-256 */
+  const sdp = pc.localDescription.sdp.split("\r\n")
+    .filter((l) => !l.startsWith("a=fingerprint:") || l.startsWith("a=fingerprint:sha-256 ")).join("\r\n");
+  const sig = await sign(`nsk-webrtc answer\n${id}\n${offer.nonce}\n${sdp}`);
+  mqtt.publish(`nsk/${id}/in`, JSON.stringify({ type: "answer", to: offer.nonce, sdp, sig }));
+  status("answered: connecting");
+}
+
+/* ---- the page ------------------------------------------------------------------- */
+$("go").onclick = () => connect().catch((e) => stop([String(e.message || e), "bad"]));
+$("stop").onclick = () => stop(["disconnected"]);
+$("forget").onclick = () => {
+  const id = $("id").value.trim();
+  localStorage.removeItem("nsk-host:" + id);
+  $("hostfp").textContent = "(forgotten)";
+};
+$("copy").onclick = () => navigator.clipboard.writeText($("mykey").textContent);
+$("id").value = new URLSearchParams(location.search).get("id") || "";
+(async () => {
+  try {
+    await myKey();
+    $("mykey").textContent = "ssh-ed25519 " + b64(sshBlob(mePub)) + " nsk-viewer";
+    log("this browser's key: " + (await fingerprint(mePub)));
+  } catch (e) {
+    $("mykey").textContent = "(none)";
+    status("this browser has no Ed25519 in WebCrypto (Chrome 137+, Firefox 129+, Safari 17+): " + e.message, "bad");
+    $("go").disabled = true;
+  }
+})();
+</script>
+</body>
+</html>

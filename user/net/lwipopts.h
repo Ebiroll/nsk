@@ -20,7 +20,9 @@
 #define LWIP_UDP                    1
 #define LWIP_TCP                    1
 #define LWIP_DHCP                   1
-#define LWIP_DNS                    0
+#define LWIP_DNS                    1   /* getaddrinfo(); servers from DHCP */
+#define DNS_LOCAL_HOSTLIST          1
+#define DNS_LOCAL_HOSTLIST_INIT     { DNS_LOCAL_HOSTLIST_ELEM("localhost", IPADDR4_INIT_BYTES(127, 0, 0, 1)) }
 #define LWIP_RAW                    0
 #define LWIP_NETIF_STATUS_CALLBACK  1
 #define LWIP_NETIF_HOSTNAME         1
@@ -35,7 +37,7 @@
 #define MEM_ALIGNMENT               8
 #define MEM_SIZE                    (128 * 1024)
 #define MEMP_NUM_PBUF               32
-#define MEMP_NUM_UDP_PCB            8
+#define MEMP_NUM_UDP_PCB            12  /* DNS takes one */
 #define MEMP_NUM_TCP_PCB            24
 #define MEMP_NUM_TCP_PCB_LISTEN     8
 #define MEMP_NUM_TCP_SEG            64

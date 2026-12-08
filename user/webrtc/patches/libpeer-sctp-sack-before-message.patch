@@ -1,0 +1,46 @@
+libpeer, lwIP builds (no usrsctp): send the SACK of a DATA chunk before
+handing its message to the program. The handler may reply at once, and the
+reply is built in sctp->buf, where the SACK was waiting: the peer then got a
+truncated packet instead of the SACK, and retransmitted every message each
+second (and the handler answered each copy again).
+
+diff --git a/src/sctp.c b/src/sctp.c
+index 3cb722d..e9be811 100644
+--- a/src/sctp.c
++++ b/src/sctp.c
+@@ -253,6 +253,11 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
+ 
+   size_t length = 0;
+   size_t pos = sizeof(SctpHeader);
++  /* A message is handed on only after the SACK has been sent: the handler
++     may send a reply, and that is built in sctp->buf too. */
++  char* message = NULL;
++  size_t message_len = 0;
++  uint16_t message_sid = 0;
+   uint16_t chunk_len;
+   SctpChunkCommon* chunk_common;
+   SctpPacket* in_packet = (SctpPacket*)buf;
+@@ -325,10 +330,9 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
+           length += ntohs(data_chunk->length);
+         } else if (ppid == DATA_CHANNEL_PPID_DOMSTRING ||
+                    ppid == DATA_CHANNEL_PPID_BINARY) {
+-          if (sctp->onmessage) {
+-            sctp->onmessage((char*)data_chunk->data, payload_len,
+-                            sctp->userdata, sid);
+-          }
++          message = (char*)data_chunk->data;
++          message_len = payload_len;
++          message_sid = sid;
+         }
+         pos = len;  // Do not handle other msg
+       } break;
+@@ -482,6 +486,9 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
+     }
+     pos += 4 * ((chunk_len + 3) / 4);
+   }
++  if (message && sctp->onmessage) {
++    sctp->onmessage(message, message_len, sctp->userdata, message_sid);
++  }
+ #endif
+ }
+ 

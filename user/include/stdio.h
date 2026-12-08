@@ -11,6 +11,8 @@ int puts(const char *s);
 int putchar(int c);
 int sprintf(char *buf, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int vsprintf(char *buf, const char *fmt, va_list ap);
+int sscanf(const char *str, const char *fmt, ...) __attribute__((format(scanf, 2, 3)));
+int vsscanf(const char *str, const char *fmt, va_list ap);
 
 /* Streams. A FILE is a descriptor with a small read buffer; writes go out
  * at once, so there is nothing to lose at exit. */

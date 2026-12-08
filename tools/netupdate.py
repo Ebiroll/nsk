@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Put a new NSK image on a running board's SD card over the network.
 
-    tools/netupdate.py 192.168.1.135                    # build/rpi4/kernel8.img, then reboot
+    tools/netupdate.py 192.168.1.135                    # the board's image, then reboot
+    tools/netupdate.py 192.168.77.100 --board rpi5      # say which board instead of asking it
     tools/netupdate.py 192.168.1.135 --no-reboot
     tools/netupdate.py 192.168.1.135 some.file --name some.fil --no-reboot
     tools/netupdate.py 192.168.1.135 --tryboot          # a trial boot: see below
+
+Which board it is (Pi 4 or Pi 5) comes from the board itself (cat /dev/board),
+or from --board. That picks the image, build/rpi4/kernel8.img or
+build/rpi5/kernel_2712.img, and its name on the card, nsk-rpi4.img or
+nsk-rpi5.img (the names in sdcard/*/config.txt).
 
 It talks to the board's remote shell and uses its recv, sum, mv and reboot
 commands: over telnet (port 23), or through your ssh client when the board
@@ -18,6 +24,7 @@ pointing there (if there is none yet), and the board restarts with "reboot
 tryboot". The firmware then uses tryboot.txt for that one start only; if the new
 kernel hangs or crashes, power-cycle and the old config.txt and kernel are back.
 To keep a good new kernel, run netupdate again without --tryboot.
+(Checked on a Pi 4; the Pi 5's firmware takes the same flag, untried there.)
 """
 import argparse, os, re, select, socket, subprocess, sys, time, zlib
 
@@ -25,7 +32,7 @@ import argparse, os, re, select, socket, subprocess, sys, time, zlib
 class Shell:
     """The board's shell: over telnet, or through the ssh client if telnet is refused."""
 
-    def __init__(self, host, port, ssh_port, force_ssh=False):
+    def __init__(self, host, port, ssh_port, force_ssh=False, ssh_options=()):
         self.buf = b""
         self.proc = self.s = None
         if not force_ssh:
@@ -42,7 +49,8 @@ class Shell:
         if self.s is None:                          # a board with SSH keys: your key must be one of them
             print("netupdate: using ssh")
             self.proc = subprocess.Popen(
-                ["ssh", "-T", "-o", "BatchMode=yes", "-p", str(ssh_port), "nsk@" + host],
+                ["ssh", "-T", "-o", "BatchMode=yes", "-p", str(ssh_port)] +
+                [x for o in ssh_options for x in ("-o", o)] + ["nsk@" + host],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.until(b"nsk# ")
 
@@ -97,37 +105,71 @@ def make_tryboot_txt(sh, a):
     print("netupdate: /sd/tryboot.txt made from config.txt, kernel=%s" % a.name)
 
 
+BOARDS = {"rpi4": "build/rpi4/kernel8.img", "rpi5": "build/rpi5/kernel_2712.img"}
+
+
+def which_board(sh):
+    """rpi4 or rpi5, from what /dev/board says; None if it cannot tell."""
+    out = sh.run("cat /dev/board", 30)
+    if "raspberrypi5" in out:
+        return "rpi5"
+    if "revision" in out:                           # the Pi 4 board server's status line
+        return "rpi4"
+    return None
+
+
+def check_config(sh, name):
+    """Warn when config.txt does not boot the file we are about to replace."""
+    cfg = sh.run("cat /sd/config.txt").replace("\r", "")
+    kernels = re.findall(r"^kernel=(\S+)", cfg, re.M)
+    if kernels and name not in kernels:
+        print("netupdate: NOTE: /sd/config.txt boots %s, not %s" % (", ".join(kernels), name))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("host", help="the board's address")
-    ap.add_argument("image", nargs="?", default="build/rpi4/kernel8.img")
-    ap.add_argument("--name", help="file name on the card (in /sd); default nsk-rpi4.img, nsk-try.img with --tryboot")
+    ap.add_argument("image", nargs="?", help="default: the board's kernel image in build/<board>/")
+    ap.add_argument("--board", choices=sorted(BOARDS), help="rpi4 or rpi5; default: ask the board")
+    ap.add_argument("--name", help="file name on the card (in /sd); default nsk-<board>.img, nsk-try.img with --tryboot")
     ap.add_argument("--shell-port", type=int, default=23)
     ap.add_argument("--ssh", action="store_true", help="use ssh even if telnet answers")
     ap.add_argument("--ssh-port", type=int, default=22)
+    ap.add_argument("--ssh-option", action="append", default=[], metavar="OPT",
+                    help="passed to ssh as -o OPT (repeatable)")
     ap.add_argument("--data-port", type=int, default=2300, help="port the board listens on for the file")
     ap.add_argument("--connect-port", type=int, help="port to connect to for the file, if forwarded")
     ap.add_argument("--no-reboot", action="store_true")
     ap.add_argument("--tryboot", action="store_true", help="boot the new image once, through tryboot.txt")
-    a = ap.parse_args()
+    a = ap.parse_intermixed_args()
+
+    sh = Shell(a.host, a.shell_port, a.ssh_port, a.ssh, a.ssh_option)
+    # --board: not asked (on a Pi 5 image from before 0.16, /dev/board may
+    # read as /dev/random and never end)
+    board = a.board or which_board(sh)
+    if board is None and (a.image is None or a.name is None):
+        raise SystemExit("netupdate: cannot tell which board this is: give --board rpi4 or --board rpi5")
+    print("netupdate: board %s" % (board or "(not known: using the image and name given)"))
+    if a.image is None:
+        a.image = BOARDS[board]
     if a.name is None:
-        a.name = "nsk-try.img" if a.tryboot else "nsk-rpi4.img"
+        a.name = "nsk-try.img" if a.tryboot else "nsk-%s.img" % board
 
     data = open(a.image, "rb").read()
     want = "%d bytes, crc32 %08x" % (len(data), zlib.crc32(data))
     stem = a.name.rsplit(".", 1)[0] if "." in a.name.rsplit("/", 1)[-1] else a.name
     new, old, final = "/sd/%s.new" % stem, "/sd/%s.old" % stem, "/sd/" + a.name
     print("netupdate: %s, %s" % (a.image, want))
-
-    sh = Shell(a.host, a.shell_port, a.ssh_port, a.ssh)
     if "not found" in sh.run("ls /sd"):
         print("netupdate: no /sd yet, starting the SD card server")
         print(sh.run("start sd", 60).strip())
         time.sleep(3)
         if "not found" in sh.run("ls /sd"):
             raise SystemExit("netupdate: the board has no /sd (no card, or the SD card server failed)")
-    if "no /dev/board" in sh.run("led green on") and not a.no_reboot:
-        print(sh.run("start board", 30).strip())    # reboot goes through it
+    if board != "rpi5" and "no /dev/board" in sh.run("led green on") and not a.no_reboot:
+        print(sh.run("start board", 30).strip())    # reboot goes through it (Pi 4)
+    if a.name.endswith(".img") and not a.tryboot:
+        check_config(sh, a.name)
 
     if "/" in a.name:
         sh.run("mkdir /sd/" + a.name.rsplit("/", 1)[0])    # fails if it is there: fine

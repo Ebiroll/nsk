@@ -32,8 +32,8 @@ case "$BOARD" in
         if [ "$NET_PORT" != 0 ]; then
           # The next port up reaches guest port 2300, where tools/netupdate.py sends
           # files, the one after that port 2345, the gdb server (pdebug), and the
-          # next one port 22, sshd.
-          MACHINE="$MACHINE -nic user,id=genet,model=bcm2838-genet,hostfwd=tcp:127.0.0.1:$NET_PORT-:23,hostfwd=tcp:127.0.0.1:$((NET_PORT + 1))-:2300,hostfwd=tcp:127.0.0.1:$((NET_PORT + 2))-:2345,hostfwd=tcp:127.0.0.1:$((NET_PORT + 3))-:22"
+          # next one port 22, sshd, and the one after that port 1234, wsd.
+          MACHINE="$MACHINE -nic user,id=genet,model=bcm2838-genet,hostfwd=tcp:127.0.0.1:$NET_PORT-:23,hostfwd=tcp:127.0.0.1:$((NET_PORT + 1))-:2300,hostfwd=tcp:127.0.0.1:$((NET_PORT + 2))-:2345,hostfwd=tcp:127.0.0.1:$((NET_PORT + 3))-:22,hostfwd=tcp:127.0.0.1:$((NET_PORT + 4))-:1234"
           echo "network terminal:  nc localhost $NET_PORT" >&2
           # PCAP=file: write every Ethernet frame to a capture for Wireshark.
           if [ -n "$PCAP" ]; then
@@ -46,7 +46,7 @@ case "$BOARD" in
         MACHINE="-M raspi5b,pcie2-preinit=on"
         NET_PORT=${NET_PORT:-2323}
         if [ "$NET_PORT" != 0 ]; then
-          MACHINE="$MACHINE -nic user,id=gem,hostfwd=tcp:127.0.0.1:$NET_PORT-:23,hostfwd=tcp:127.0.0.1:$((NET_PORT + 1))-:2300,hostfwd=tcp:127.0.0.1:$((NET_PORT + 2))-:2345,hostfwd=tcp:127.0.0.1:$((NET_PORT + 3))-:22"
+          MACHINE="$MACHINE -nic user,id=gem,hostfwd=tcp:127.0.0.1:$NET_PORT-:23,hostfwd=tcp:127.0.0.1:$((NET_PORT + 1))-:2300,hostfwd=tcp:127.0.0.1:$((NET_PORT + 2))-:2345,hostfwd=tcp:127.0.0.1:$((NET_PORT + 3))-:22,hostfwd=tcp:127.0.0.1:$((NET_PORT + 4))-:1234"
           echo "network terminal:  nc localhost $NET_PORT" >&2
           if [ -n "$PCAP" ]; then
             MACHINE="$MACHINE -object filter-dump,id=fdump1,netdev=gem,file=$PCAP"
@@ -58,7 +58,11 @@ esac
 # SD=file: an SD card image (the fork attaches a drive called "sdcard" to
 # the board's card slot).
 if [ -n "$SD" ]; then
-  MACHINE="$MACHINE -drive id=sdcard,if=none,format=raw,file=$SD"
+  if [ "$BOARD" = rpi5 ]; then              # raspi5b takes the card as -drive if=sd
+    MACHINE="$MACHINE -drive if=sd,format=raw,file=$SD"
+  else
+    MACHINE="$MACHINE -drive id=sdcard,if=none,format=raw,file=$SD"
+  fi
 fi
 
 # ICOUNT=1: time is counted in instructions (one per ns, a 1 GHz guest) and

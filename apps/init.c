@@ -600,6 +600,10 @@ static void test_inheritance(void)
     result("server inherits client prio", 1, "see '*' in table above");
 }
 
+#ifdef GEM_BASE
+static uint64_t rp1_base;                   /* where RP1 answered (Pi 5), or 0 */
+#endif
+
 void *init_main(void *arg)
 {
     (void)arg;
@@ -623,15 +627,31 @@ void *init_main(void *arg)
 #elif defined(GEM_BASE)
     /* The Pi 5's Ethernet is inside the RP1 chip, which answers only if the
      * firmware left PCIe set up (pciex4_reset=0 in config.txt). Touching it
-     * otherwise is a fault, so a throw-away process tries first. */
+     * otherwise is a fault, so a throw-away process tries first, at each
+     * place RP1 is known to appear (real firmware, then the QEMU fork). */
     printf("init: looking for the RP1 chip (a fault report here means the firmware did not set it up)\n");
+    static const uint64_t gem_at[] = { GEM_BASE, GEM_BASE_ALT };
+    uint64_t gem = 0;
     fault_expected = 1;
-    nsk_run_io("/proc/boot/probe", (long)GEM_BASE + 0xfc, 0);   /* the MAC's module ID register */
-    for (int i = 0; i < 300 && !name_exists("/dev/probe"); i++)
-        delay(1);
+    for (unsigned k = 0; k < sizeof(gem_at) / sizeof(gem_at[0]) && !gem; k++) {
+        while (name_exists("/dev/probe"))       /* the last probe still holds the name */
+            delay(10);
+        nsk_run_io("/proc/boot/probe", (long)gem_at[k] + 0xfc, 0);   /* the MAC's module ID register */
+        for (int i = 0; i < 300 && !name_exists("/dev/probe"); i++)
+            delay(1);
+        if (name_exists("/dev/probe"))
+            gem = gem_at[k];
+    }
+    if (!gem) {
+        /* rp1diag shows what the firmware left in PCIe, and where RP1 is */
+        nsk_run_io("/proc/boot/rp1diag", (long)GEM_BASE, 0);
+        delay(500);
+    }
     fault_expected = 0;
-    if (name_exists("/dev/probe")) {
-        nsk_run_io("/proc/boot/io-net", (long)GEM_BASE, 1 << 16);   /* driver 1, no interrupt: polled */
+    if (gem) {
+        printf("init: RP1's Ethernet MAC at %lx\n", (unsigned long)gem);
+        rp1_base = gem - 0x100000;              /* for the board server: the fan */
+        nsk_run_io("/proc/boot/io-net", (long)gem, 1 << 16);    /* driver 1, no interrupt: polled */
     } else {
         printf("init: no RP1: no Ethernet, loopback only\n");
         nsk_run("/proc/boot/io-net", 0, 0);
@@ -691,9 +711,18 @@ void *init_main(void *arg)
     for (int i = 0; i < 1000 && !name_exists("/dev/board"); i++)
         delay(1);
 #endif
+#ifdef SOC_BASE                             /* Pi 5: reboot, clock, temperature, fan, /dev/random */
+    nsk_run_on("/proc/boot/board", (long)SOC_BASE, (long)rp1_base, NSK_RUN_IO, "/dev/ser1");
+    for (int i = 0; i < 1000 && !name_exists("/dev/board"); i++)
+        delay(1);
+#endif
 #ifdef EMMC2_BASE
     nsk_run_on("/proc/boot/devb-sdmmc", (long)EMMC2_BASE, 0, NSK_RUN_IO, "/dev/ser1");
     nsk_run_on("/proc/boot/dumper", 0, 0, 0, "/dev/ser1");  /* core files, on that card */
+#endif
+#ifdef SDIO1_BASE                           /* Pi 5: the same SDHCI driver, its clock in arg1 */
+    nsk_run_on("/proc/boot/devb-sdmmc", (long)SDIO1_BASE, SDIO1_CLOCK, NSK_RUN_IO, "/dev/ser1");
+    nsk_run_on("/proc/boot/dumper", 0, 0, 0, "/dev/ser1");
 #endif
 #ifdef SDMMC_BASE                           /* ROCK 5B: the card slot, read-only for now */
     nsk_run_on("/proc/boot/devb-sdmmc", (long)SDMMC_BASE, 0, NSK_RUN_IO, "/dev/ser1");
@@ -702,7 +731,7 @@ void *init_main(void *arg)
     /* The remote shell over SSH. After the two above: it keeps its key on the
      * card and takes its random numbers from the board server. */
     nsk_run_on("/proc/boot/sshd", 0, 0, NSK_RUN_IO, "/dev/ser1");
-#ifdef EMMC2_BASE
+#if defined(EMMC2_BASE) || defined(SDIO1_BASE)
     /* The reverse tunnel that makes sshd reachable from anywhere, if the
      * card has a /sd/tunnel.conf. Without one the program ends at once. */
     nsk_run_on("/proc/boot/relay", 0, 0, 0, "/dev/ser1");

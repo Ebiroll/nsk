@@ -1,6 +1,6 @@
 /*
- * SD card on a standard SD host controller (SDHCI): the Pi 4's EMMC2,
- * which the card slot is wired to. Written from the SD Host Controller
+ * SD card on a standard SD host controller (SDHCI): the Pi 4's EMMC2 and
+ * the Pi 5's SDIO1, which the card slots are wired to. Written from the SD Host Controller
  * and SD Physical Layer simplified specifications.
  *
  * Deliberately the simplest thing that works: polled, programmed I/O (no
@@ -28,6 +28,7 @@
 #define R_INT           0x30
 #define R_INT_EN        0x34
 #define R_INT_SIG       0x38
+#define R_CTRL2         0x3c            /* auto CMD12 errors 15:0, host control 2 31:16 */
 #define R_CAPS          0x40
 
 #define STATE_CMD_BUSY  (1u << 0)
@@ -41,6 +42,8 @@
 #define CTRL1_RESET_ALL (1u << 24)
 #define CTRL1_RESET_CMD (1u << 25)
 #define CTRL1_RESET_DAT (1u << 26)
+
+#define CTRL2_1V8       (1u << 19)      /* host control 2 bit 3: 1.8 V signalling */
 
 #define INT_CMD_DONE    (1u << 0)
 #define INT_DATA_DONE   (1u << 1)
@@ -221,6 +224,12 @@ int sd_init(uint64_t reg_base, uint32_t clock_hz)
     if (reg == MAP_FAILED)
         return -1;
 
+    /* A card that the firmware switched to 1.8 V signalling (UHS-I, as a Pi 5
+     * may boot) stays there until its power is cut, but the reset puts the
+     * controller back to 3.3 V: keep the setting, and the card answers. The
+     * pads' own supply is a regulator outside the controller, left as the
+     * firmware set it. */
+    uint32_t v18 = rd(R_CTRL2) & CTRL2_1V8;
     wr(R_CTRL1, rd(R_CTRL1) | CTRL1_RESET_ALL);
     if (wait_reg(R_CTRL1, CTRL1_RESET_ALL, 0, 500))
         return -1;
@@ -228,6 +237,8 @@ int sd_init(uint64_t reg_base, uint32_t clock_hz)
     if (!base_hz)
         base_hz = 100000000;                                /* the Pi 4 firmware's default */
     wr(R_CTRL0, CTRL0_POWER_3V3);                           /* one data line, 3.3 V */
+    if (v18)
+        wr(R_CTRL2, rd(R_CTRL2) | v18);
     wr(R_INT_SIG, 0);                                       /* polled: no interrupt line */
     wr(R_INT_EN, 0xffffffff);
     wr(R_CTRL1, (rd(R_CTRL1) & ~(0xfu << 16)) | CTRL1_TIMEOUT);

@@ -36,10 +36,14 @@ static void fill(struct sockaddr *addr, socklen_t *len, const struct sock_addr *
     }
 }
 
+const struct in6_addr in6addr_any;
+
 int socket(int domain, int type, int protocol)
 {
     (void)protocol;
-    if (domain != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM))
+    if (domain != AF_INET)
+        return (int)fail(-EAFNOSUPPORT);
+    if (type != SOCK_STREAM && type != SOCK_DGRAM)
         return (int)fail(-EINVAL);
     int fd = nsk_path_open("/dev/socket");
     if (fd < 0)
@@ -53,6 +57,8 @@ int socket(int domain, int type, int protocol)
 
 int setsockopt(int fd, int level, int name, const void *value, socklen_t len)
 {
+    if (level == SOL_SOCKET && name == SO_REUSEADDR)
+        return 0;                               /* accepted; io-net does not need it */
     if (level != IPPROTO_TCP || name != TCP_NODELAY || len < sizeof(int))
         return (int)fail(-EOPNOTSUPP);
     return (int)call(fd, SOCK_OP_NODELAY, *(const int *)value, 0, 0, 0);
@@ -95,6 +101,9 @@ long sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr 
     const char *p = buf;
     long done = 0;
     (void)flags; (void)len;
+
+    if (to && n > IO_SOCK_MAX)                  /* a datagram goes whole or not at all */
+        return fail(-EMSGSIZE);
 
     do {
         size_t chunk = n < IO_SOCK_MAX ? n : IO_SOCK_MAX;
@@ -144,6 +153,15 @@ long recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, soc
     return got;
 }
 
+int getsockname(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    struct sock_addr a;
+    if (call(fd, SOCK_OP_GETNAME, 0, 0, &a, sizeof(a)) < 0)
+        return -1;
+    fill(addr, len, &a);
+    return 0;
+}
+
 in_addr_t inet_addr(const char *s)
 {
     uint32_t addr = 0;
@@ -164,7 +182,34 @@ in_addr_t inet_addr(const char *s)
 char *inet_ntoa(struct in_addr in)
 {
     static __thread char buf[16];
-    uint32_t a = ntohl(in.s_addr);
-    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
-    return buf;
+    return (char *)inet_ntop(AF_INET, &in, buf, sizeof(buf));
+}
+
+int inet_pton(int af, const char *src, void *dst)
+{
+    if (af != AF_INET) {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+    in_addr_t a = inet_addr(src);
+    if (a == INADDR_NONE && strcmp(src, "255.255.255.255"))
+        return 0;                               /* not a dotted IPv4 address */
+    memcpy(dst, &a, sizeof(a));
+    return 1;
+}
+
+const char *inet_ntop(int af, const void *src, char *dst, socklen_t size)
+{
+    uint32_t a;
+    if (af != AF_INET) {
+        errno = EAFNOSUPPORT;
+        return 0;
+    }
+    memcpy(&a, src, sizeof(a));
+    a = ntohl(a);
+    if (snprintf(dst, size, "%u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255) >= (int)size) {
+        errno = ENOSPC;
+        return 0;
+    }
+    return dst;
 }

@@ -15,6 +15,10 @@
 #include "lwip/tcp.h"
 #include "lwip/udp.h"
 #include "lwip/pbuf.h"
+#include "lwip/netif.h"
+#include "lwip/dhcp.h"
+#include "lwip/dns.h"
+#include "lwip/sys.h"
 
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
@@ -26,6 +30,7 @@ enum { ST_FREE, ST_NEW, ST_LISTEN, ST_CONNECTING, ST_OPEN };
 
 struct sock {
     int             state, type, coid;      /* coid 0: accepted by lwIP, not yet by a program */
+    int             pid;                    /* the process it belongs to */
     struct tcp_pcb *tcp;
     struct udp_pcb *udp;
     int             err;                    /* errno once the connection has failed */
@@ -152,6 +157,7 @@ static void take_connection(struct sock *listener, int rcvid, int coid)
     memmove(&listener->backlog[0], &listener->backlog[1],
             --listener->nbacklog * sizeof(listener->backlog[0]));
     s->coid = coid;
+    s->pid = listener->pid;
     if (s->tcp) {
         peer.addr = ip4_addr_get_u32(&s->tcp->remote_ip);
         peer.port = lwip_htons(s->tcp->remote_port);
@@ -362,6 +368,131 @@ static void do_recv(struct sock *s, int rcvid, int op, uint32_t max)
     }
 }
 
+/* ---- select() and name lookups ------------------------------------------------------- */
+
+/* Would a recv (or accept) on s answer at once? */
+static int readable(const struct sock *s)
+{
+    if (s->err || s->eof)
+        return 1;
+    if (s->state == ST_LISTEN)
+        return s->nbacklog > 0;
+    return s->type == SOCK_DGRAM ? s->ndgram > 0 : s->rx != 0;
+}
+
+#define SELECT_WAITERS  8
+static struct {
+    int      rcvid;                         /* 0: free */
+    int      n, forever;
+    uint32_t deadline;                      /* sys_now() milliseconds */
+    int32_t  fd[SOCK_SELECT_MAX];
+} waiters[SELECT_WAITERS];
+
+/* The readable descriptors as a bit mask; a descriptor whose socket has
+ * gone (closed by another thread) counts as readable, as with close(). */
+static uint64_t ready_mask(const int32_t *fd, int n)
+{
+    uint64_t mask = 0;
+    for (int i = 0; i < n; i++) {
+        struct sock *s = by_coid(fd[i]);
+        if (!s || readable(s))
+            mask |= 1ULL << i;
+    }
+    return mask;
+}
+
+static void do_select(int rcvid, const struct _msg_info *info, const struct _io_sock *m)
+{
+    const int32_t *fd = (const int32_t *)(m + 1);
+    int n = m->len / 4;
+    if (m->len % 4 || n < 1 || n > SOCK_SELECT_MAX) {
+        MsgError(rcvid, EINVAL);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        struct sock *s = by_coid(fd[i]);
+        if (!s || s->pid != info->pid) {        /* only one's own sockets */
+            MsgError(rcvid, EBADF);
+            return;
+        }
+    }
+    uint64_t mask = ready_mask(fd, n);
+    if (mask || m->arg == 0) {
+        MsgReply(rcvid, 0, &mask, sizeof(mask));
+        return;
+    }
+    for (int w = 0; w < SELECT_WAITERS; w++)
+        if (!waiters[w].rcvid) {
+            waiters[w].rcvid = rcvid;
+            waiters[w].n = n;
+            waiters[w].forever = m->arg < 0;
+            waiters[w].deadline = sys_now() + (uint32_t)(m->arg < 0 ? 0 : m->arg);
+            memcpy(waiters[w].fd, fd, (size_t)n * 4);
+            return;
+        }
+    MsgError(rcvid, EAGAIN);                    /* too many threads in select() */
+}
+
+/* Called by io-net's loop after every message and tick: answer the
+ * select() calls that something has become ready for, or whose time is up. */
+void sock_poll(void)
+{
+    uint32_t now = sys_now();
+    for (int w = 0; w < SELECT_WAITERS; w++) {
+        if (!waiters[w].rcvid)
+            continue;
+        uint64_t mask = ready_mask(waiters[w].fd, waiters[w].n);
+        if (mask || (!waiters[w].forever && (int32_t)(now - waiters[w].deadline) >= 0)) {
+            MsgReply(waiters[w].rcvid, 0, &mask, sizeof(mask));
+            waiters[w].rcvid = 0;
+        }
+    }
+}
+
+#define LOOKUPS 4
+static int lookup_rcvid[LOOKUPS];
+
+static void on_resolved(const char *name, const ip_addr_t *addr, void *arg)
+{
+    int *slot = arg;
+    (void)name;
+    if (!*slot)
+        return;
+    if (addr) {
+        uint32_t a = ip4_addr_get_u32(addr);
+        MsgReply(*slot, 0, &a, sizeof(a));
+    } else {
+        MsgError(*slot, EHOSTUNREACH);          /* no such name, or no DNS server answered */
+    }
+    *slot = 0;
+}
+
+static void do_resolve(int rcvid, const struct _io_sock *m)
+{
+    char name[256];
+    ip_addr_t addr;
+    if (!m->len || m->len >= sizeof(name)) {
+        MsgError(rcvid, EINVAL);
+        return;
+    }
+    memcpy(name, m + 1, m->len);
+    name[m->len] = 0;
+    int *slot = 0;
+    for (int i = 0; i < LOOKUPS && !slot; i++)
+        if (!lookup_rcvid[i])
+            slot = &lookup_rcvid[i];
+    if (!slot) {
+        MsgError(rcvid, EAGAIN);
+        return;
+    }
+    *slot = rcvid;
+    err_t e = dns_gethostbyname(name, &addr, on_resolved, slot);
+    if (e == ERR_OK)
+        on_resolved(name, &addr, slot);         /* a number, or known already */
+    else if (e != ERR_INPROGRESS)
+        on_resolved(name, 0, slot);
+}
+
 void sock_message(int rcvid, const struct _msg_info *info, void *msg)
 {
     uint16_t type = *(uint16_t *)msg;
@@ -396,6 +527,53 @@ void sock_message(int rcvid, const struct _msg_info *info, void *msg)
         return;
     }
 
+    if (m->op == SOCK_OP_SELECT) {
+        do_select(rcvid, info, m);
+        return;
+    }
+    if (m->op == SOCK_OP_RESOLVE) {
+        do_resolve(rcvid, m);
+        return;
+    }
+    if (m->op == SOCK_OP_GETNAME) {
+        struct sock_addr a = { 0, 0, 0 };
+        if (!s) {
+            MsgError(rcvid, ENOTSOCK);
+            return;
+        }
+        if (s->udp) {
+            a.addr = ip4_addr_get_u32(&s->udp->local_ip);
+            a.port = lwip_htons(s->udp->local_port);
+        } else if (s->tcp) {
+            a.addr = ip4_addr_get_u32(&s->tcp->local_ip);
+            a.port = lwip_htons(s->tcp->local_port);
+        }
+        MsgReply(rcvid, 0, &a, sizeof(a));
+        return;
+    }
+    if (m->op == SOCK_OP_IFINFO) {              /* the ip command: no socket needed */
+        static struct sock_ifinfo list[SOCK_IF_MAX];
+        struct netif *n;
+        int count = 0;
+        NETIF_FOREACH(n) {
+            if (count == SOCK_IF_MAX)
+                break;
+            struct sock_ifinfo *f = &list[count++];
+            memset(f, 0, sizeof(*f));
+            f->name[0] = n->name[0];
+            f->name[1] = n->name[1];
+            f->name[2] = (char)('0' + n->num % 10);
+            f->flags = (netif_is_up(n) ? SOCK_IF_UP : 0) | (netif_is_link_up(n) ? SOCK_IF_LINK : 0) |
+                       (dhcp_supplied_address(n) ? SOCK_IF_DHCP : 0) | (n == netif_default ? SOCK_IF_DEFAULT : 0);
+            f->addr = ip4_addr_get_u32(netif_ip4_addr(n));
+            f->mask = ip4_addr_get_u32(netif_ip4_netmask(n));
+            f->gw = ip4_addr_get_u32(netif_ip4_gw(n));
+            memcpy(f->mac, n->hwaddr, n->hwaddr_len < 6 ? n->hwaddr_len : 6);
+            f->mtu = n->mtu;
+        }
+        MsgReply(rcvid, count, list, count * sizeof(list[0]));
+        return;
+    }
     if (m->op == SOCK_OP_SOCKET) {
         if (s)
             destroy(s);                         /* a stale socket on a reused connection id */
@@ -403,6 +581,7 @@ void sock_message(int rcvid, const struct _msg_info *info, void *msg)
             MsgError(rcvid, ENFILE);
             return;
         }
+        s->pid = info->pid;
         if (m->arg == SOCK_STREAM) {
             if ((s->tcp = tcp_new()) != 0)
                 tcp_arg(s->tcp, s);

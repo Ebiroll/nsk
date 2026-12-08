@@ -113,9 +113,15 @@ int rp1_irq_enable(unsigned line)
     if ((void *)rc == MAP_FAILED || (void *)mip == MAP_FAILED)
         return -1;
 
-    uint32_t bus = (rc[RC_CFG_BUSES / 4] >> 8) & 0xff;      /* the bus behind the root port */
-    if (!bus)
-        return -2;
+    uint32_t buses = rc[RC_CFG_BUSES / 4];
+    uint32_t bus = (buses >> 8) & 0xff;                     /* the bus behind the root port */
+    if (!bus) {
+        /* The real firmware (2025/08) scans PCIe but leaves the root port's
+         * bus numbers at 0, so no configuration request would reach RP1.
+         * Number them as Linux does: primary 0, secondary and subordinate 1. */
+        rc[RC_CFG_BUSES / 4] = (buses & 0xff000000u) | 0x00010100u;
+        bus = 1;
+    }
     cfg_index = bus << 20;                                  /* device 0, function 0 on it */
     if (cfg_rd(0) != RP1_VENDOR_DEVICE)
         return -3;

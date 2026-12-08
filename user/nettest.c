@@ -16,6 +16,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <netdb.h>
+#include <ifaddrs.h>
 #include <nsk.h>
 #include "neutrino.h"
 
@@ -145,6 +149,151 @@ static void t_udp(void)
     /* a stays open and bound */
 }
 
+/* What a WebRTC stack (libpeer) needs beyond plain sockets: whole
+ * Ethernet-sized datagrams, getsockname, select with timeouts, name lookups
+ * and the interface list. All over loopback; no outside network. */
+#define SEL_PORT    7779
+
+static int late_fd;
+static void *send_later(void *arg)
+{
+    struct sockaddr_in a = to(SEL_PORT + 1);
+    (void)arg;
+    usleep(20000);
+    sendto(late_fd, "late", 4, 0, (struct sockaddr *)&a, sizeof(a));
+    return 0;
+}
+
+static long ms_since(uint64_t t)
+{
+    return (long)((ClockTime() - t) / 1000000);
+}
+
+static void t_webrtc(void)
+{
+    struct sockaddr_in any = { sizeof(any), AF_INET, htons(SEL_PORT), { INADDR_ANY }, { 0 } };
+    struct sockaddr_in me, addr = to(SEL_PORT);
+    socklen_t len = sizeof(me);
+    static char big[2100], got[2100];
+    fd_set r;
+    struct timeval tv;
+
+    /* a full Ethernet datagram arrives whole; a bigger one is refused, not cut */
+    int c = socket(AF_INET, SOCK_DGRAM, 0), d = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(c > 2 && d > 2 && bind(c, (struct sockaddr *)&any, sizeof(any)) == 0);
+    for (unsigned i = 0; i < sizeof(big); i++)
+        big[i] = (char)(i * 7 + 1);
+    CHECK(sendto(d, big, 1472, 0, (struct sockaddr *)&addr, sizeof(addr)) == 1472);
+    CHECK(recv(c, got, sizeof(got), 0) == 1472 && !memcmp(big, got, 1472));
+    errno = 0;
+    CHECK(sendto(d, big, 2049, 0, (struct sockaddr *)&addr, sizeof(addr)) == -1 && errno == EMSGSIZE);
+
+    /* getsockname: the bound port, and the port a sender was given */
+    CHECK(getsockname(c, (struct sockaddr *)&me, &len) == 0 && me.sin_port == htons(SEL_PORT));
+    len = sizeof(me);
+    CHECK(getsockname(d, (struct sockaddr *)&me, &len) == 0 && me.sin_port != 0);
+
+    /* select: times out when nothing comes, reports only the socket with data */
+    FD_ZERO(&r); FD_SET(c, &r); FD_SET(d, &r);
+    tv.tv_sec = 0; tv.tv_usec = 30000;
+    uint64_t t = ClockTime();
+    CHECK(select(64, &r, 0, 0, &tv) == 0 && !FD_ISSET(c, &r) && !FD_ISSET(d, &r));
+    long waited = ms_since(t);
+    CHECK(waited >= 25 && waited < 500);
+    CHECK(sendto(d, "sel", 3, 0, (struct sockaddr *)&addr, sizeof(addr)) == 3);
+    FD_ZERO(&r); FD_SET(c, &r); FD_SET(d, &r);
+    tv.tv_sec = 1; tv.tv_usec = 0;
+    CHECK(select(64, &r, 0, 0, &tv) == 1 && FD_ISSET(c, &r) && !FD_ISSET(d, &r));
+    CHECK(recv(c, got, sizeof(got), 0) == 3);
+    FD_ZERO(&r); FD_SET(c, &r);
+    tv.tv_sec = 0; tv.tv_usec = 0;                  /* a poll */
+    CHECK(select(64, &r, 0, 0, &tv) == 0);
+
+    /* select without a timeout wakes when another thread sends */
+    struct sockaddr_in any2 = any;
+    any2.sin_port = htons(SEL_PORT + 1);
+    int e = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(bind(e, (struct sockaddr *)&any2, sizeof(any2)) == 0);
+    late_fd = d;
+    pthread_t th;
+    pthread_create(&th, 0, send_later, 0);
+    FD_ZERO(&r); FD_SET(e, &r);
+    t = ClockTime();
+    CHECK(select(64, &r, 0, 0, 0) == 1 && FD_ISSET(e, &r) && ms_since(t) >= 15);
+    pthread_join(th, 0);
+    CHECK(recv(e, got, sizeof(got), 0) == 4 && !memcmp(got, "late", 4));
+
+    /* a listening socket is readable when a connection waits; a non-socket is refused */
+    /* (port 0: any free port, read back with getsockname; a fixed one would
+     * still be held by the first run's closed connection, TIME_WAIT) */
+    struct sockaddr_in tany = { sizeof(tany), AF_INET, 0, { INADDR_ANY }, { 0 } };
+    struct sockaddr_in taddr = to(0);
+    int l = socket(AF_INET, SOCK_STREAM, 0), k = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(bind(l, (struct sockaddr *)&tany, sizeof(tany)) == 0 && listen(l, 2) == 0);
+    len = sizeof(me);
+    CHECK(getsockname(l, (struct sockaddr *)&me, &len) == 0 && me.sin_port != 0);
+    taddr.sin_port = me.sin_port;
+    CHECK(connect(k, (struct sockaddr *)&taddr, sizeof(taddr)) == 0);
+    FD_ZERO(&r); FD_SET(l, &r);
+    tv.tv_sec = 1; tv.tv_usec = 0;
+    CHECK(select(64, &r, 0, 0, &tv) == 1 && FD_ISSET(l, &r));
+    int acc = accept(l, 0, 0);
+    CHECK(acc > 2);
+    FD_ZERO(&r); FD_SET(63, &r);
+    tv.tv_sec = 0; tv.tv_usec = 0;
+    errno = 0;
+    CHECK(select(64, &r, 0, 0, &tv) == -1 && errno == EBADF);
+    close(acc); close(k); close(l); close(e); close(d); close(c);
+
+    /* names: numbers, and localhost (lwIP's local host list: no DNS traffic) */
+    struct addrinfo hints = { 0 }, *res = 0;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    CHECK(getaddrinfo("127.0.0.1", "3478", &hints, &res) == 0 && res && !res->ai_next);
+    if (res) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+        CHECK(sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && sin->sin_port == htons(3478));
+        freeaddrinfo(res);
+    }
+    res = 0;
+    CHECK(getaddrinfo("localhost", 0, &hints, &res) == 0 && res &&
+          ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    freeaddrinfo(res);
+    res = 0;
+    CHECK(getaddrinfo("127.0.0.1", 0, 0, &res) == 0 && res && res->ai_next && !res->ai_next->ai_next);
+    freeaddrinfo(res);
+    CHECK(getaddrinfo("127.0.0.1", "http", 0, &res) == EAI_SERVICE);
+    hints.ai_flags = AI_NUMERICHOST;
+    CHECK(getaddrinfo("localhost", 0, &hints, &res) == EAI_NONAME);
+
+    /* the interface list has the loopback interface */
+    struct ifaddrs *ifs = 0, *lo = 0;
+    CHECK(getifaddrs(&ifs) == 0 && ifs);
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next)
+        if (i->ifa_flags & IFF_LOOPBACK)
+            lo = i;
+    CHECK(lo && !strcmp(lo->ifa_name, "lo0") && (lo->ifa_flags & IFF_UP) &&
+          ((struct sockaddr_in *)lo->ifa_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    freeifaddrs(ifs);
+
+    /* inet_pton/ntop and gettimeofday */
+    struct in_addr a4;
+    char text4[INET_ADDRSTRLEN];
+    CHECK(inet_pton(AF_INET, "192.168.77.100", &a4) == 1 && a4.s_addr == htonl(0xc0a84d64));
+    CHECK(inet_pton(AF_INET, "192.168.77", &a4) == 0);
+    CHECK(inet_ntop(AF_INET, &a4, text4, sizeof(text4)) && !strcmp(text4, "192.168.77.100"));
+    CHECK(inet_ntop(AF_INET, &a4, text4, 8) == 0);
+    struct timeval t1, t2;
+    gettimeofday(&t1, 0);
+    usleep(2000);
+    gettimeofday(&t2, 0);
+    long us = (long)(t2.tv_sec - t1.tv_sec) * 1000000 + (t2.tv_usec - t1.tv_usec);
+    if (us < 1500 || us >= 1000000)
+        printf("nettest: gettimeofday: %ld.%06ld then %ld.%06ld, %ld us\n", (long)t1.tv_sec,
+               (long)t1.tv_usec, (long)t2.tv_sec, (long)t2.tv_usec, us);
+    CHECK(us >= 1500 && us < 1000000);
+}
+
 /* Read from the remote shell until `what` has arrived (or the peer closes). */
 static char text[4096];
 static int wait_for(int fd, const char *what)
@@ -210,6 +359,7 @@ int main(void)
     t_tcp();
     uint64_t t1 = ClockTime();
     t_udp();
+    t_webrtc();
     uint64_t t2 = ClockTime();
     t_remote_shell();
     uint64_t t3 = ClockTime();

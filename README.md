@@ -75,7 +75,7 @@ It is our own small server (`user/ssh`), not a port of OpenSSH, which needs far 
 | `/sd/ssh/host_key` | the board's key, made at the first start and kept. Without a card a new one is made at every boot, and the client complains that the host has changed |
 | `/sd/authorized_keys` | who may log in: ed25519 public keys, one per line, as in `~/.ssh/id_ed25519.pub`. It is in the card's top directory so that it can be made with the card in a PC; `authorized_keys.txt` there and `/sd/ssh/authorized_keys` are read as well, and Windows line endings are fine. **Without any of these files anyone may log in**, as with telnet; sshd's start-up line says which applies. The files are read at every login, so a new key works at once |
 
-To put your key there over the network, from the PC: `tools/netupdate.py 192.168.1.135 ~/.ssh/id_ed25519.pub --name authorized_keys --no-reboot`. For several people, put all their `.pub` lines in one file first.
+To put your key there over the network, from the PC: `tools/netupdate.py 192.168.1.135 ~/.ssh/id_ed25519.pub --name authorized_keys --no-reboot`. That replaces the whole file (the previous one is kept as `authorized_keys.old`), so for several people, or with browsers paired for the WebRTC viewer (`user/webrtc/README.md`), put all their lines in one file first.
 
 From a Chromebook: in the Terminal app choose "Add SSH", and as the command give `ssh nsk@192.168.1.135` (any user name). With open logins that is all. With a key file on the card, make a key in the Linux container (`ssh-keygen -t ed25519`, then `cat ~/.ssh/id_ed25519.pub` is the line for `authorized_keys`) and either run `ssh` from the Linux terminal or import `~/.ssh/id_ed25519` under "Identity" in that dialog. Leave "Mount Path" empty: it needs sftp, which sshd does not have.
 
@@ -211,16 +211,35 @@ Then `picocom -b 115200 /dev/ttyUSB0` (or PuTTY on the COM port) and switch the 
 
 ### After the first boot: new images over the network
 
-Once NSK runs on a Pi 4 with Ethernet, the card can stay in the board. The SD card server mounts the card's FAT partition as `/sd`, and a script on the PC sends the new image to it and reboots the board. The script starts the two servers it needs if they are not running:
+Once NSK runs on a Pi 4 or Pi 5 with Ethernet, the card can stay in the board. The SD card server mounts the card's FAT partition as `/sd`, and a script on the PC sends the new image to it and reboots the board. The script starts the two servers it needs if they are not running:
 
 ```sh
-make BOARD=rpi4
+make BOARD=rpi4                           # or BOARD=rpi5
 tools/netupdate.py 192.168.1.135          # the address io-net printed
 ```
 
-What it does, using the remote shell: `recv` stores the file as `/sd/nsk-rpi4.new`; `sum` reads it back from the card and the script compares size and CRC-32 with its own; only then `mv` makes it `nsk-rpi4.img`, keeping the previous image as `nsk-rpi4.old`; `reboot`. `--no-reboot` leaves out the last step, and `image --name file` sends any other file. If a new image does not boot, put the card in the PC and rename `nsk-rpi4.old` back, or send new images with `--tryboot` (below) so that this is never needed.
+The script asks the board which one it is (`cat /dev/board`; `--board rpi4|rpi5` says it instead) and sends `build/rpi4/kernel8.img` as `nsk-rpi4.img` or `build/rpi5/kernel_2712.img` as `nsk-rpi5.img`, the names in `sdcard/*/config.txt`. It warns if `config.txt` on the card boots another file. It uses telnet, or your `ssh` client when the board has keys (`--ssh-option OPT` passes `-o OPT` to ssh).
+
+What it does, using the remote shell: `recv` stores the file as `/sd/nsk-rpi4.new`; `sum` reads it back from the card and the script compares size and CRC-32 with its own; only then `mv` makes it `nsk-rpi4.img`, keeping the previous image as `nsk-rpi4.old`; `reboot`. On the Pi 5 the board server (`user/board.c`) runs too, started by init: `reboot`, `shutdown`, `clock`, `temp` and `/dev/random` as on the Pi 4 (its LEDs are not driven yet), and `fan`. `--no-reboot` leaves out the last step, and `image --name file` sends any other file. If a new image does not boot, put the card in the PC and rename `nsk-rpi4.old` back, or send new images with `--tryboot` (below) so that this is never needed.
 
 The board server turns the green LED on and the red one off when it starts.
+
+### Pi 5: clock, temperature and fan
+
+The board server talks to the Pi 5's firmware through its mailbox (at `0x10_7c01_3880`; unlike the Pi 4 it takes plain physical addresses, as the QNX BSP's `mbox` utility shows), and drives the fan on the fan connector: RP1's PWM1 channel 3, set up as the QNX BSP's `fan` driver does. The fan's pin, GPIO45, is switched to that PWM channel with a pull-down first (QNX's `gpio-rp1 set 45 a0 pd`); the firmware does not do it, and without it the fan does not turn whatever the PWM is set to. The board server prints the pin's registers before and after on the serial console.
+
+```
+temp              temperature 52.3 C, cores 2400 MHz, throttled 0, fan auto 75/255
+clock 1500        the cores at 1.5 GHz (the firmware's limits apply; with
+                  force_turbo=1 in config.txt it keeps them at 2400 MHz, and says so)
+fan 128           the fan at half speed; 0 off, 255 full; also on, off
+fan auto          by temperature (the default): Linux's steps for the Pi 5,
+                  0 below 50 C, 75 from 50, 125 from 60, 175 from 67.5, 250 from 75,
+                  each step kept until 5 C below where it was taken
+cat /dev/board    raspberrypi5, revision .., MAC .., 52.3 C, .., fan auto 75/255
+```
+
+On the board: `temp` works. Under QEMU: temperature, clock, and the PWM and pin settings.
 
 ### Trying a new image once (tryboot)
 
@@ -234,9 +253,9 @@ This sends the image as `/sd/nsk-try.img` (not the file `config.txt` names), mak
 
 By hand, on the board: `reboot tryboot` (or `reboot 0 tryboot`, the form Linux uses; the partition number must be 0) or `shutdown tryboot`. The board server sets the flag by posting the firmware mailbox tag `0x00038064` ("set reboot flags", bit 0 = tryboot) and then resets as usual; if the firmware refuses the tag, nothing reboots. That tag is not in the public firmware documentation: it is the one the Raspberry Pi Linux kernel uses.
 
-Checked on a real Pi 4: a trial image reported `nsk 0.15-try` after `reboot tryboot` (the serial log shows the firmware reading `tryboot.txt` and loading `nsk-try.img`), and the next plain `reboot` started the normal kernel again. Not checked: `shutdown tryboot`. On a Pi 4 Model B revision 1.0 or 1.1 the flag is kept in the EEPROM, which must then not be write-protected. On the Pi 5 it is untried.
+Checked on a real Pi 4: a trial image reported `nsk 0.15-try` after `reboot tryboot` (the serial log shows the firmware reading `tryboot.txt` and loading `nsk-try.img`), and the next plain `reboot` started the normal kernel again. Not checked: `shutdown tryboot`. On a Pi 4 Model B revision 1.0 or 1.1 the flag is kept in the EEPROM, which must then not be write-protected. On the Pi 5 the board server sets the same flag through the same mailbox tag; that is untried on the board.
 
-Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sdcard`), `SD=sd.img ./run.sh rpi4` uses it, and `tools/netupdate.py localhost --shell-port 2323 --connect-port 2324` talks to it.
+Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sdcard`; `BOARD=rpi5 tools/mksd.sh` for the Pi 5), `SD=sd.img ./run.sh rpi4` uses it, and `tools/netupdate.py localhost --shell-port 2323 --connect-port 2324` talks to it (`--ssh-port 2326` for ssh). Checked that way on rpi5: telnet, then ssh once a key file was there, the board detected, and the reboot.
 
 **State:** works on a real Pi 4. `tools/netupdate.py` sent a 594 kB image in 2.1 s, the board read it back from its 64 GB card with a matching CRC, swapped it in, rebooted and came up running it. The board server reports the board's revision, real MAC address, temperature and SD clock (100 MHz), and switches both LEDs. One thing is open: an earlier image that started both servers from init, at the same time as io-net, came up without Ethernet, and there was no serial output to see why. Started later, from a shell, both work, so that is how they are started for now; shells have I/O privilege for it.
 

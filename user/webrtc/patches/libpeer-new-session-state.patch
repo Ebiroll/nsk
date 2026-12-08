@@ -1,0 +1,22 @@
+libpeer: a new offer after a session that ended (CLOSED, FAILED,
+DISCONNECTED) starts from NEW again. Before, the state stayed CLOSED, the
+remote description did not move it to CHECKING, and no second viewer could
+ever connect. (Not for an answer: the offer it answers has just moved the
+state to CHECKING.)
+
+diff --git a/src/peer_connection.c b/src/peer_connection.c
+index 91136de..4c4a1da 100644
+--- a/src/peer_connection.c
++++ b/src/peer_connection.c
+@@ -452,6 +452,11 @@ void peer_connection_set_local_description(PeerConnection* pc, const char* sdp,
+   if (pc->state == PEER_CONNECTION_CONNECTED) {
+     return;
+   }
++  /* a new session after one that ended: start again from NEW, or the
++     remote description never moves it on to CHECKING */
++  if (sdp_type == SDP_TYPE_OFFER && pc->state != PEER_CONNECTION_NEW) {
++    STATE_CHANGED(pc, PEER_CONNECTION_NEW);
++  }
+   pc->sctp.connected = 0;
+ 
+   dtls_srtp_deinit(&pc->dtls_srtp);

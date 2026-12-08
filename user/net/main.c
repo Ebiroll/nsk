@@ -230,5 +230,6 @@ int main(void)
             sys_check_timeouts();
         }
         netif_poll_all();                       /* packets sent to ourselves (loopback) */
+        sock_poll();                            /* select() calls that can now be answered */
     }
 }

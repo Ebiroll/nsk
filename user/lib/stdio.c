@@ -1,7 +1,8 @@
 /*
  * A small printf family.
  * Conversions: %d %i %u %x %X %o %p %s %c %%
- * Flags and sizes: '-', '0', width, '*', precision for %s, h, hh, l, ll, z.
+ * Flags and sizes: '-', '0', width, '*', precision (digits for numbers),
+ * h, hh, l, ll, z.
  * No floating point (%f, %g) yet.
  *
  * printf formats into a buffer on the caller's stack and sends it with a
@@ -29,20 +30,28 @@ static void pad(struct out *o, char c, int count)
         emit(o, c);
 }
 
+/* prec >= 0: at least that many digits (and none for 0 with prec 0); the
+   '0' flag is then ignored, as in C */
 static void emit_num(struct out *o, unsigned long long v, unsigned base, int neg,
-                     int width, int zero, int left, int upper)
+                     int width, int zero, int left, int upper, int prec)
 {
     char tmp[24];
     const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     int n = 0;
-    do {
-        tmp[n++] = digits[v % base];
-        v /= base;
-    } while (v);
-    int len = n + neg;
+    if (v || prec != 0) {
+        do {
+            tmp[n++] = digits[v % base];
+            v /= base;
+        } while (v);
+    }
+    int zeros = prec > n ? prec - n : 0;
+    if (prec >= 0)
+        zero = 0;
+    int len = n + zeros + neg;
     if (!left && !zero) pad(o, ' ', width - len);
     if (neg) emit(o, '-');
     if (!left && zero) pad(o, '0', width - len);
+    pad(o, '0', zeros);
     while (n) emit(o, tmp[--n]);
     if (left) pad(o, ' ', width - len);
 }
@@ -80,18 +89,18 @@ int vsnprintf(char *buf, size_t n, const char *f, va_list ap)
         case 'd': case 'i': {
             long long v = lng >= 2 ? va_arg(ap, long long) : lng ? va_arg(ap, long) : va_arg(ap, int);
             emit_num(&o, v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v, 10, v < 0,
-                     width, zero, left, 0);
+                     width, zero, left, 0, prec);
             break;
         }
         case 'u': case 'x': case 'X': case 'o': {
             unsigned long long v = lng >= 2 ? va_arg(ap, unsigned long long)
                                  : lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned);
-            emit_num(&o, v, *f == 'u' ? 10 : *f == 'o' ? 8 : 16, 0, width, zero, left, *f == 'X');
+            emit_num(&o, v, *f == 'u' ? 10 : *f == 'o' ? 8 : 16, 0, width, zero, left, *f == 'X', prec);
             break;
         }
         case 'p':
             emit(&o, '0'); emit(&o, 'x');
-            emit_num(&o, (unsigned long)va_arg(ap, void *), 16, 0, width - 2, zero, left, 0);
+            emit_num(&o, (unsigned long)va_arg(ap, void *), 16, 0, width - 2, zero, left, 0, -1);
             break;
         case 's': {
             const char *s = va_arg(ap, const char *);

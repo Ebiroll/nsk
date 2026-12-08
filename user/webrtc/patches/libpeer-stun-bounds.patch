@@ -1,0 +1,217 @@
+libpeer STUN: never trust the lengths in a message from the network.
+
+- agent_recv() copied any UDP datagram that looked like STUN (up to the
+  receive buffer, 1400 bytes and more) into StunMessage.buf, 256 bytes, on
+  the stack: anyone able to send a packet to the port could overwrite the
+  stack. Larger messages are now dropped.
+- stun_parse_msg_buf() walked attributes by their own length fields, past
+  the end of what was received, and copied USERNAME, REALM and NONCE into
+  fixed fields without a limit. Attributes are now bounded by the bytes
+  received, and every copy by its field.
+- stun_msg_is_valid() checks the size before copying it.
+- Gathering a server-reflexive candidate took the first packet on the
+  socket as the STUN server's answer; a packet left over from the last
+  session then crashed the second offer. It now waits for the answer with
+  its own transaction ID.
+- The second TURN allocate lost its receive result.
+
+diff --git a/src/agent.c b/src/agent.c
+index d3a41a2..036daab 100644
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -167,13 +167,30 @@ static int agent_create_stun_addr(Agent* agent, Address* serv_addr) {
+     return ret;
+   }
+ 
+-  ret = agent_socket_recv_attempts(agent, NULL, recv_msg.buf, sizeof(recv_msg.buf), AGENT_STUN_RECV_MAXTIMES);
++  /* The answer to this request: anything else on the socket (from the
++   * last session, or from anyone) is passed over. */
++  ret = -1;
++  for (int i = 0; i < AGENT_STUN_RECV_MAXTIMES; i++) {
++    Address from;
++    int n = agent_socket_recv(agent, &from, recv_msg.buf, sizeof(recv_msg.buf));
++    if (n >= (int)sizeof(StunHeader) && stun_probe(recv_msg.buf, n) == 0 &&
++        memcmp(((StunHeader*)recv_msg.buf)->transaction_id, ((StunHeader*)send_msg.buf)->transaction_id,
++               sizeof(((StunHeader*)send_msg.buf)->transaction_id)) == 0) {
++      recv_msg.size = n;
++      ret = n;
++      break;
++    }
++  }
+   if (ret <= 0) {
+     LOGD("Failed to receive STUN Binding Response.");
+     return ret;
+   }
+ 
+   stun_parse_msg_buf(&recv_msg);
++  if (recv_msg.stunclass != STUN_CLASS_RESPONSE || recv_msg.mapped_addr.port == 0) {
++    LOGW("No address in the STUN response");
++    return -1;
++  }
+   memcpy(&bind_addr, &recv_msg.mapped_addr, sizeof(Address));
+   IceCandidate* ice_candidate = agent->local_candidates + agent->local_candidates_count;
+   ice_candidate_create(ice_candidate, agent->local_candidates_count++, ICE_CANDIDATE_TYPE_SRFLX, &bind_addr);
+@@ -203,6 +220,7 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
+     LOGD("Failed to receive STUN Binding Response.");
+     return ret;
+   }
++  recv_msg.size = ret;
+ 
+   stun_parse_msg_buf(&recv_msg);
+ 
+@@ -225,11 +243,12 @@ static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char*
+     return -1;
+   }
+ 
+-  agent_socket_recv_attempts(agent, NULL, recv_msg.buf, sizeof(recv_msg.buf), AGENT_STUN_RECV_MAXTIMES);
++  ret = agent_socket_recv_attempts(agent, NULL, recv_msg.buf, sizeof(recv_msg.buf), AGENT_STUN_RECV_MAXTIMES);
+   if (ret <= 0) {
+     LOGD("Failed to receive TURN Binding Response.");
+     return ret;
+   }
++  recv_msg.size = ret;
+ 
+   stun_parse_msg_buf(&recv_msg);
+   memcpy(&turn_addr, &recv_msg.relayed_addr, sizeof(Address));
+@@ -400,7 +419,10 @@ int agent_recv(Agent* agent, uint8_t* buf, int len) {
+   int ret = -1;
+   StunMessage stun_msg;
+   Address addr;
+-  if ((ret = agent_socket_recv(agent, &addr, buf, len)) > 0 && stun_probe(buf, len) == 0) {
++  if ((ret = agent_socket_recv(agent, &addr, buf, len)) > 0 && stun_probe(buf, ret) == 0) {
++    if (ret > (int)sizeof(stun_msg.buf)) {
++      return 0;  // larger than any STUN message we take: dropped
++    }
+     memcpy(stun_msg.buf, buf, ret);
+     stun_msg.size = ret;
+     stun_parse_msg_buf(&stun_msg);
+diff --git a/src/stun.c b/src/stun.c
+index d387241..43dd859 100644
+--- a/src/stun.c
++++ b/src/stun.c
+@@ -126,12 +126,26 @@ void stun_get_mapped_address(char* value, uint8_t* mask, Address* addr) {
+ void stun_parse_msg_buf(StunMessage* msg) {
+   StunHeader* header = (StunHeader*)msg->buf;
+ 
++  /* Everything below is bounded by what was received (msg->size; 0: the
++   * whole buffer), whatever the lengths in the message say: it comes from
++   * the network, from anyone. */
++  int avail = msg->size > 0 && msg->size <= (int)sizeof(msg->buf) ? (int)msg->size : (int)sizeof(msg->buf);
+   int length = ntohs(header->length) + sizeof(StunHeader);
++  uint16_t alen;
+ 
+   int pos = sizeof(StunHeader);
+ 
+   uint8_t mask[16];
+ 
++  if (avail < (int)sizeof(StunHeader)) {
++    msg->stunclass = STUN_CLASS_INDICATION;  // ignored by every caller
++    msg->stunmethod = 0;
++    return;
++  }
++  if (length > avail) {
++    length = avail;
++  }
++
+   msg->stunclass = ntohs(header->type);
+   if ((msg->stunclass & STUN_CLASS_ERROR) == STUN_CLASS_ERROR) {
+     msg->stunclass = STUN_CLASS_ERROR;
+@@ -150,23 +164,31 @@ void stun_parse_msg_buf(StunMessage* msg) {
+     msg->stunmethod = STUN_METHOD_BINDING;
+   }
+ 
+-  while (pos < length) {
++  while (pos + (int)sizeof(StunAttribute) <= length) {
+     StunAttribute* attr = (StunAttribute*)(msg->buf + pos);
++    alen = ntohs(attr->length);
++    if (pos + (int)sizeof(StunAttribute) + alen > length) {
++      break;  // runs past the message
++    }
+     memset(mask, 0, sizeof(mask));
+     // LOGD("Attribute Type: 0x%04x", ntohs(attr->type));
+     // LOGD("Attribute Length: %d", ntohs(attr->length));
+ 
+     switch (ntohs(attr->type)) {
+       case STUN_ATTR_TYPE_MAPPED_ADDRESS:
++        if (alen < 8 || (attr->value[1] == STUN_FAMILY_IPV6 && alen < 20))
++          break;
+         stun_get_mapped_address(attr->value, mask, &msg->mapped_addr);
+         break;
+       case STUN_ATTR_TYPE_USERNAME:
+         memset(msg->username, 0, sizeof(msg->username));
+-        memcpy(msg->username, attr->value, ntohs(attr->length));
++        memcpy(msg->username, attr->value, alen < sizeof(msg->username) ? alen : sizeof(msg->username) - 1);
+         // LOGD("length = %d, Username %s", ntohs(attr->length), msg->username);
+         break;
+       case STUN_ATTR_TYPE_MESSAGE_INTEGRITY:
+-        memcpy(msg->message_integrity, attr->value, ntohs(attr->length));
++        if (alen != sizeof(msg->message_integrity))
++          break;
++        memcpy(msg->message_integrity, attr->value, alen);
+ 
+         char message_integrity_hex[41];
+ 
+@@ -179,23 +201,27 @@ void stun_parse_msg_buf(StunMessage* msg) {
+         break;
+       case STUN_ATTR_TYPE_REALM:
+         memset(msg->realm, 0, sizeof(msg->realm));
+-        memcpy(msg->realm, attr->value, ntohs(attr->length));
++        memcpy(msg->realm, attr->value, alen < sizeof(msg->realm) ? alen : sizeof(msg->realm) - 1);
+         LOGD("Realm %s", msg->realm);
+         break;
+       case STUN_ATTR_TYPE_NONCE:
+         memset(msg->nonce, 0, sizeof(msg->nonce));
+-        memcpy(msg->nonce, attr->value, ntohs(attr->length));
++        memcpy(msg->nonce, attr->value, alen < sizeof(msg->nonce) ? alen : sizeof(msg->nonce) - 1);
+         LOGD("Nonce %s", msg->nonce);
+         break;
+       case STUN_ATTR_TYPE_XOR_RELAYED_ADDRESS:
+         *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
+         memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
+         LOGD("XOR Relayed Address");
++        if (alen < 8 || (attr->value[1] == STUN_FAMILY_IPV6 && alen < 20))
++          break;
+         stun_get_mapped_address(attr->value, mask, &msg->relayed_addr);
+         break;
+       case STUN_ATTR_TYPE_XOR_MAPPED_ADDRESS:
+         *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
+         memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
++        if (alen < 8 || (attr->value[1] == STUN_FAMILY_IPV6 && alen < 20))
++          break;
+         stun_get_mapped_address(attr->value, mask, &msg->mapped_addr);
+         break;
+       case STUN_ATTR_TYPE_PRIORITY:
+@@ -204,7 +230,9 @@ void stun_parse_msg_buf(StunMessage* msg) {
+         // LOGD("Use Candidate");
+         break;
+       case STUN_ATTR_TYPE_FINGERPRINT:
+-        memcpy(&msg->fingerprint, attr->value, ntohs(attr->length));
++        if (alen != sizeof(msg->fingerprint))
++          break;
++        memcpy(&msg->fingerprint, attr->value, alen);
+         // LOGD("Fingerprint: 0x%.4x", msg->fingerprint);
+         break;
+       case STUN_ATTR_TYPE_ICE_CONTROLLED:
+@@ -217,7 +245,7 @@ void stun_parse_msg_buf(StunMessage* msg) {
+         break;
+     }
+ 
+-    pos += 4 * ((ntohs(attr->length) + 3) / 4) + sizeof(StunAttribute);
++    pos += 4 * ((alen + 3) / 4) + sizeof(StunAttribute);
+   }
+ }
+ 
+@@ -354,7 +382,13 @@ StunMsgType stun_is_stun_msg(uint8_t *buf, size_t size) {
+ int stun_msg_is_valid(uint8_t* buf, size_t size, char* password) {
+   StunMessage msg;
+ 
++  /* room for at least MESSAGE-INTEGRITY and FINGERPRINT, and no more than fits */
++  if (size < sizeof(StunHeader) + 2 * sizeof(StunAttribute) + 20 + 4 || size > sizeof(msg.buf)) {
++    return -1;
++  }
++  memset(&msg, 0, sizeof(msg));
+   memcpy(msg.buf, buf, size);
++  msg.size = size;
+ 
+   stun_parse_msg_buf(&msg);
+ 

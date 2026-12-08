@@ -63,7 +63,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag
 USER_BINS   := $(patsubst %,$(O)/user/%,$(USER_PROGS))
 USER_LIB    := $(patsubst user/lib/%.c,$(O)/user/lib/%.o,$(wildcard user/lib/*.c))
 USER_CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \
@@ -100,6 +100,15 @@ SSH_SRCS    := $(wildcard user/ssh/*.c) $(NACL)/tweetnacl.c
 SSH_OBJS    := $(patsubst %.c,$(O)/ssh/%.o,$(SSH_SRCS))
 SSH_CFLAGS  := $(USER_CFLAGS) -Iuser/ssh -I$(NACL)
 USER_BINS   += $(O)/user/sshd
+
+# wsd: a WebSocket server (user/ws, a C port of MengRao/websocket)
+WS_OBJS     := $(O)/ws/ws.o $(O)/ws/wsd.o
+USER_BINS   += $(O)/user/wsd
+
+# webrtc: only with WEBRTC=1, as its sources are fetched (user/webrtc/webrtc.mk)
+ifeq ($(WEBRTC),1)
+include user/webrtc/webrtc.mk
+endif
 
 # libctest: tests from musl's libc-test suite against our C library. Only
 # with LIBCTEST=1: the suite (MIT licence) is fetched into build/, not kept
@@ -196,6 +205,19 @@ $(O)/user/sshd: $(SSH_OBJS) $(USER_LIB) user/user.ld
 	@echo "  USER sshd (with TweetNaCl)"
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(SSH_OBJS) $(USER_LIB)
 
+$(O)/ws/ws.o: user/ws/ws.c user/ws/ws.h $(USER_DEPS)
+	@mkdir -p $(O)/ws
+	@echo "  CC $<"
+	@$(CC) $(USER_CFLAGS) -Iuser/ws -c $< -o $@
+$(O)/ws/wsd.o: user/wsd.c user/ws/ws.h $(USER_DEPS)
+	@mkdir -p $(O)/ws
+	@echo "  CC $<"
+	@$(CC) $(USER_CFLAGS) -Iuser/ws -c $< -o $@
+$(O)/user/wsd: $(WS_OBJS) $(USER_LIB) user/user.ld
+	@mkdir -p $(O)/user
+	@echo "  USER wsd"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(WS_OBJS) $(USER_LIB)
+
 $(O)/user/io-net: $(NET_OBJS) $(USER_LIB) user/user.ld
 	@mkdir -p $(O)/user
 	@echo "  USER io-net (with lwIP)"
@@ -203,6 +225,10 @@ $(O)/user/io-net: $(NET_OBJS) $(USER_LIB) user/user.ld
 
 # fpbench measures floating point and SIMD: the one program built to use them
 $(O)/user/fpbench: USER_CFLAGS := $(filter-out -mgeneral-regs-only -ffreestanding,$(USER_CFLAGS)) -ffreestanding
+
+# jtag is the one program built per board: it sees the board header
+$(O)/user/jtag: USER_CFLAGS += -include boards/$(BOARD).h -DBOARD_$(BOARD)
+$(O)/user/jtag: boards/$(BOARD).h
 
 $(O)/user/%: user/%.c $(USER_LIB) user/user.ld $(USER_DEPS)
 	@echo "  USER $<"

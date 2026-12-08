@@ -70,10 +70,12 @@ enum {
 #define EPERM           1
 #define ENOENT          2
 #define ESRCH           3
+#define EINTR           4
 #define EIO             5
 #define ENOEXEC         8
 #define EBADF           9
 #define EAGAIN          11
+#define EWOULDBLOCK     EAGAIN
 #define ENOMEM          12
 #define EFAULT          14
 #define EBUSY           16
@@ -88,11 +90,14 @@ enum {
 #define EROFS           30
 #define EDEADLK         45
 #define EPIPE           32
+#define EPROTO          71
 #define ENOSYS          89
 /* network errors (QNX's numbers) */
 #define EOPNOTSUPP      103
+#define EINPROGRESS     236
 #define ENOTSOCK        238
 #define EMSGSIZE        240
+#define EAFNOSUPPORT    247
 #define EADDRINUSE      248
 #define EADDRNOTAVAIL   249
 #define ENETUNREACH     251

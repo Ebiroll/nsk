@@ -362,7 +362,11 @@ int main(void)
     struct _msg_info info;
 
     pthread_setname_np(0, "devb-sdmmc");
-    int step = sd_init((uint64_t)__nsk_arg[0], board_clock());
+    /* the controller's clock: from the Pi 4's board server, or arg1 (Pi 5) */
+    uint32_t clock = board_clock();
+    if (!clock)
+        clock = (uint32_t)__nsk_arg[1];
+    int step = sd_init((uint64_t)__nsk_arg[0], clock);
     if (step) {
         if (step == -1)
             return 1;                           /* not privileged, or no controller */

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -412,6 +413,15 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     (void)id;
     ts->tv_sec = (time_t)(ns / 1000000000UL);
     ts->tv_nsec = (long)(ns % 1000000000UL);
+    return 0;
+}
+
+int gettimeofday(struct timeval *tv, void *tz)
+{
+    uint64_t ns = ClockTime();
+    (void)tz;
+    tv->tv_sec = (time_t)(ns / 1000000000UL);
+    tv->tv_usec = (suseconds_t)((ns / 1000UL) % 1000000UL);
     return 0;
 }
 

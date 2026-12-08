@@ -1,27 +1,38 @@
 /*
- * board: the Raspberry Pi 4's odds and ends as a small server, /dev/board.
- * It owns the GPIO block, the VideoCore mailbox and the watchdog, so that
- * unprivileged programs (the shell) can ask for what they may not do
- * themselves. Commands are lines of text, written to /dev/board:
+ * board: the Raspberry Pi 4's and Pi 5's odds and ends as a small server,
+ * /dev/board. It owns the VideoCore mailbox, the watchdog, the GPIO block
+ * (Pi 4) and the fan (Pi 5), so that unprivileged programs (the shell) can
+ * ask for what they may not do themselves. Commands are lines of text,
+ * written to /dev/board:
  *
- *   led green on|off     the ACT LED (GPIO 42)
- *   led red on|off       the PWR LED (on the firmware's GPIO expander)
+ *   led green on|off     the ACT LED (GPIO 42)                     Pi 4
+ *   led red on|off       the PWR LED (on the firmware's GPIO expander)  Pi 4
  *   clock <MHz>          run the cores at this frequency, e.g. 600 or 1500.
- *                        Left alone, the firmware drops them to 600 MHz
- *                        about a minute after boot.
- *   reboot               reset the board through the watchdog
- *   shutdown             the same, but the firmware then stops instead of
- *                        booting: safe to unplug (red LED on, green off)
+ *                        Left alone, the Pi 4's firmware drops them to
+ *                        600 MHz about a minute after boot.
+ *   fan <0-255>|auto     the fan on the Pi 5's fan connector: a fixed speed
+ *                        (0 off, 255 full), or by temperature (the default:
+ *                        Linux's steps, 30% from 50 C ... full from 75 C) Pi 5
+ *   reboot [tryboot]     reset the board through the watchdog
+ *   shutdown [tryboot]   the same, but the firmware then stops instead of
+ *                        booting: safe to unplug (Pi 4: red LED on, green off)
  *
  * Reading /dev/random, which it also serves, gives random bytes from the
- * BCM2711's hardware generator (RNG200).
+ * hardware generator (RNG200).
  *
  * Reading /dev/board gives one line about the board (revision, MAC
- * address, temperature, the SD controller's clock), from the firmware.
+ * address, temperature, the SD controller's clock, the cores' clock, the
+ * fan), from the firmware.
  *
- * Started by init with I/O privilege and the peripheral base address in
- * arg0, or with "start board" in the shell after a slay. (QNX splits this over several drivers and utilities: gpio-bcm2711,
- * the mbox client library, wdtkick.)
+ * Started by init with I/O privilege. arg0: the Pi 4's peripheral base
+ * (0xfe000000), or the Pi 5's SoC base (0x10_7c00_0000), and then arg1 is
+ * where RP1 is (for the fan; 0: no fan). Or with "start board" in the shell
+ * after a slay (Pi 4). The Pi 5's mailbox, watchdog and generator are at
+ * other offsets, and its firmware takes plain physical addresses in the
+ * mailbox (QNX's mbox utility for the BCM2712 does the same); the fan is
+ * PWM1 channel 3 in RP1, set up as the QNX BSP's fan driver does. (QNX
+ * splits this over several drivers and utilities: gpio-bcm2711, the mbox
+ * client library, wdtkick, fan.)
  */
 #include <errno.h>
 #include <stdio.h>
@@ -81,13 +92,57 @@
 #define PM_PASSWORD     0x5a000000u
 #define PM_RSTC_FULL    0x20u
 
-static volatile uint32_t *mbox, *pm, *gpio, *rng;
+/* the Pi 5: offsets from the SoC base, 0x10_7c00_0000 */
+#define PI5_SOC_BASE    0x107c000000UL
+#define PI5_MBOX_OFF    0x0013000       /* mailbox at +0x880 in that page, as on the Pi 4 */
+#define PI5_PM_OFF      0x1200000
+#define PI5_RNG_OFF     0x1208000
+
+/* the Pi 5's fan: RP1's PWM1, channel 3 (offsets from RP1's base) */
+#define RP1_CLOCKS      0x018000
+#define RP1_CLK_PWM1_CTRL (0x84 / 4)
+#define RP1_PWM1        0x09c000
+#define RP1_IO_BANK2    0x0d8000        /* GPIO 34..53 */
+#define RP1_PADS_BANK2  0x0f8000
+#define FAN_GPIO_OFF    11              /* GPIO45 is bank 2's 11th */
+#define GPIO_CTRL(o)    (((o) * 2 + 1))  /* word index of a pin's CTRL */
+#define GPIO_FUNCSEL    0x1fu           /* alt0 on GPIO45 is PWM1_CHAN3 */
+#define PAD(o)          (1 + (o))       /* word index of a pin's pad */
+#define PAD_OD          (1u << 7)       /* output disabled */
+#define PAD_IE          (1u << 6)
+#define PAD_PUE         (1u << 3)
+#define PAD_PDE         (1u << 2)
+#define PWM_GLOBAL      (0x00 / 4)
+#define PWM_CH3_CTRL    (0x44 / 4)
+#define PWM_CH3_RANGE   (0x48 / 4)
+#define PWM_CH3_PHASE   (0x4c / 4)
+#define PWM_CH3_DUTY    (0x50 / 4)
+#define PWM_UPDATE      (1u << 31)      /* take the new range and duty */
+#define PWM_CH3_ENABLE  (1u << 3)
+#define PWM_CH3_MODE    (1u | 1u << 3 | 1u << 8)  /* trailing-edge mark-space, inverted, FIFO pop */
+#define PWM_PERIOD_NS   41566           /* about 24 kHz, from a 50 MHz clock (20 ns) */
+
+static int pi5;
+static volatile uint32_t *mbox, *pm, *gpio, *rng, *pwm;
 static uint32_t *prop;                  /* DMA memory for the property buffer */
 static uint64_t prop_phys;
+static pthread_mutex_t prop_lock = PTHREAD_MUTEX_INITIALIZER;   /* the fan thread asks too */
+static uint32_t fan_range;
+static int fan_auto = 1, fan_level = -1;
+
+static int property_locked(uint32_t tag, uint32_t *val, unsigned words);
 
 /* One property tag: `words` 32-bit values in, the same number back.
  * Returns 0 if the firmware answered the tag. */
 static int property(uint32_t tag, uint32_t *val, unsigned words)
+{
+    pthread_mutex_lock(&prop_lock);
+    int r = property_locked(tag, val, words);
+    pthread_mutex_unlock(&prop_lock);
+    return r;
+}
+
+static int property_locked(uint32_t tag, uint32_t *val, unsigned words)
 {
     unsigned n = 0;
     prop[n++] = (6 + words) * 4;        /* total size */
@@ -99,7 +154,9 @@ static int property(uint32_t tag, uint32_t *val, unsigned words)
         prop[n++] = val[i];
     prop[n] = 0;                        /* end tag */
 
-    uint32_t addr = (uint32_t)prop_phys | 0xc0000000u | MBOX_CH_PROP;  /* VideoCore's view of RAM */
+    /* the Pi 4's VideoCore sees RAM at 0xc0000000; the Pi 5's firmware takes
+       the physical address */
+    uint32_t addr = (uint32_t)prop_phys | (pi5 ? 0 : 0xc0000000u) | MBOX_CH_PROP;
     for (int i = 0; mbox[MBOX_STATUS] & MBOX_FULL; i++) {
         if (i > 1000)
             return -1;
@@ -123,8 +180,75 @@ static int property(uint32_t tag, uint32_t *val, unsigned words)
     return 0;
 }
 
+/* ---- the Pi 5's fan ------------------------------------------------------ */
+
+static void fan_set(int level)
+{
+    if (!pwm)
+        return;
+    pwm[PWM_CH3_DUTY] = (uint32_t)level * fan_range / 255;
+    pwm[PWM_GLOBAL] = pwm[PWM_GLOBAL] | PWM_UPDATE;
+    fan_level = level;
+}
+
+/* RP1's PWM1 clock on, and channel 3 as the QNX BSP's fan driver sets it */
+static int fan_init(uint64_t rp1)
+{
+    volatile uint32_t *clk = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, rp1 + RP1_CLOCKS);
+    volatile uint32_t *p = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, rp1 + RP1_PWM1);
+    volatile uint32_t *io = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, rp1 + RP1_IO_BANK2);
+    volatile uint32_t *pads = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, rp1 + RP1_PADS_BANK2);
+    if (clk == MAP_FAILED || p == MAP_FAILED || io == MAP_FAILED || pads == MAP_FAILED)
+        return -1;
+    /* The fan's pin to PWM1 channel 3 with a pull-down, as QNX's
+       "gpio-rp1 set 45 a0 pd": without it the PWM drives nothing */
+    uint32_t ctrl = io[GPIO_CTRL(FAN_GPIO_OFF)], pad = pads[PAD(FAN_GPIO_OFF)];
+    io[GPIO_CTRL(FAN_GPIO_OFF)] = ctrl & ~GPIO_FUNCSEL;
+    pads[PAD(FAN_GPIO_OFF)] = (pad & ~(PAD_OD | PAD_PUE)) | PAD_IE | PAD_PDE;
+    printf("board: fan pin GPIO45 ctrl %x -> %x, pad %x -> %x\n", (unsigned)ctrl,
+           (unsigned)io[GPIO_CTRL(FAN_GPIO_OFF)], (unsigned)pad, (unsigned)pads[PAD(FAN_GPIO_OFF)]);
+    clk[RP1_CLK_PWM1_CTRL] = 0x11000840;        /* enabled, its source: as QNX's fan driver */
+    pwm = p;
+    fan_range = PWM_PERIOD_NS / 20;
+    pwm[PWM_CH3_RANGE] = fan_range;
+    pwm[PWM_CH3_PHASE] = 0;
+    pwm[PWM_CH3_DUTY] = 0;
+    pwm[PWM_CH3_CTRL] = PWM_CH3_MODE;
+    pwm[PWM_GLOBAL] = PWM_UPDATE | PWM_CH3_ENABLE;
+    return 0;
+}
+
+/* Linux's steps for the Pi 5 (bcm2712-rpi-5-b.dts: cooling levels 0 75
+   125 175 250 at 50, 60, 67.5 and 75 C), each left 5 C below where it was
+   taken, so that the fan does not hunt */
+static void fan_follow(int millic)
+{
+    static const int trip[] = { 50000, 60000, 67500, 75000 }, level[] = { 0, 75, 125, 175, 250 };
+    static int step;
+    while (step < 4 && millic >= trip[step])
+        step++;
+    while (step > 0 && millic < trip[step - 1] - 5000)
+        step--;
+    if (level[step] != fan_level)
+        fan_set(level[step]);
+}
+
+static void *fan_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t t[2] = { 0, 0 };
+        if (fan_auto && property(TAG_GET_TEMP, t, 2) == 0)
+            fan_follow((int)t[1]);
+        sleep(2);
+    }
+    return 0;
+}
+
 static int led_green(int on)
 {
+    if (!gpio)
+        return -ENOSYS;                 /* Pi 5: its LEDs are not ours yet */
     unsigned shift = (ACT_LED_GPIO % 10) * 3;
     gpio[GPFSEL4] = (gpio[GPFSEL4] & ~(7u << shift)) | (1u << shift);  /* output */
     gpio[on ? GPSET1 : GPCLR1] = 1u << (ACT_LED_GPIO - 32);
@@ -135,6 +259,8 @@ static int led_green(int on)
  * output; then it takes a state. (What Linux's gpio-raspberrypi-exp does.) */
 static int led_red(int on)
 {
+    if (pi5)
+        return -ENOSYS;
     uint32_t pin = EXP_GPIO_BASE + EXP_PWR_LED_OFF, state = on ? 0 : 1;
     uint32_t get[5] = { pin, 0, 0, 0, 0 };          /* -> status, direction, polarity, pulls */
     if (property(TAG_GET_GPIO_CONFIG, get, 5))
@@ -228,9 +354,39 @@ static int command(char *line)
     if (!strncmp(line, "clock ", 6)) {
         long mhz = strtol(line + 6, 0, 10);
         uint32_t v[3] = { CLOCK_ARM, (uint32_t)mhz * 1000000u, 0 };    /* 0: turbo voltage allowed */
-        if (mhz < 100 || mhz > 2200)
+        if (mhz < 100 || mhz > (pi5 ? 3000 : 2200))
             return -EINVAL;
-        return property(TAG_SET_CLOCK_RATE, v, 3) ? -EIO : 0;
+        if (property(TAG_SET_CLOCK_RATE, v, 3))
+            return -EIO;
+        /* The firmware answers with the rate it set; with force_turbo=1 in
+           config.txt it keeps the cores at their maximum whatever we ask */
+        uint32_t now[2] = { CLOCK_ARM, 0 };
+        property(TAG_GET_CLOCK_RATE, now, 2);
+        if (now[1] / 1000000u != (uint32_t)mhz) {
+            printf("board: asked for %ld MHz, cores at %u MHz (force_turbo=1 in config.txt?)\n",
+                   mhz, now[1] / 1000000u);
+            return -EPERM;
+        }
+        return 0;
+    }
+    if (!strncmp(line, "fan ", 4)) {
+        const char *arg = line + 4;
+        if (!pwm)
+            return -ENOSYS;
+        if (!strcmp(arg, "auto")) {
+            fan_auto = 1;
+            uint32_t t[2] = { 0, 0 };
+            if (property(TAG_GET_TEMP, t, 2) == 0)
+                fan_follow((int)t[1]);
+            return 0;
+        }
+        char *end;
+        long level = !strcmp(arg, "off") ? 0 : !strcmp(arg, "on") ? 255 : strtol(arg, &end, 10);
+        if (level < 0 || level > 255 || (strcmp(arg, "off") && strcmp(arg, "on") && (end == arg || *end)))
+            return -EINVAL;
+        fan_auto = 0;
+        fan_set((int)level);
+        return 0;
     }
     if (!strncmp(line, "led ", 4)) {
         char *which = line + 4, *state = strchr(which, ' ');
@@ -260,22 +416,26 @@ static unsigned describe(char *out, size_t size)
     property(TAG_GET_CLOCK_RATE, arm, 2);           /* what the firmware runs the cores at */
     property(TAG_GET_CLOCK_MEASURED, armm, 2);
     property(TAG_GET_THROTTLED, thr, 1);
+    char fan[32] = "";
+    if (pwm)
+        snprintf(fan, sizeof(fan), ", fan %s%d/255", fan_auto ? "auto " : "", fan_level < 0 ? 0 : fan_level);
     return (unsigned)snprintf(out, size,
-                              "revision %x, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u.%u C, emmc2 %u Hz, "
-                              "cores %u MHz (measured %u), throttled %x\n",
-                              rev[0], m[0], m[1], m[2], m[3], m[4], m[5],
+                              "%srevision %x, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u.%u C, emmc2 %u Hz, "
+                              "cores %u MHz (measured %u), throttled %x%s\n",
+                              pi5 ? "raspberrypi5, " : "", rev[0], m[0], m[1], m[2], m[3], m[4], m[5],
                               temp[1] / 1000, (temp[1] % 1000) / 100, clk[1], arm[1] / 1000000, armm[1] / 1000000,
-                              thr[0]);
+                              thr[0], fan);
 }
 
 int main(void)
 {
-    uint64_t base = (uint64_t)__nsk_arg[0];
+    uint64_t base = (uint64_t)__nsk_arg[0], rp1 = (uint64_t)__nsk_arg[1];
+    pi5 = base == PI5_SOC_BASE;
 
-    mbox = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + MBOX_OFF);
-    pm = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + PM_OFF);
-    gpio = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + GPIO_OFF);
-    rng = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + RNG_OFF);
+    mbox = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + (pi5 ? PI5_MBOX_OFF : MBOX_OFF));
+    pm = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + (pi5 ? PI5_PM_OFF : PM_OFF));
+    gpio = pi5 ? 0 : mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + GPIO_OFF);
+    rng = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + (pi5 ? PI5_RNG_OFF : RNG_OFF));
     prop = nsk_dma_alloc(4096, &prop_phys);
     if (mbox == MAP_FAILED || pm == MAP_FAILED || gpio == MAP_FAILED || prop == MAP_FAILED)
         return 1;                               /* not privileged */
@@ -285,10 +445,25 @@ int main(void)
         nsk_path_attach("/dev/random", chid) < 0)
         return 2;
     pthread_setname_np(0, "board");
-    led_green(1);                               /* the system is up: green on, red off */
-    int red = led_red(0);
-    printf("board: /dev/board ready; green LED on, red LED %s\n",
-           red ? "unchanged (the firmware did not answer)" : "off");
+    if (pi5) {
+        uint32_t t[2] = { 0, 0 };
+        int fw = property(TAG_GET_TEMP, t, 2);
+        if (rp1 && fan_init(rp1) == 0) {
+            pthread_t ft;
+            pthread_create(&ft, 0, fan_thread, 0);
+            pthread_setname_np(ft, "board-fan");
+        }
+        printf("board: /dev/board ready (Raspberry Pi 5): %s; fan %s\n",
+               fw ? "the firmware does not answer the mailbox" : "firmware answers",
+               pwm ? "by temperature (fan <0-255>|auto)" : "not driven (no RP1)");
+        if (!fw)
+            printf("board: %u.%u C\n", t[1] / 1000, (t[1] % 1000) / 100);
+    } else {
+        led_green(1);                           /* the system is up: green on, red off */
+        int red = led_red(0);
+        printf("board: /dev/board ready; green LED on, red LED %s\n",
+               red ? "unchanged (the firmware did not answer)" : "off");
+    }
 
     static union {
         uint16_t         type;
@@ -320,7 +495,7 @@ int main(void)
             unsigned n = random_bytes(bytes, msg.rd.nbytes < sizeof(bytes) ? msg.rd.nbytes : sizeof(bytes));
             MsgReply(rcvid, n, bytes, n);
         } else if (msg.type == _IO_READ) {
-            char line[160];
+            char line[256];
             unsigned n = *done ? 0 : describe(line, sizeof(line));
             if (n > msg.rd.nbytes)
                 n = msg.rd.nbytes;

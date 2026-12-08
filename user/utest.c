@@ -64,9 +64,34 @@ static void t_printf(void)
     CHECK(fmt("   7|7   |ab", "%*d|%-*d|%.*s", 4, 7, 4, 7, 2, "abcdef"));
     CHECK(fmt("0x1000", "%p", (void *)0x1000));
     CHECK(fmt("50% of 8", "%d%% of %d", 50, 8));
+    CHECK(fmt("08:0A|007|-007|  007|", "%.2X:%.2X|%.3d|%.3d|%5.3u|%.0d", 8, 10, 7, -7, 7, 0));
+    CHECK(fmt("  042", "%05.3d", 42));             /* a precision turns off the '0' flag */
     CHECK(snprintf(b, 4, "abcdef") == 6 && !strcmp(b, "abc"));
     CHECK(snprintf(0, 0, "hello") == 5);
     CHECK(strlen("hello") == 5 && strcmp("abc", "abd") < 0 && !memcmp("abc", "abd", 2));
+}
+
+static void t_sscanf(void)
+{
+    int a = 0, b = 0, n = 0;
+    unsigned u = 0;
+    unsigned char hh = 0;
+    long long ll = 0;
+    char s1[16] = "", s2[16] = "";
+    CHECK(sscanf("12 -34", "%d %d", &a, &b) == 2 && a == 12 && b == -34);
+    CHECK(sscanf("2.4.0", "%d.%d.%u", &a, &b, &u) == 3 && a == 2 && b == 4 && u == 0);
+    CHECK(sscanf("candidate 1 UDP 2129249535 10.0.2.15 59844 typ host", "%s %d %s %u %s %d typ %s",
+                 s1, &a, s2, &u, s2, &b, s1) == 7 && u == 2129249535u && b == 59844 && !strcmp(s1, "host") &&
+          !strcmp(s2, "10.0.2.15"));
+    CHECK(sscanf("ff 0x10 010 -9000000000", "%x %i %i %lld", &a, &b, &n, &ll) == 4 && a == 255 && b == 16 &&
+          n == 8 && ll == -9000000000LL);
+    CHECK(sscanf("300", "%hhu", &hh) == 1 && hh == 44);
+    CHECK(sscanf("abcdef", "%3s%n", s1, &n) == 1 && !strcmp(s1, "abc") && n == 3);
+    CHECK(sscanf("key=value;", "%[^=]=%[a-z]", s1, s2) == 2 && !strcmp(s1, "key") && !strcmp(s2, "value"));
+    CHECK(sscanf("xy", "%c%c", s1, s1 + 1) == 2 && s1[0] == 'x' && s1[1] == 'y');
+    CHECK(sscanf("12 abc", "%d %d", &a, &b) == 1);  /* stops at the first mismatch */
+    CHECK(sscanf("", "%d", &a) == EOF && sscanf("   ", "%d", &a) == EOF);
+    CHECK(sscanf("7", "%*d") == 0);
 }
 
 static void t_libc(void)
@@ -557,6 +582,7 @@ int main(void)
     int note = (int)__nsk_arg[1];
     MsgSendPulse(note, 10, 1, 0);
     t_printf();
+    t_sscanf();
     t_libc();
     t_files();
     t_bad_pointers();

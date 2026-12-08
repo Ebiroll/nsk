@@ -1,11 +1,18 @@
-/* BSD sockets, the blocking subset: no select/poll, no non-blocking mode,
- * and TCP_NODELAY as the only socket option. A socket descriptor is a connection to io-net, so
- * read(), write() and close() work on TCP sockets too. */
+/* BSD sockets, the blocking subset: no non-blocking mode; select() for
+ * reading (<sys/select.h>). Options: TCP_NODELAY; SO_REUSEADDR is accepted
+ * and does nothing. A socket descriptor is a connection to io-net, so
+ * read(), write() and close() work on TCP sockets too. IPv4 only. */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
+#define AF_UNSPEC       0
 #define AF_INET         2
+#define PF_INET         AF_INET
+#define AF_INET6        24              /* the name only: see <netinet/in.h> */
+#define PF_INET6        AF_INET6
+#define SOL_SOCKET      0xffff
+#define SO_REUSEADDR    0x0004
 #define SOCK_STREAM     1
 #define SOCK_DGRAM      2
 
@@ -22,3 +29,4 @@ long send(int fd, const void *buf, size_t n, int flags);
 long recv(int fd, void *buf, size_t n, int flags);
 long sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len);
 long recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *len);
+int  getsockname(int fd, struct sockaddr *addr, socklen_t *len);

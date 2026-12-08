@@ -7,7 +7,8 @@
  * the firmware leaving the link and RP1's address windows configured, which
  * it does with "pciex4_reset=0" in config.txt (QEMU: -M
  * raspi5b,pcie2-preinit=on). Then
- *   - RP1's peripherals appear at 0x1f_0000_0000, the GEM at +0x100000 and
+ *   - RP1's peripherals appear at 0x1c_0000_0000 (real firmware) or
+ *     0x1f_0000_0000 (QEMU); init finds which. The GEM is at +0x100000 and
  *     the GPIO block (the PHY's reset line is GPIO 32) at +0xd0000;
  *   - RP1 reaches the board's RAM through an inbound window of the PCIe
  *     controller. The firmware puts it at PCI address 0 (Linux later moves
