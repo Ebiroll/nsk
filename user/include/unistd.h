@@ -14,6 +14,7 @@ off_t lseek(int fd, off_t offset, int whence);      /* an _IO_LSEEK message; ESP
 int access(const char *path, int mode);             /* existence only: there are no users */
 int isatty(int fd);
 unsigned sleep(unsigned seconds);
+unsigned alarm(unsigned seconds);   /* ends the process when it expires (no signals): see time.c */
 void _exit(int status) __attribute__((noreturn));
 int fsync(int fd);
 void sync(void);

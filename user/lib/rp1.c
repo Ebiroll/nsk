@@ -17,6 +17,10 @@
  *      driver has acknowledged (rp1_irq_ack), so a level interrupt is not
  *      lost and not repeated without end.
  *
+ * Used by io-net (the Ethernet MAC, line 6) and devusb (the xHCI controllers,
+ * lines 31 and 36), each from its own process: a later caller sets up only
+ * its own line and leaves the others as they are.
+ *
  * Like the Ethernet driver, this relies on the firmware having left PCIe
  * up and RP1's BARs assigned (pciex4_reset=0).
  */

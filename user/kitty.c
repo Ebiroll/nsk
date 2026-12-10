@@ -16,6 +16,13 @@
  * Under QEMU this is instant. On a real 115200 baud line the 320x240
  * pattern (about 300 kB of base64) takes around half a minute.
  */
+#ifdef __USAGE
+%C - a test picture, drawn with the kitty graphics protocol
+
+%C
+Needs a terminal that speaks it (kitty, Ghostty, WezTerm, Konsole).
+Over a 115200 baud serial line the picture takes about half a minute.
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>

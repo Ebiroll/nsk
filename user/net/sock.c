@@ -18,6 +18,7 @@
 #include "lwip/netif.h"
 #include "lwip/dhcp.h"
 #include "lwip/dns.h"
+#include "wifi.h"
 #include "lwip/sys.h"
 
 #define SOCK_STREAM 1
@@ -549,6 +550,15 @@ void sock_message(int rcvid, const struct _msg_info *info, void *msg)
             a.port = lwip_htons(s->tcp->local_port);
         }
         MsgReply(rcvid, 0, &a, sizeof(a));
+        return;
+    }
+    if (m->op == SOCK_OP_IFCONFIG) {            /* ip <interface> dhcp | <address>: no socket needed */
+        int r = info->msglen >= (int)(sizeof(*m) + sizeof(struct sock_ifconfig)) ?
+                net_ifconfig((const struct sock_ifconfig *)(m + 1)) : -EINVAL;
+        if (r < 0)
+            MsgError(rcvid, -r);
+        else
+            MsgReply(rcvid, 0, 0, 0);
         return;
     }
     if (m->op == SOCK_OP_IFINFO) {              /* the ip command: no socket needed */

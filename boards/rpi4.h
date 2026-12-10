@@ -11,6 +11,7 @@
 #define RAM_BASE          0x0UL
 #define RAM_SIZE          0x40000000UL  /* the first GiB is mapped */
 #define POOL_END          0x38000000UL  /* 896 MiB: below the VideoCore's share at the top */
+#define VC_MEM_BASE       POOL_END      /* from here up the first GiB is the VideoCore's: the framebuffer */
 #define PERIPH_BASE       0xFE000000UL  /* mailbox, watchdog, GPIO: see user/board.c */
 #define EMMC2_BASE        0xFE340000UL  /* SD card controller: see user/fs */
 #define GENET_BASE        0xFD580000UL  /* Ethernet MAC */

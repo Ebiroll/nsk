@@ -30,7 +30,7 @@ enum {
     MSG_CHANNEL_CLOSE, MSG_CHANNEL_REQUEST, MSG_CHANNEL_SUCCESS, MSG_CHANNEL_FAILURE,
 };
 
-#define VERSION         "SSH-2.0-NSK_0.16"
+#define VERSION         "SSH-2.0-NSK_0.17"
 #define LOCAL_WINDOW    0x200000u
 static const char KEX_ALGS[] = "curve25519-sha256,curve25519-sha256@libssh.org,"
                                "kex-strict-s-v00@openssh.com";

@@ -35,6 +35,8 @@ enum {
     SOCK_OP_RESOLVE,        /* no socket needed; len bytes of a host name follow. Reply
                                data: a uint32_t IPv4 address. Blocks for DNS. */
     SOCK_OP_GETNAME,        /* the socket's own address. Reply data: struct sock_addr */
+    SOCK_OP_IFCONFIG,       /* no socket needed; a struct sock_ifconfig follows: how an
+                               interface gets its address, or the name server */
 };
 
 #define SOCK_SELECT_MAX 32              /* descriptors in one SOCK_OP_SELECT */
@@ -66,4 +68,10 @@ struct sock_addr {
     uint32_t    addr;
     uint16_t    port;
     uint16_t    zero;
+};
+
+struct sock_ifconfig {
+    char        name[4];                /* "en" or "wl": the digit does not matter. "dns": the name server in addr */
+    uint32_t    fixed;                  /* 0: by DHCP; 1: addr, mask and gw below */
+    uint32_t    addr, mask, gw;         /* network byte order; gw 0: none */
 };

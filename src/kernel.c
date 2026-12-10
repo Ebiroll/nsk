@@ -40,12 +40,17 @@ static struct thread threads[MAX_THREADS];
 static struct thread *rq_head[NPRIO], *rq_tail[NPRIO];
 static uint64_t rq_bits[NPRIO / 64];
 static struct thread *sleep_list;
+static volatile int64_t realtime_offset;    /* real-time clock = time since boot + this */
+static int timeouts_active;                 /* threads blocked with a TimerTimeout running */
 static struct channel channels[MAX_CHANNELS];
 static int connects[MAX_CONNECTS];          /* coid -> chid, 0 = free */
 static struct process *conn_owner[MAX_CONNECTS];    /* who attached it; NULL: a kernel thread */
 static struct sigevent irq_events[MAX_IRQS];
 static struct process *irq_owner[MAX_IRQS];
 static void release_process(struct process *p);
+static void timers_tick(void);
+static void timers_release(struct process *p);
+static void timeout_after_call(struct thread *t);
 static struct { char path[NAME_LEN]; int chid; } names[MAX_NAMES];      /* path manager */
 
 static uint64_t fp_switches, ctx_switches;
@@ -120,6 +125,10 @@ static void notify_peers(void)
 
 static void make_ready(struct thread *t)
 {
+    if (t->tmo_active) {                        /* it got what it waited for: the timeout is off */
+        t->tmo_active = 0;
+        timeouts_active--;
+    }
     if (t->proc && t->proc->stopped) {          /* a debugger holds its process */
         t->state = STATE_STOPPED;
         return;
@@ -472,6 +481,11 @@ static struct thread *thread_by_id(long tid)
 static void thread_kill(struct thread *t)
 {
     /* TODO: clients REPLY-blocked on a dying server stay blocked. */
+    if (t->tmo_active) {
+        t->tmo_active = 0;
+        timeouts_active--;
+    }
+    t->tmo_flags = 0;
     if (t->state == STATE_READY)
         rq_remove(t);
     if (t->state == STATE_NANOSLEEP)
@@ -617,6 +631,7 @@ static void tick(void)
         t->ctx->x[0] = 0;
         make_ready(t);
     }
+    timers_tick();
 }
 
 static long k_nanosleep(uint64_t ns)
@@ -950,6 +965,13 @@ static long k_info(long kind, long index, void *ubuf)
 }
 
 /* Copy a client's message into a server's receive buffer and wake the server. */
+/* The rcvid a server gets: the client's thread and which of its sends this
+ * is. (MAX_THREADS is below 256.) */
+static long rcvid_of(const struct thread *client)
+{
+    return (long)client->tid | ((long)client->send_seq << 8);
+}
+
 static int deliver(struct thread *server, struct thread *client)
 {
     size_t n = client->sbytes < server->rbuf_len ? client->sbytes : server->rbuf_len;
@@ -968,7 +990,7 @@ static int deliver(struct thread *server, struct thread *client)
         if (xcopy(server, server->rinfo, 0, &mi, sizeof(mi)))
             return -EFAULT;
     }
-    server->ctx->x[0] = (uint64_t)client->tid;  /* rcvid */
+    server->ctx->x[0] = (uint64_t)rcvid_of(client);
     client->state = STATE_REPLY;
     server->run_prio = client->prio;            /* server inherits client priority */
     update_prio(server);
@@ -984,6 +1006,7 @@ static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, s
     if (!user_ok(c, smsg, sbytes, 0) || !user_ok(c, rmsg, rbytes, 1))
         return -EFAULT;
     c->chan = ch;
+    c->send_seq = (uint16_t)((c->send_seq + 1) & 0x7fff);
     c->send_coid = (int)coid;
     c->smsg = smsg; c->sbytes = sbytes;
     c->rmsg = rmsg; c->rbytes = rbytes;
@@ -1041,7 +1064,7 @@ static long k_msg_receive(long chid, void *msg, size_t bytes, struct _msg_info *
             make_ready(c);
             return -EFAULT;
         }
-        return c->tid;
+        return rcvid_of(c);
     }
     struct thread **pp = &ch->recv_q;
     while (*pp) pp = &(*pp)->wnext;
@@ -1053,8 +1076,9 @@ static long k_msg_receive(long chid, void *msg, size_t bytes, struct _msg_info *
 
 static long k_msg_reply(long rcvid, long status, const void *msg, size_t bytes)
 {
-    struct thread *c = thread_by_id(rcvid);
-    if (!c || c->state != STATE_REPLY || !c->chan || c->chan->owner != current->proc)
+    struct thread *c = thread_by_id(rcvid & 0xff);
+    if (!c || c->state != STATE_REPLY || !c->chan || c->chan->owner != current->proc ||
+        c->send_seq != (uint16_t)(rcvid >> 8))
         return -ESRCH;                      /* not a client of this process (any more) */
     size_t n = bytes < c->rbytes ? bytes : c->rbytes;
     if (!msg && bytes)
@@ -1185,7 +1209,8 @@ static long mutex_release(struct thread *t, uint64_t addr)
                 more = 1;
             }
         __atomic_store_n(word, (unsigned)w->tid | (more ? _NTO_SYNC_WAITING : 0), __ATOMIC_RELEASE);
-        w->ctx->x[0] = 0;
+        w->ctx->x[0] = (uint64_t)w->wake_status;
+        w->wake_status = 0;
         make_ready(w);
         update_prio(w);
     } else {
@@ -1263,6 +1288,407 @@ static long k_sem_post(uint64_t addr)
     return 0;
 }
 
+/* ---------------------------------------------------------------- timers
+ *
+ * QNX's timer calls. A timer is in one of two queues, as there: the
+ * monotonic one ("MON"), for timers on CLOCK_MONOTONIC and for every timer
+ * set to a relative time, and the time-of-day one ("TOD"), for timers on
+ * CLOCK_REALTIME set to an absolute time, which a change of that clock
+ * moves. The "queues" are one small table, looked through at each tick.
+ */
+
+#define MAX_TIMERS      64
+#define TIMER_BUDGET    50          /* events per tick, as in QNX */
+#define SIGEV_NSK_ALARM 100         /* inside the kernel only: the timer behind TimerAlarm */
+#define CLOCK_REALTIME  0
+#define CLOCK_SOFTTIME  1
+#define CLOCK_MONOTONIC 2
+
+static struct ktimer {
+    int             used;
+    struct process *owner;          /* NULL: a kernel thread's */
+    int             tid;
+    int             clockid;
+    struct sigevent ev;
+    int             armed;
+    int             tod;            /* expire is on the real-time clock */
+    int             absolute, fired;
+    uint64_t        expire;         /* ns, on the monotonic clock or the real-time one */
+    uint64_t        interval;
+    unsigned        overruns;
+} timers[MAX_TIMERS];
+static int timers_armed;
+static int timer_scan;              /* where the last tick stopped: the next begins there */
+
+static uint64_t realtime_now(void)
+{
+    return (uint64_t)((int64_t)timer_ns() + realtime_offset);
+}
+
+static int clock_ok(long id)
+{
+    return id == CLOCK_REALTIME || id == CLOCK_SOFTTIME || id == CLOCK_MONOTONIC;
+}
+
+static struct ktimer *timer_by_id(long id)
+{
+    if (id < 1 || id > MAX_TIMERS || !timers[id - 1].used || timers[id - 1].owner != current->proc ||
+        timers[id - 1].ev.sigev_notify == SIGEV_NSK_ALARM)
+        return 0;
+    return &timers[id - 1];
+}
+
+static void timer_stop(struct ktimer *k)
+{
+    if (k->armed) {
+        k->armed = 0;
+        timers_armed--;
+    }
+}
+
+static struct ktimer *timer_new(int clockid, const struct sigevent *ev)
+{
+    for (int i = 0; i < MAX_TIMERS; i++)
+        if (!timers[i].used) {
+            struct ktimer *k = &timers[i];
+            memset(k, 0, sizeof(*k));
+            k->used = 1;
+            k->owner = current->proc;
+            k->tid = current->tid;
+            k->clockid = clockid;
+            k->ev = *ev;
+            return k;
+        }
+    return 0;
+}
+
+static long k_timer_create(long clockid, const struct sigevent *uev)
+{
+    struct sigevent ev;
+    struct ktimer *k;
+
+    if (!clock_ok(clockid))
+        return -EINVAL;
+    if (!uev || xcopy(0, &ev, current, uev, sizeof(ev)))
+        return -EFAULT;                         /* (QNX: no event means SIGALRM; there are no signals here) */
+    if (ev.sigev_notify != SIGEV_PULSE && ev.sigev_notify != SIGEV_NONE)
+        return -EINVAL;
+    if (ev.sigev_notify == SIGEV_PULSE && !chan_by_coid(ev.sigev_coid))
+        return -ESRCH;
+    if (!(k = timer_new((int)clockid, &ev)))
+        return -EAGAIN;
+    return (long)(k - timers) + 1;
+}
+
+static long k_timer_destroy(long id)
+{
+    struct ktimer *k = timer_by_id(id);
+    if (!k)
+        return -EINVAL;
+    timer_stop(k);
+    k->used = 0;
+    return 0;
+}
+
+static uint64_t timer_remaining(const struct ktimer *k)
+{
+    uint64_t now = k->tod ? realtime_now() : timer_ns();
+    return !k->armed ? 0 : k->expire > now ? k->expire - now : 1;
+}
+
+/* Start or stop it. it->nsec 0: stop. */
+static void timer_set(struct ktimer *k, unsigned flags, const struct _itimer *it)
+{
+    timer_stop(k);
+    k->fired = 0;
+    k->overruns = 0;
+    if (!it->nsec)
+        return;
+    k->absolute = (flags & TIMER_ABSTIME) != 0;
+    k->tod = k->absolute && k->clockid != CLOCK_MONOTONIC;
+    k->expire = k->absolute ? it->nsec : timer_ns() + it->nsec;
+    k->interval = it->interval_nsec;
+    if (k->interval && k->interval < 1000000)
+        k->interval = 1000000;                  /* no faster than the tick */
+    k->armed = 1;
+    timers_armed++;
+}
+
+static long k_timer_settime(long id, unsigned long flags, const struct _itimer *uit, struct _itimer *uold)
+{
+    struct ktimer *k = timer_by_id(id);
+    struct _itimer it, old;
+
+    if (!k)
+        return -EINVAL;
+    if (uit && xcopy(0, &it, current, uit, sizeof(it)))
+        return -EFAULT;
+    old.nsec = timer_remaining(k);
+    old.interval_nsec = k->interval;
+    if (uold && xcopy(current, uold, 0, &old, sizeof(old)))
+        return -EFAULT;
+    if (uit)
+        timer_set(k, (unsigned)flags, &it);
+    return 0;
+}
+
+static long k_timer_info(long pid, long id, unsigned long flags, struct _timer_info *uinfo)
+{
+    struct ktimer *k = timer_by_id(id);
+    struct _timer_info ti;
+
+    if (!k || (pid && (!current->proc || pid != current->proc->pid)))
+        return -EINVAL;
+    memset(&ti, 0, sizeof(ti));
+    ti.itime.nsec = k->armed ? (k->tod || k->clockid == CLOCK_MONOTONIC ? k->expire :
+                                (uint64_t)((int64_t)k->expire + realtime_offset)) : 0;
+    ti.itime.interval_nsec = ti.otime.interval_nsec = k->interval;
+    ti.otime.nsec = timer_remaining(k);
+    ti.flags = (k->armed ? _NTO_TI_ACTIVE : 0) | (k->absolute ? _NTO_TI_ABSOLUTE : 0) |
+               (k->tod ? _NTO_TI_TOD_BASED : 0) | (k->fired && !k->armed ? _NTO_TI_EXPIRED : 0);
+    ti.tid = k->tid;
+    ti.notify = k->ev.sigev_notify;
+    ti.clockid = k->clockid;
+    ti.overruns = k->overruns;
+    ti.event = k->ev;
+    if (uinfo && xcopy(current, uinfo, 0, &ti, sizeof(ti)))
+        return -EFAULT;
+    if (flags & _NTO_TIMER_RESET_OVERRUNS)
+        k->overruns = 0;
+    return id;
+}
+
+static long k_timer_alarm(long clockid, const struct _itimer *uit, struct _itimer *uold)
+{
+    struct ktimer *k = 0;
+    struct _itimer it = { 0, 0 }, old = { 0, 0 };
+    struct sigevent ev;
+
+    if (!clock_ok(clockid) || !current->proc)
+        return -EINVAL;
+    if (uit && xcopy(0, &it, current, uit, sizeof(it)))
+        return -EFAULT;
+    for (int i = 0; i < MAX_TIMERS; i++)
+        if (timers[i].used && timers[i].owner == current->proc && timers[i].ev.sigev_notify == SIGEV_NSK_ALARM)
+            k = &timers[i];
+    if (k) {
+        old.nsec = timer_remaining(k);
+        old.interval_nsec = k->interval;
+    }
+    if (uold && xcopy(current, uold, 0, &old, sizeof(old)))
+        return -EFAULT;
+    if (!it.nsec) {                             /* cancel */
+        if (k) {
+            timer_stop(k);
+            k->used = 0;
+        }
+        return 0;
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.sigev_notify = SIGEV_NSK_ALARM;
+    if (!k && !(k = timer_new((int)clockid, &ev)))
+        return -EAGAIN;
+    k->clockid = (int)clockid;
+    timer_set(k, 0, &it);
+    return 0;
+}
+
+/* It has expired: deliver its event, and set it for the next time or stop it.
+ * now: on the timer's clock. */
+static void timer_fire(struct ktimer *k, uint64_t now)
+{
+    unsigned missed = 0;
+
+    if (k->ev.sigev_notify == SIGEV_NSK_ALARM) {
+        struct process *p = k->owner;
+        timer_stop(k);
+        k->used = 0;
+        kprintf("pid %d (%s): alarm clock\n", p->pid, p->name);
+        kill_process(p);                        /* SIGALRM's default action */
+        return;
+    }
+    if (k->ev.sigev_notify == SIGEV_PULSE) {
+        struct channel *ch = chan_by_coid(k->ev.sigev_coid);
+        if (!ch || pulse_send(ch, k->ev.sigev_priority, k->ev.sigev_code, k->ev.sigev_value.sival_int))
+            missed = 1;                         /* the channel is gone, or its queue is full */
+    }
+    k->fired = 1;
+    if (!k->interval) {
+        timer_stop(k);
+    } else {
+        k->expire += k->interval;
+        if (k->expire <= now) {                 /* whole periods went by: no event for each of those */
+            uint64_t n = (now - k->expire) / k->interval + 1;
+            missed += (unsigned)n;
+            k->expire += n * k->interval;
+        }
+    }
+    k->overruns += missed;
+}
+
+/* Fire up to `max` expired timers of one queue; how many it was */
+static int timers_run(int tod, int max, uint64_t now)
+{
+    int fired = 0;
+    for (int i = 0; i < MAX_TIMERS && fired < max; i++) {
+        struct ktimer *k = &timers[(timer_scan + i) % MAX_TIMERS];
+        if (k->used && k->armed && k->tod == tod && k->expire <= now) {
+            timer_fire(k, now);
+            fired++;
+        }
+    }
+    return fired;
+}
+
+static void timeout_fire(struct thread *t);
+
+/* At each tick. At most 50 timer events, shared as QNX does it: up to 25
+ * from the monotonic queue, then from the time-of-day queue what the budget
+ * still holds, then the monotonic queue again with the rest. What is left
+ * over fires at the next tick: a timer may be late, never early. */
+static void timers_tick(void)
+{
+    uint64_t mono = timer_ns();
+
+    if (timeouts_active)
+        for (int i = 0; i < MAX_THREADS; i++)
+            if (threads[i].tmo_active && threads[i].tmo_deadline <= mono)
+                timeout_fire(&threads[i]);
+    if (timers_armed) {
+        int budget = TIMER_BUDGET;
+        budget -= timers_run(0, TIMER_BUDGET / 2, mono);
+        budget -= timers_run(1, budget, (uint64_t)((int64_t)mono + realtime_offset));
+        if (budget > 0)
+            timers_run(0, budget, mono);
+        timer_scan = (timer_scan + 1) % MAX_TIMERS;
+    }
+}
+
+/* A process has ended: its timers go with it */
+static void timers_release(struct process *p)
+{
+    for (int i = 0; i < MAX_TIMERS; i++)
+        if (timers[i].used && timers[i].owner == p) {
+            timer_stop(&timers[i]);
+            timers[i].used = 0;
+        }
+}
+
+/* ---- TimerTimeout ---- */
+
+#define TIMEOUT_STATES  ((1u << STATE_SEND) | (1u << STATE_REPLY) | (1u << STATE_RECEIVE) | \
+                         (1u << STATE_NANOSLEEP) | (1u << STATE_JOIN) | (1u << STATE_MUTEX) | \
+                         (1u << STATE_CONDVAR) | (1u << STATE_SEM))
+
+static long k_timer_timeout(long clockid, unsigned long flags, const struct sigevent *uev,
+                            const uint64_t *untime, uint64_t *uotime)
+{
+    struct thread *t = current;
+    struct sigevent ev;
+    uint64_t ns = 0, mono = timer_ns(), left = 0;
+
+    if (!clock_ok(clockid) || (flags & ~(unsigned long)(TIMEOUT_STATES | TIMER_ABSTIME)))
+        return -EINVAL;
+    if (uev) {
+        if (xcopy(0, &ev, current, uev, sizeof(ev)))
+            return -EFAULT;
+        if (ev.sigev_notify != SIGEV_UNBLOCK)
+            return -EINVAL;                     /* the only thing a timeout does here */
+    }
+    if (untime && xcopy(0, &ns, current, untime, sizeof(ns)))
+        return -EFAULT;
+    if (t->tmo_flags && t->tmo_deadline > mono)
+        left = t->tmo_deadline - mono;
+    if (uotime && xcopy(current, uotime, 0, &left, sizeof(left)))
+        return -EFAULT;
+    t->tmo_flags = (unsigned)flags & TIMEOUT_STATES;
+    if (!untime)
+        t->tmo_deadline = 0;                    /* do not wait at all */
+    else if (!(flags & TIMER_ABSTIME))
+        t->tmo_deadline = mono + ns;
+    else if (clockid == CLOCK_MONOTONIC)
+        t->tmo_deadline = ns;
+    else                                        /* a time of day: how far off it is now */
+        t->tmo_deadline = (uint64_t)((int64_t)ns - realtime_offset);
+    return 0;
+}
+
+/* The time is up for a thread blocked with a timeout: take it out of what
+ * it waits in, and let its kernel call return ETIMEDOUT. */
+static void timeout_fire(struct thread *t)
+{
+    t->tmo_active = 0;
+    timeouts_active--;
+    if (t->tmo_state == STATE_CONDVAR && t->state != STATE_CONDVAR)
+        return;                                 /* a condvar wait that was signalled and now waits
+                                                   for its mutex: that wait has no timeout */
+    if (t->state >= 32 || !(t->tmo_mask & (1u << t->state)))
+        return;                                 /* a send that a server has taken in the meantime,
+                                                   and waiting for the reply was not to time out */
+    switch (t->state) {
+    case STATE_SEND:
+        unlink_from(&t->chan->send_q, t);
+        break;
+    case STATE_RECEIVE:
+        unlink_from(&t->chan->recv_q, t);
+        break;
+    case STATE_REPLY:                           /* the server's MsgReply will find nobody (ESRCH) */
+        break;
+    case STATE_NANOSLEEP:
+        unlink_from(&sleep_list, t);
+        break;
+    case STATE_JOIN:
+        if (t->join_target)
+            unlink_from(&t->join_target->joiners, t);
+        t->join_target = 0;
+        break;
+    case STATE_MUTEX: {
+        struct thread *owner = t->sync_owner;
+        unlink_from(&sync_list, t);
+        t->sync_owner = 0;
+        t->state = STATE_READY;                 /* (so that it no longer counts as a waiter) */
+        if (owner)
+            update_prio(owner);
+        break;
+    }
+    case STATE_CONDVAR: {
+        unlink_from(&sync_list, t);
+        int r = mutex_take(t, t->sync_mutex);   /* it returns holding the mutex, as from any wait */
+        if (r == 0) {                           /* which someone else has: wait for it */
+            t->wake_status = -ETIMEDOUT;
+            return;
+        }
+        break;
+    }
+    case STATE_SEM:
+        unlink_from(&sync_list, t);
+        break;
+    default:
+        return;
+    }
+    t->ctx->x[0] = (uint64_t)-ETIMEDOUT;
+    make_ready(t);
+}
+
+/* After every kernel call of a thread that has asked for a timeout: if the
+ * call blocked in one of the states asked for, the timeout runs from here;
+ * in any case the asking is used up. */
+static void timeout_after_call(struct thread *t)
+{
+    unsigned flags = t->tmo_flags;
+
+    t->tmo_flags = 0;
+    if (t->state >= 32 || !(flags & (1u << t->state)))
+        if (!(t->state == STATE_SEND && (flags & (1u << STATE_REPLY))))
+            return;                             /* (a send waiting to be received may yet wait for its reply) */
+    t->tmo_state = t->state;
+    t->tmo_mask = flags;
+    t->tmo_active = 1;
+    timeouts_active++;
+    if (t->tmo_deadline <= timer_ns())
+        timeout_fire(t);
+}
+
 /* ---------------------------------------------------------------- interrupts */
 
 /* Interrupts are delivered as pulses. Kernel threads may attach any;
@@ -1323,6 +1749,7 @@ static void release_process(struct process *p)
     for (int i = 32; i < MAX_IRQS; i++)
         if (irq_events[i].sigev_notify && irq_owner[i] == p)
             irq_detach(i);
+    timers_release(p);
     /* Its connections close. Each server is told with a pulse, so it can
      * drop what it kept for that connection (an open file, a socket). */
     for (int i = 0; i < MAX_CONNECTS; i++)
@@ -1468,6 +1895,30 @@ static long kernel_call(struct frame *f)
         return k_nanosleep((uint64_t)a0);
     case __KER_CLOCK_TIME:
         return (long)timer_ns();
+    case __KER_TIMER_CREATE:
+        return k_timer_create(a0, (const struct sigevent *)a1);
+    case __KER_TIMER_DESTROY:
+        return k_timer_destroy(a0);
+    case __KER_TIMER_SETTIME:
+        return k_timer_settime(a0, (unsigned long)a1, (const struct _itimer *)a2, (struct _itimer *)a3);
+    case __KER_TIMER_INFO:
+        return k_timer_info(a0, a1, (unsigned long)a2, (struct _timer_info *)a3);
+    case __KER_TIMER_ALARM:
+        return k_timer_alarm(a0, (const struct _itimer *)a1, (struct _itimer *)a2);
+    case __KER_TIMER_TIMEOUT:
+        return k_timer_timeout(a0, (unsigned long)a1, (const struct sigevent *)a2, (const uint64_t *)a3, (uint64_t *)a4);
+    case __KER_CLOCK_REALTIME: {
+        /* The real-time clock is the time since boot plus a difference that
+         * changes when someone sets the clock. a0: 0 read, 1 set to a1. */
+        if (!a0)
+            return (long)((int64_t)timer_ns() + realtime_offset);
+        if (current->proc && !current->proc->io)
+            return -EPERM;
+        if (a1 < 0)
+            return -EINVAL;
+        realtime_offset = (int64_t)a1 - (int64_t)timer_ns();
+        return 0;
+    }
     case __KER_CHANNEL_CREATE:
         return k_channel_create();
     case __KER_CONNECT_ATTACH:
@@ -1790,8 +2241,13 @@ struct frame *exc_sync(struct frame *f)
     unsigned ec = (unsigned)(esr >> 26);
     enter(f, ec == 0x15);
     if (!current) return leave();
-    if (ec == 0x15)
+    if (ec == 0x15) {
+        struct thread *t = current;
+        uint64_t call = f->x[8];
         f->x[0] = (uint64_t)kernel_call(f);
+        if (t->tmo_flags && call != __KER_TIMER_TIMEOUT)
+            timeout_after_call(t);              /* TimerTimeout: armed with the blocking, in here */
+    }
     else if (ec == 0x07)
         fp_trap(f);
     else

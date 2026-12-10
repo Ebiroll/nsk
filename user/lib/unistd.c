@@ -335,3 +335,30 @@ void exit(int status)
 {
     ThreadDestroy(-1, -1, (void *)(long)status);
 }
+
+/* devctl(): one _IO_DEVCTL message; the data travels with the header. */
+#include <stdlib.h>
+#include "devctl.h"
+int devctl(int fd, int dcmd, void *data, size_t n, int *info)
+{
+    struct both { struct _io_devctl h; uint8_t data[512]; } small, *m = &small;
+    _Static_assert(sizeof(struct _io_devctl) == sizeof(struct _io_devctl_reply), "one buffer serves both ways");
+    if (n > IO_DEVCTL_MAX)
+        return EINVAL;
+    if (n > sizeof(small.data) && !(m = malloc(sizeof(m->h) + n)))
+        return ENOMEM;
+    m->h = (struct _io_devctl){ _IO_DEVCTL, sizeof(m->h), dcmd, (uint32_t)n, 0 };
+    if (n && ((unsigned)dcmd & _POSIX_DEVDIR_TO))
+        memcpy(m->data, data, n);
+    long r = MsgSend(fd, m, sizeof(m->h) + (((unsigned)dcmd & _POSIX_DEVDIR_TO) ? n : 0), m, sizeof(m->h) + n);
+    if (r >= 0) {
+        struct _io_devctl_reply *rep = (void *)m;
+        if (info)
+            *info = rep->ret_val;
+        if (n && ((unsigned)dcmd & _POSIX_DEVDIR_FROM))
+            memcpy(data, m->data, rep->nbytes < n ? rep->nbytes : n);
+    }
+    if (m != &small)
+        free(m);
+    return r < 0 ? (r == -ESRCH ? EBADF : (int)-r) : EOK;
+}

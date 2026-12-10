@@ -7,6 +7,11 @@
  * one, their main() renamed, and called in turn. This file is the suite's
  * small support library (t_printf, t_status) and the loop.
  */
+#ifdef __USAGE
+%C - musl's libc-test suite against NSK's C library (make LIBCTEST=1)
+
+%C
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>

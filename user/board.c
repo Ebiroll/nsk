@@ -34,6 +34,16 @@
  * splits this over several drivers and utilities: gpio-bcm2711, the mbox
  * client library, wdtkick, fan.)
  */
+#ifdef __USAGE
+%C - the Raspberry Pi 4/5 board server, /dev/board (started by init)
+
+runio %C <SoC peripheral base> [<RP1 base> (Pi 5)]
+Commands, written to /dev/board (the shell's led, clock, fan, reboot,
+shutdown and temp use them):
+  led green|red on|off   clock <MHz>   fan <0-255>|auto   reboot [tryboot]
+  shutdown [tryboot]
+Reading /dev/board gives a status line; /dev/random gives random bytes.
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +51,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <time.h>
 #include <nsk.h>
 #include "iomsg.h"
 
@@ -74,6 +85,9 @@
 #define TAG_SET_REBOOT_FLAGS 0x00038064   /* bit 0: tryboot (undocumented; see Linux firmware: raspberrypi) */
 #define CLOCK_ARM           3
 #define CLOCK_EMMC2         12          /* the SD card controller's input clock */
+#define TAG_GET_RTC_REG     0x00030087   /* Pi 5: the clock in the power chip; values: register, contents */
+#define TAG_SET_RTC_REG     0x00038087
+#define RTC_REG_TIME        0            /* seconds since 1970 */
 #define TAG_SET_GPIO_STATE  0x00038041
 #define TAG_GET_GPIO_CONFIG 0x00030043
 #define TAG_SET_GPIO_CONFIG 0x00038043
@@ -123,6 +137,7 @@
 #define PWM_PERIOD_NS   41566           /* about 24 kHz, from a 50 MHz clock (20 ns) */
 
 static int pi5;
+static uint64_t rp1_at;                /* RP1's registers (Pi 5), for the status line: the shell's start */
 static volatile uint32_t *mbox, *pm, *gpio, *rng, *pwm;
 static uint32_t *prop;                  /* DMA memory for the property buffer */
 static uint64_t prop_phys;
@@ -131,6 +146,7 @@ static uint32_t fan_range;
 static int fan_auto = 1, fan_level = -1;
 
 static int property_locked(uint32_t tag, uint32_t *val, unsigned words);
+static int mbox_call(void);
 
 /* One property tag: `words` 32-bit values in, the same number back.
  * Returns 0 if the firmware answered the tag. */
@@ -154,6 +170,16 @@ static int property_locked(uint32_t tag, uint32_t *val, unsigned words)
         prop[n++] = val[i];
     prop[n] = 0;                        /* end tag */
 
+    if (mbox_call())
+        return -1;
+    for (unsigned i = 0; i < words; i++)
+        val[i] = prop[5 + i];
+    return 0;
+}
+
+/* Hand the request in `prop` to the firmware and wait for its answer. */
+static int mbox_call(void)
+{
     /* the Pi 4's VideoCore sees RAM at 0xc0000000; the Pi 5's firmware takes
        the physical address */
     uint32_t addr = (uint32_t)prop_phys | (pi5 ? 0 : 0xc0000000u) | MBOX_CH_PROP;
@@ -175,9 +201,56 @@ static int property_locked(uint32_t tag, uint32_t *val, unsigned words)
     if (prop[1] != 0x80000000u)         /* the whole request; the firmware does not mark
                                            every tag as answered (the GPIO ones) */
         return -1;
-    for (unsigned i = 0; i < words; i++)
-        val[i] = prop[5 + i];
     return 0;
+}
+
+/* ---- the screen ----------------------------------------------------------
+ * The firmware's framebuffer on the HDMI output: asked for once, in one
+ * request with all its tags as the firmware wants it, and then described in
+ * the status line for nsk_fbdraw, the process that draws into it. */
+static struct { uint32_t addr, size, pitch, width, height; } fb;
+
+static int fb_allocate(unsigned width, unsigned height, unsigned bits)
+{
+    unsigned n = 2, at_size, at_pitch, at_alloc;
+
+    if (fb.addr)
+        return 0;                               /* once: the firmware gives no second one */
+    pthread_mutex_lock(&prop_lock);
+    prop[n++] = 0x00048003; prop[n++] = 8; prop[n++] = 0; prop[n++] = width; prop[n++] = height;   /* physical size */
+    at_size = n;
+    prop[n++] = 0x00048004; prop[n++] = 8; prop[n++] = 0; prop[n++] = width; prop[n++] = height;   /* virtual size */
+    prop[n++] = 0x00048009; prop[n++] = 8; prop[n++] = 0; prop[n++] = 0; prop[n++] = 0;            /* offset */
+    prop[n++] = 0x00048005; prop[n++] = 4; prop[n++] = 0; prop[n++] = bits;                         /* depth */
+    prop[n++] = 0x00048006; prop[n++] = 4; prop[n++] = 4; prop[n++] = 1;                           /* RGB */
+    at_pitch = n;
+    prop[n++] = 0x00040008; prop[n++] = 4; prop[n++] = 4; prop[n++] = 0;                           /* pitch? */
+    at_alloc = n;
+    prop[n++] = 0x00040001; prop[n++] = 8; prop[n++] = 0; prop[n++] = 16; prop[n++] = 0;           /* allocate */
+    prop[n++] = 0;
+    while (n & 3)
+        prop[n++] = 0;
+    prop[0] = n * 4;
+    prop[1] = 0;
+    int r = mbox_call();
+    if (!r && prop[at_alloc + 3] && prop[at_alloc + 4]) {
+        fb.addr = prop[at_alloc + 3] & 0x3fffffffu;     /* the VideoCore's address of it: ours without the top bits */
+        fb.size = prop[at_alloc + 4];
+        fb.pitch = prop[at_pitch + 3];
+        fb.width = prop[at_size + 3];
+        fb.height = prop[at_size + 4];
+    } else {
+        uint32_t displays[1] = { 0 };
+        int d = property_locked(0x00040013, displays, 1);       /* how many displays the firmware has found */
+        if (d)
+            printf("board: the firmware gives no framebuffer\n");
+        else
+            printf("board: the firmware gives no framebuffer: it has found %u screen%s (HDMI must be connected "
+                   "when the board starts)\n", displays[0], displays[0] == 1 ? "" : "s");
+        r = -1;
+    }
+    pthread_mutex_unlock(&prop_lock);
+    return r ? -EIO : 0;
 }
 
 /* ---- the Pi 5's fan ------------------------------------------------------ */
@@ -325,9 +398,51 @@ static unsigned random_bytes(uint8_t *out, unsigned n)
     return got;
 }
 
+/* The Pi 5's own clock: in its power management chip, reached through the
+ * firmware. It runs while the board has power, plugged in or from a battery
+ * on the J5 connector; without either it starts again from nothing, which
+ * shows as a year before 2025.
+ * rtc_to_system(): 0 if the system time was set from it, -ENODEV if the
+ * clock holds no time, -EIO if the firmware does not know the tag. */
+static int rtc_to_system(void)
+{
+    uint32_t v[2] = { RTC_REG_TIME, 0 };
+    struct timespec ts = { 0, 0 };
+
+    if (!pi5 || property(TAG_GET_RTC_REG, v, 2))
+        return -EIO;
+    if (v[1] < 1735689600u)                     /* 2025-01-01 */
+        return -ENODEV;
+    ts.tv_sec = (time_t)v[1];
+    return clock_settime(CLOCK_REALTIME, &ts) ? -errno : 0;
+}
+
+static int system_to_rtc(void)
+{
+    uint32_t v[2] = { RTC_REG_TIME, (uint32_t)time(0) };
+
+    if (!pi5)
+        return -ENOSYS;
+    if (v[1] < 1735689600u)
+        return -EINVAL;                         /* the system time is not set */
+    return property(TAG_SET_RTC_REG, v, 2) ? -EIO : 0;
+}
+
 /* Returns 0, or -errno for the client. */
 static int command(char *line)
 {
+    char *eol = line + strlen(line);
+    while (eol > line && (eol[-1] == '\n' || eol[-1] == '\r' || eol[-1] == ' '))
+        *--eol = 0;
+    if (!strncmp(line, "fb", 2) && (!line[2] || line[2] == ' ')) {      /* "fb [<width> <height> [<bits>]]" */
+        char *rest = line + 2;
+        unsigned long w = strtoul(rest, &rest, 10), h = strtoul(rest, &rest, 10), bits = strtoul(rest, &rest, 10);
+        return fb_allocate(w ? (unsigned)w : 1920, h ? (unsigned)h : 1080, bits == 16 ? 16 : 32);
+    }
+    if (!strcmp(line, "rtc"))                   /* system time from the board's clock */
+        return pi5 ? rtc_to_system() : -ENOSYS;
+    if (!strcmp(line, "rtc set"))               /* the board's clock from the system time */
+        return system_to_rtc();
     char *end = line + strlen(line);
     while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' '))
         *--end = 0;
@@ -416,9 +531,14 @@ static unsigned describe(char *out, size_t size)
     property(TAG_GET_CLOCK_RATE, arm, 2);           /* what the firmware runs the cores at */
     property(TAG_GET_CLOCK_MEASURED, armm, 2);
     property(TAG_GET_THROTTLED, thr, 1);
-    char fan[32] = "";
+    char fan[128] = "";
     if (pwm)
         snprintf(fan, sizeof(fan), ", fan %s%d/255", fan_auto ? "auto " : "", fan_level < 0 ? 0 : fan_level);
+    if (rp1_at)
+        snprintf(fan + strlen(fan), sizeof(fan) - strlen(fan), ", rp1 %lx", (unsigned long)rp1_at);
+    if (fb.addr)
+        snprintf(fan + strlen(fan), sizeof(fan) - strlen(fan), ", fb %x %u %u %u %u", fb.addr, fb.size,
+                 fb.pitch, fb.width, fb.height);
     return (unsigned)snprintf(out, size,
                               "%srevision %x, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u.%u C, emmc2 %u Hz, "
                               "cores %u MHz (measured %u), throttled %x%s\n",
@@ -431,6 +551,7 @@ int main(void)
 {
     uint64_t base = (uint64_t)__nsk_arg[0], rp1 = (uint64_t)__nsk_arg[1];
     pi5 = base == PI5_SOC_BASE;
+    rp1_at = pi5 ? rp1 : 0;
 
     mbox = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + (pi5 ? PI5_MBOX_OFF : MBOX_OFF));
     pm = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base + (pi5 ? PI5_PM_OFF : PM_OFF));
@@ -458,6 +579,12 @@ int main(void)
                pwm ? "by temperature (fan <0-255>|auto)" : "not driven (no RP1)");
         if (!fw)
             printf("board: %u.%u C\n", t[1] / 1000, (t[1] % 1000) / 100);
+        if (!fw && rtc_to_system() == 0) {
+            time_t now = time(0);
+            char text[40];
+            strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S UTC", gmtime(&now));
+            printf("board: time from the Pi's own clock: %s\n", text);
+        }
     } else {
         led_green(1);                           /* the system is up: green on, red off */
         int red = led_red(0);

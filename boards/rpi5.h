@@ -25,3 +25,4 @@
 #define SDIO1_CLOCK       200000000U
 #define RAM_SIZE          0x40000000UL  /* the first GiB is mapped */
 #define POOL_END          0x38000000UL  /* 896 MiB of it for processes */
+#define VC_MEM_BASE       POOL_END      /* from here up the first GiB is the VideoCore's: the framebuffer */

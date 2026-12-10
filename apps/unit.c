@@ -242,7 +242,7 @@ static void t_msg_info(void)
     int rcvid = MsgReceive(chid, buf, sizeof(buf), &mi);
     MsgReply(rcvid, 0, 0, 0);
     ChannelDestroy(chid);
-    CHECK("MsgReceive sender info", rcvid == tid && mi.pid == 0 && mi.tid == tid &&
+    CHECK("MsgReceive sender info", (rcvid & 0xff) == tid && mi.pid == 0 && mi.tid == tid &&
           mi.chid == chid && mi.coid == coid && mi.scoid == coid && mi.msglen == 3 &&
           mi.srcmsglen == 5 && mi.dstmsglen == 4 && mi.priority == 13,
           "tid %d, coid %d, sent %d, got %d, prio %d", mi.tid, mi.coid, mi.srcmsglen,

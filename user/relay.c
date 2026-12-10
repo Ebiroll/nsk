@@ -23,6 +23,14 @@
  *
  * Addresses are numbers: there is no name resolver yet.
  */
+#ifdef __USAGE
+%C - join two TCP ends and copy both ways, like socat
+
+The shell's relay command packs the ends:
+  relay L:8022 192.168.1.10:22      listen on 8022, connect each caller there
+  relay 10.0.0.5:7000 127.0.0.1:22  connect out to both and join them
+  start tunnel                      SSH from anywhere through /sd/tunnel.conf
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>

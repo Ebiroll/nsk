@@ -8,6 +8,11 @@
  * twice, and the second run can only bind the same ports if io-net cleaned
  * up after the first.
  */
+#ifdef __USAGE
+%C - socket tests over loopback: TCP, UDP, refused connections, telnetd
+
+%C
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>

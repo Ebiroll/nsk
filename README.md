@@ -314,7 +314,16 @@ Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sd
 | `sum <file>` | size and CRC-32 of a file (the CRC of zlib and `python3 -c "import zlib..."`) |
 | `recv <port> <file>` | wait for one TCP connection and store what it sends: on the other machine `nc <address> <port> < file` |
 | `dmesg [file]` | the system log: everything that went to the console since boot, kernel crash reports included (128 KiB are kept). Works in a remote shell too; with a file name it is saved, e.g. `dmesg /sd/boot.log` |
-| `debug <file> [port]` | run a program under the gdb server, stopped at its first instruction; see "Debugging on the board" |
+| `debug [-p <port>] <file> [a0 [a1]]` | run a program under the gdb server (port 2345), stopped at its first instruction; `debugio` the same with I/O privilege, for a driver such as `devusb`; see "Debugging on the board" |
+| `usb`, `usb camera`, `usb l515`, `usb stop` | USB as in QNX: `io-usb`, the USB server (one per controller, started by init on the Pi 5), owns the controller; drivers are separate processes that get their device from it, one driver per device. `usb` lists the devices and which driver has each; `usb camera` and `usb l515` start the video driver `devu-uvc` (pictures on TCP port 5151, depth frames on 5150), `usb stop` ends it. See [docs/L515.md](docs/L515.md) |
+| `i2c scan`, `i2c read <addr> <reg> [n]`, `i2c write <addr> <reg> <byte>...`, `spi loopback`, `spi <device> <byte>...` | Pi 5: the header's I2C bus (`/dev/i2c1`, pins 3 and 5) and SPI bus (`/dev/io-spi/spi0/dev0` and `dev1`, from `/etc/system/config/spi/spi.conf`). The drivers `i2c-rp1` and `spi-rp1` are built as in QNX (`i2c-master` with hardware functions; the SDP 8.0 SPI framework with `io-spi` compiled in) and clients use QNX's calls: `devctl()` with `DCMD_I2C_...` and `DCMD_SPI_...`, `smbus_...`, `read()`, `write()`. `run wittypi` reads a Witty Pi 5 HAT. See [docs/I2C-SPI.md](docs/I2C-SPI.md) |
+| `start fbdraw`, `fb`, `fb test`, `fb clear`, `fb text <x> <y> <text>`, `fb console full\|off\|<lines>` | The screen (HDMI on the Pi 4 and 5, the firmware's framebuffer). One process, `nsk_fbdraw`, owns it; every program draws by sending it messages (`/dev/fbdraw`, `<fbdraw.h>`), so any number can draw at once. The calls are those of the QNX program's `QNX_Draw.h` (`fb_init`, `clearScreen`, `drawRect`, `drawCircle`, `drawString`, `drawGreyscaleImage`; `<QNX_Draw.h>` exists too). `nsk_fbdraw` also shows the console on the screen: it follows the system log, so the boot messages are there from the first line even though it starts late. `fb console <lines>` keeps the text to the bottom lines and leaves the rest for pictures. Meant to be started from `/sd/etc/init.sh` (`start fbdraw`), where it can be commented out. The screen must be connected when the board starts |
+| `start kbd`, `start kbd se` | A USB keyboard or number pad: `devu-kbd`, a driver process, takes the first HID keyboard from `io-usb` (boot protocol, interrupt endpoint) and types what is pressed on the console, `/dev/ser1`, through `tcinject()`. Shift, Ctrl, Caps Lock, Num Lock, arrows, key repeat; US or Swedish layout (ASCII only). With `start fbdraw` the board is usable with a screen and a keyboard alone. What is typed on the console is now in the system log too (`dmesg`) |
+| `start serusb`, `run gps`, `runio gps 1` | USB serial devices of the CDC ACM class (a u-blox GPS receiver, modems): `devc-serusb`, a driver process as in QNX, registers `/dev/serusb1`. A program opens it, sets the speed with `tcsetattr()`, waits with `select()` and reads, as on QNX (`<termios.h>`, `<glob.h>` for `/dev/serusb*`). Always raw; no FTDI, CP210x, PL2303 or CH340 adapters. `gps` shows the receiver's NMEA sentences; `runio gps 1` sets the clock from them once it has a fix. The Pi 5's boot script starts the driver if such a device is plugged in at boot |
+| `wifi scan`, `wifi join <ssid> [passphrase]`, `wifi status`, `wifi save`, `wifi <COMMAND>` | Pi 5: Wi-Fi (CYW43455) as a second interface of `io-net`, with WPA2 by passphrase and open networks. The control interface is that of QNX SDP 8.0: `wpa_ctrl_open()`, `wpa_ctrl_request()` with `SCAN`, `ADD_NETWORK`, `SET_NETWORK`, `SELECT_NETWORK`, `STATUS`, `SAVE_CONFIG` ... under `/var/run/wpa_supplicant/wlan0`. Needs the chip's firmware in `/sd/firmware`. See [docs/WIFI.md](docs/WIFI.md) |
+| `date`, `date <yyyy-mm-dd> <hh:mm[:ss]>` | The real-time clock (UTC): show it, or set it. `CLOCK_REALTIME` counts from boot until it is set: by `date`, by `clock_settime()` from a process with I/O privilege, or at boot on the Pi 5 from the board's own clock (in its power chip, read through the firmware by the `board` server; it keeps time while the board has power or a battery on J5, and `date` writes it) and from a Witty Pi 5 HAT's clock if one is attached (`wittypi`). Without either the board runs as before, with the clock counting from boot. The C library has `gmtime_r`, `timegm`, `mktime`, `strftime`, `ctime` and `settimeofday`; there are no time zones. Files written to a FAT card carry the time |
+| `/etc/init.sh`, `/sd/etc/init.sh`, `source <file>`, `start usb\|i2c\|spi\|wittypi\|serusb\|kbd\|fbdraw`, `ip en\|wl dhcp`, `ip en\|wl <address>[/<bits>] [<gateway>]`, `ip dns <address>` | Boot scripts: after init has started the console, network, board server, SD card and remote shells, a shell runs `/etc/init.sh` from the image, which is the board's own (`boards/<board>.init.sh` in the sources; the Pi 5's starts its USB, I2C and SPI drivers and reads a Witty Pi's clock) and then `/sd/etc/init.sh` from the card, if there is one, for what one board should do besides: a fixed address or DHCP, Wi-Fi, a USB driver, tests. One shell command a line; `#` begins a comment. The card's script is echoed to the console as it runs. `source` runs any such file. Changing an interface's address ends the connections over it |
+| `use <program>` | how to run a program of the image, from the `#ifdef __USAGE` block in its source (as in QNX); `help` ends with the list of programs in `/proc/boot`, which `run` finds by name alone (`run hello`) |
 | `nc <address> <port>`, `nc -l <port>` | a TCP connection on the terminal: lines typed go out, what arrives is shown; a line with only `.` closes it |
 | `relay <end> <end>` | join two TCP ends and copy both ways, like socat. An end is `L:<port>` (listen) or `<address>:<port>` (connect): `relay L:8022 192.168.1.10:22` forwards a port. Runs in the background (`slay relay` ends it) |
 | `start tunnel` | start the reverse tunnel of `/sd/tunnel.conf` (also started at boot): see "SSH from anywhere" |
@@ -471,7 +480,17 @@ tools/netupdate.py 192.168.1.135 build/rpi4/user/myprog --name myprog --no-reboo
 nsk# run /sd/myprog            # or: run /sd/myprog 7 9   (two numbers, in __nsk_arg[0] and [1])
 ```
 
-`runio /sd/myprog` gives it I/O privilege (a driver), `debug /sd/myprog` starts it under the gdb server; give gdb the same file, `build/rpi4/user/myprog`, which carries the debug information. Compiler flags are `USER_CFLAGS` in the Makefile, for all programs; for one program add a line like the one `fpbench` has, for example `$(O)/user/myprog: USER_CFLAGS += -O3`, or, to use floating point, the `filter-out -mgeneral-regs-only` form of that line. A program is one C file here; one made of several files needs its own rule, as `io-net` has.
+`runio /sd/myprog` gives it I/O privilege (a driver), `debug /sd/myprog` starts it under the gdb server; give gdb the same file, `build/rpi4/user/myprog`, which carries the debug information. Compiler flags are `USER_CFLAGS` in the Makefile, for all programs; for one program add a line like the one `fpbench` has, for example `$(O)/user/myprog: USER_CFLAGS += -O3`, or, to use floating point, the `filter-out -mgeneral-regs-only` form of that line. A program is one C file here; one made of several files needs its own rule, as `io-net` has, and an entry in `tools/usage.py` for its usage text. That text is a block in the source, as in QNX:
+
+```c
+#ifdef __USAGE
+%C - what it does
+
+%C [arguments]
+#endif
+```
+
+The build stores it in a `.usage` section of the program file, and the shell's `use myprog` prints it with `%C` replaced by the name.
 
 To put a program into the image instead, so that it is in `/proc/boot` at every boot, add its name to `USER_PROGS` in the Makefile. Programs are built with `-mgeneral-regs-only`, like the kernel; a thread that needs floating point asks for it with `NSK_THREAD_FPU` in its attributes (or just uses it, in the default lazy build), and its source file must then be compiled without that option.
 
@@ -486,7 +505,29 @@ Mutexes, condition variables and semaphores, QNX style (`include/sync.h`, usable
 - **Semaphore:** `SyncSemWait`, `SyncSemPost`.
 - POSIX names on top: `pthread_mutex_lock/trylock/unlock`, `pthread_cond_wait/signal/broadcast`, `sem_init/wait/post`.
 
-Not yet: timed waits, recursive mutexes, `SyncDestroy`, robust mutexes (if the owner dies, waiters stay blocked until the process ends), inheritance through a chain of mutexes.
+- With a time limit: `pthread_mutex_timedlock`, `pthread_cond_timedwait`, `sem_timedwait`, over `TimerTimeout` (see "Timers").
+
+### Timers
+
+QNX's timer calls, and the POSIX ones on top of them.
+
+| Kernel call | POSIX | What it does |
+|---|---|---|
+| `TimerCreate` | `timer_create` | A timer on `CLOCK_REALTIME` or `CLOCK_MONOTONIC` that delivers a pulse (or nothing: `SIGEV_NONE`) |
+| `TimerSettime` | `timer_settime` | Set it: at an absolute time (`TIMER_ABSTIME`) or after a relative one, once or then every interval; 0 stops it |
+| `TimerInfo` | `timer_gettime`, `timer_getoverrun` | Time left, interval, state, overruns |
+| `TimerDestroy` | `timer_delete` | |
+| `TimerAlarm` | `alarm` | The process's alarm. There are no signals, so when it expires the process ends, which is `SIGALRM`'s default action |
+| `TimerTimeout` | `pthread_mutex_timedlock`, `pthread_cond_timedwait`, `sem_timedwait` | A time limit on the next kernel call, if it blocks in one of the named states (send, reply, receive, sleep, join, mutex, condvar, semaphore): it returns `ETIMEDOUT` |
+
+- The tick is 1 ms. A timer never fires early; an interval is at least one tick.
+- As in QNX there are two queues: monotonic (every relative timer, and absolute ones on `CLOCK_MONOTONIC`) and time of day (absolute on `CLOCK_REALTIME`; setting the clock moves these). A tick delivers at most 50 events: up to 25 monotonic, then time of day with what the budget still holds, then monotonic again with the rest. What is left waits for the next tick.
+- An overrun is an expiry that gave no pulse of its own: whole periods that went by, or a full pulse queue (32) on the channel.
+- `TimerTimeout` is armed inside the kernel together with the blocking, so there is no gap between "start the timeout" and "block" in which the time could run out unnoticed. It holds for one kernel call, whether that blocks or not. Reading the clock is a kernel call too: read it before, not between.
+- When a send times out waiting for its reply, the server's later `MsgReply` gets `ESRCH`. A receive id now carries the number of the send as well as the thread, so that such a late reply cannot answer the thread's next send.
+- A process's timers go when it ends. There are 64 in the system.
+
+Not yet: recursive mutexes, `SyncDestroy`, robust mutexes (if the owner dies, waiters stay blocked until the process ends), inheritance through a chain of mutexes.
 
 ### How much of POSIX
 
@@ -506,7 +547,7 @@ Some of these are thinner than their names: there is no real-time clock, so `tim
 
 **An outside check.** `make BOARD=rpi4 LIBCTEST=1` fetches musl's [libc-test](https://wiki.musl-libc.org/libc-test.html) suite (MIT licence; it is not kept in this repository) and builds 13 of its tests into one program, `run /proc/boot/libctest`: strings, `strtol` and relatives, `qsort`, `clock_gettime`, thread-local storage, `malloc(0)`. All 13 pass, under QEMU and on a real Pi 4. The first run failed one: the suite found that the `strtol` family did not detect overflow, mishandled `0xz` and accepted impossible bases, which our own tests had not asked about. The suite's other tests need parts of POSIX that are not here (floating-point formatting, `scanf`, signals, `fork`, locales). The official POSIX conformance suite (VSX-PCTS, from The Open Group) and the Open POSIX Test Suite in the Linux Test Project assume a shell, `fork` and signals on the target, so they cannot run here yet.
 
-What is missing is mostly what does not exist underneath, not library work: processes as POSIX knows them (`fork`, `exec`, `wait`, a program's arguments and environment), signals, pipes, `select` and `poll`, `dup`, users and permissions, terminal control (`termios`), locales and wide characters, floating-point formatting and `<math.h>`, dynamic linking, timers. A program that needs those needs kernel work first.
+What is missing is mostly what does not exist underneath, not library work: processes as POSIX knows them (`fork`, `exec`, `wait`, a program's arguments and environment), signals, pipes, `select` and `poll`, `dup`, users and permissions, terminal control (`termios`), locales and wide characters, floating-point formatting and `<math.h>`, dynamic linking. A program that needs those needs kernel work first.
 
 ### The ELF loader
 
@@ -615,7 +656,8 @@ sdcard/rpi{4,5}/config.txt for booting on real boards; `make BOARD=... sdcard` c
 | `MsgSend` / `MsgReceive` / `MsgReply`, SEND/RECEIVE/REPLY-blocked states | same, single-part messages (no IOVs yet) |
 | server runs at the client's priority | same (also for pulses) |
 | pulses, `_pulse` layout, rcvid 0 | same |
-| `sync_t`, `SyncMutexLock`, `SyncCondvarWait`, `SyncSemWait`, priority inheritance | same idea and names; no timed or recursive variants |
+| `sync_t`, `SyncMutexLock`, `SyncCondvarWait`, `SyncSemWait`, priority inheritance | same idea and names; no recursive variant |
+| `TimerCreate`, `TimerSettime`, `TimerInfo`, `TimerDestroy`, `TimerAlarm`, `TimerTimeout`; the monotonic and time-of-day queues, 50 events a tick | same calls; pulse events only, the alarm ends the process (no signals), 1 ms tick, no tolerance or high-resolution timers |
 | `InterruptAttachEvent` + `InterruptUnmask` | same, pulse events only, from privileged processes too |
 | drivers as processes, `mmap_device_memory`, names under `/dev` | same shape: `devc-ser` at EL0, `/dev/ser1`; exact-match names only |
 | FP context per thread | per thread, but opt-in or on first use; see above |
@@ -638,7 +680,7 @@ sdcard/rpi{4,5}/config.txt for booting on real boards; `make BOARD=... sdcard` c
 
 1. Sockets for programs: a message interface to io-net (`socket`, `connect`, `send`, `recv`).
 2. Real Pi 4 hardware: boot from SD (see "Booting on real hardware"), check the UART and GENET drivers.
-3. Per-process connection tables and channel ownership checks; ASIDs; timed waits.
+3. Per-process connection tables and channel ownership checks; ASIDs.
 3. A path manager, so that `open("/dev/ser1")` turns into `MsgSend`; then move the console and UART driver out to EL0 (needs device mapping and `InterruptAttachEvent` for processes).
 4. Multi-part messages (`MsgSendv`, IOVs) and `_msg_info`.
 5. Exercise SMP under sustained load on physical Pi boards.

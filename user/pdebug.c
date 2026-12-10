@@ -13,6 +13,14 @@
  * All threads of the process stop and continue together. Registers are the
  * general ones; FP/SIMD registers are reported as unavailable.
  */
+#ifdef __USAGE
+%C - a gdb server for one process, over TCP
+
+Started by the shell: debug [-p port] <program> [a0 [a1]]
+                      debugio ... (with I/O privilege, for drivers)
+Then on the PC:
+  gdb-multiarch build/<board>/user/<program> -ex "target remote <board>:2345"
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>

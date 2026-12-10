@@ -13,6 +13,12 @@
  *
  * Started with I/O privilege, the controller's register base in arg0.
  */
+#ifdef __USAGE
+%C - the SD card as a file server, /sd (started by init)
+
+runio %C <controller base> [clock]
+FAT read and write; ext2/3/4 read only.
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -27,6 +33,21 @@
 #include "part.h"
 #include "ff.h"
 #include "diskio.h"
+#include <time.h>
+
+/* FatFs asks for the time of a file it writes: the real-time clock, in UTC.
+ * While nobody has set the clock, a fixed day (FAT has no "unknown"). */
+DWORD get_fattime(void)
+{
+    time_t now = time(0);
+    struct tm tm;
+
+    gmtime_r(&now, &tm);
+    if (tm.tm_year < 100 || tm.tm_year > 207)
+        return (DWORD)(2026 - 1980) << 25 | 1u << 21 | 1u << 16;
+    return (DWORD)(tm.tm_year - 80) << 25 | (DWORD)(tm.tm_mon + 1) << 21 | (DWORD)tm.tm_mday << 16 |
+           (DWORD)tm.tm_hour << 11 | (DWORD)tm.tm_min << 5 | (DWORD)(tm.tm_sec / 2);
+}
 
 #define MOUNT           "/sd"
 #define S_IFDIR         0040000         /* <dirent.h> has its own DIR; FatFs's is used here */

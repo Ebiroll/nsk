@@ -7,6 +7,12 @@
  *
  * arg0 = physical address of the register (privileged).
  */
+#ifdef __USAGE
+%C - read one device register in a process of its own (used by init)
+
+runio %C <physical address>
+If the read does not fault, /dev/probe appears for a moment.
+#endif
 #include <unistd.h>
 #include <sys/mman.h>
 #include <nsk.h>

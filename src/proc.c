@@ -283,8 +283,16 @@ long proc_mmap_device(struct process *p, uint64_t pa, size_t len)
     uint64_t first = ALIGN_DOWN(pa, PAGE_SIZE), end = ALIGN_UP(pa + len, PAGE_SIZE);
     if (!len || len > (16UL << 20) || end <= first)
         return -EINVAL;
-    if (first < RAM_BASE + RAM_SIZE && end > RAM_BASE)
-        return -EINVAL;                             /* that is memory, not a device */
+    /* Memory is not a device. But the top of the Raspberry Pi's first GiB is
+     * the VideoCore's, not ours (the page pool ends below it), and in it is
+     * the framebuffer the firmware hands out: that may be mapped. */
+#ifdef VC_MEM_BASE
+    uint64_t ours_end = VC_MEM_BASE;
+#else
+    uint64_t ours_end = RAM_BASE + RAM_SIZE;
+#endif
+    if (first < ours_end && end > RAM_BASE)
+        return -EINVAL;
     uint64_t va = p->dev_next;
     for (uint64_t off = 0; off < end - first; off += PAGE_SIZE) {
         int r = mmu_user_map_device(p, va + off, first + off);

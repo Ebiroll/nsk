@@ -12,6 +12,7 @@
 #include <ifaddrs.h>
 #include "neutrino.h"
 #include "sockmsg.h"
+#include "iomsg.h"
 
 int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout)
 {
@@ -54,6 +55,16 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
         m.h.arg = (int32_t)ms;
         m.h.len = (uint16_t)(n * 4);
         long r = MsgSend(m.fd[0], &m, sizeof(m.h) + (size_t)n * 4, &mask, sizeof(mask));
+        if (r == -ENOSYS && n == 1) {               /* not a socket: a device, asked itself */
+            struct _io_notify q = { _IO_NOTIFY, sizeof(q), _NOTIFY_COND_INPUT, ms == 0, 0 };
+            uint64_t ns = (uint64_t)ms * 1000000ULL;
+            if (ms > 0)
+                TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, 0, &ns, 0);
+            r = MsgSend(m.fd[0], &q, sizeof(q), 0, 0);
+            mask = r > 0;
+            if (r == -ETIMEDOUT)
+                r = 0;
+        }
         if (r < 0) {
             errno = r == -ESRCH ? EBADF : (int)-r;
             return -1;

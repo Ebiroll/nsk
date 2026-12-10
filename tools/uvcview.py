@@ -9,7 +9,7 @@ Prints a line per second and can store or show the pictures:
     --frames N      stop after N pictures (default: run until Ctrl-C)
     --png FILE      store the last picture as a PNG
     --raw FILE      store the last picture as it came (YUY2: Y0 U Y1 V, 2 bytes a pixel)
-    --show          a live window (needs numpy and opencv-python)
+    --show          a live window (needs numpy, and opencv-python or tkinter with Pillow)
 
 The pictures come as tools/l515view.py describes, with "YUY2" in place of
 "L515". Only the standard library is needed, except for --show; with numpy
@@ -83,6 +83,68 @@ def brightness(pic):
     return sum(y[::97]) / len(y[::97])
 
 
+class Window:
+    """A live window: OpenCV's if it is installed, else Tk with Pillow. Both need numpy.
+    Closed with q or Esc, or by closing the window."""
+
+    def __init__(self):
+        try:
+            import numpy
+        except ImportError:
+            sys.exit("--show needs numpy: pip install numpy")
+        self.np = numpy
+        self.cv2 = self.tk = None
+        try:
+            import cv2
+            self.cv2 = cv2
+            return
+        except ImportError:
+            pass
+        try:
+            import tkinter
+            from PIL import Image, ImageTk
+        except ImportError:
+            sys.exit("--show needs opencv-python, or tkinter with Pillow")
+        self.Image, self.ImageTk = Image, ImageTk
+        self.tk = tkinter.Tk()
+        self.tk.title("camera")
+        self.label = tkinter.Label(self.tk)
+        self.label.pack()
+        self.open = True
+        self.tk.protocol("WM_DELETE_WINDOW", self.close)
+        self.tk.bind("q", lambda e: self.close())
+        self.tk.bind("<Escape>", lambda e: self.close())
+
+    def close(self):
+        self.open = False
+
+    def rgb(self, p):
+        """YUY2 (Y0 U Y1 V) to RGB, BT.601."""
+        np = self.np
+        d = np.frombuffer(p["data"], np.uint8).reshape(p["height"], p["width"] // 2, 4).astype(np.int32)
+        y = d[:, :, 0::2].reshape(p["height"], p["width"]) - 16
+        u = np.repeat(d[:, :, 1], 2, axis=1) - 128
+        v = np.repeat(d[:, :, 3], 2, axis=1) - 128
+        out = np.empty((p["height"], p["width"], 3), np.int32)
+        out[:, :, 0] = (298 * y + 409 * v + 128) >> 8
+        out[:, :, 1] = (298 * y - 100 * u - 208 * v + 128) >> 8
+        out[:, :, 2] = (298 * y + 516 * u + 128) >> 8
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    def show(self, p):
+        """Put the picture in the window; False when the window was closed."""
+        if self.cv2:
+            img = self.np.frombuffer(p["data"], self.np.uint8).reshape(p["height"], p["width"], 2)
+            self.cv2.imshow("camera", self.cv2.cvtColor(img, self.cv2.COLOR_YUV2BGR_YUY2))
+            return self.cv2.waitKey(1) not in (27, ord("q"))
+        if not self.open:
+            return False
+        self.photo = self.ImageTk.PhotoImage(self.Image.fromarray(self.rgb(p)))   # kept: Tk does not
+        self.label.configure(image=self.photo)
+        self.tk.update()
+        return self.open
+
+
 def main():
     ap = argparse.ArgumentParser(description="pictures from a UVC camera on an NSK board")
     ap.add_argument("host")
@@ -93,12 +155,7 @@ def main():
     ap.add_argument("--show", action="store_true")
     a = ap.parse_args()
 
-    if a.show:
-        try:
-            import cv2
-            import numpy as np
-        except ImportError:
-            sys.exit("--show needs numpy and opencv-python: pip install numpy opencv-python")
+    window = Window() if a.show else None
 
     sock = socket.create_connection((a.host, a.port), timeout=10)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
@@ -114,11 +171,8 @@ def main():
             first = first or p
             last = p
             now = time.time()
-            if a.show:
-                img = np.frombuffer(p["data"], np.uint8).reshape(p["height"], p["width"], 2)
-                cv2.imshow("camera", cv2.cvtColor(img, cv2.COLOR_YUV2BGR_YUY2))
-                if cv2.waitKey(1) in (27, ord("q")):
-                    break
+            if window and not window.show(p):
+                break
             if now - mark >= 1:
                 print("picture %6d: %4.1f a second, %d damaged, mean brightness %.0f of 255" % (
                     p["number"], in_second / (now - mark), p["damaged"], brightness(p)))

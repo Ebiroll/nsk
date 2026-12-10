@@ -59,6 +59,13 @@ enum {
     __KER_NSK_RUNMASK,
     __KER_NSK_CPU,
     __KER_NSK_POWER,
+    __KER_CLOCK_REALTIME,
+    __KER_TIMER_CREATE,
+    __KER_TIMER_DESTROY,
+    __KER_TIMER_SETTIME,
+    __KER_TIMER_INFO,
+    __KER_TIMER_ALARM,
+    __KER_TIMER_TIMEOUT,
     __KER_NCALLS
 };
 
@@ -73,6 +80,7 @@ enum {
 #define ESRCH           3
 #define EINTR           4
 #define EIO             5
+#define ENXIO           6
 #define ENOEXEC         8
 #define EBADF           9
 #define EAGAIN          11
@@ -81,6 +89,7 @@ enum {
 #define EFAULT          14
 #define EBUSY           16
 #define EEXIST          17
+#define ENODEV          19
 #define ENOTDIR         20
 #define EISDIR          21
 #define EINVAL          22
@@ -169,7 +178,9 @@ static inline struct _thread_local_storage *__tls(void)
 
 union sigval { int sival_int; void *sival_ptr; };
 
+#define SIGEV_NONE      0       /* a timer that is only read (TimerInfo) */
 #define SIGEV_PULSE     4
+#define SIGEV_UNBLOCK   5       /* TimerTimeout: the blocked call returns ETIMEDOUT */
 struct sigevent {
     int             sigev_notify;
     int             sigev_coid;
@@ -181,6 +192,9 @@ struct sigevent {
     (e)->sigev_notify = SIGEV_PULSE; (e)->sigev_coid = (coid); \
     (e)->sigev_priority = (prio); (e)->sigev_code = (code); \
     (e)->sigev_value.sival_int = (val); } while (0)
+
+#define SIGEV_NONE_INIT(e)      ((e)->sigev_notify = SIGEV_NONE)
+#define SIGEV_UNBLOCK_INIT(e)   ((e)->sigev_notify = SIGEV_UNBLOCK)
 
 struct _pulse {                 /* layout as in QNX <sys/neutrino.h> */
     uint16_t        type;
@@ -257,11 +271,86 @@ static inline int nsk_cpu(void)
 static inline uint64_t ClockTime(void)          /* ns since boot */
 { return (uint64_t)__kercall(__KER_CLOCK_TIME, 0, 0, 0, 0, 0); }
 
+/* The real-time clock: nanoseconds since 1970 (UTC), as QNX's
+ * ClockTime(CLOCK_REALTIME, new, old). It runs from 0 at boot until someone
+ * sets it (a process needs I/O privilege for that; else -EPERM). *old gets
+ * the time before the change. clock_gettime() and clock_settime() use it. */
+static inline int nsk_clock_realtime(const uint64_t *new_ns, uint64_t *old_ns)
+{
+    if (old_ns)
+        *old_ns = (uint64_t)__kercall(__KER_CLOCK_REALTIME, 0, 0, 0, 0, 0);
+    if (new_ns)
+        return (int)__kercall(__KER_CLOCK_REALTIME, 1, (long)*new_ns, 0, 0, 0);
+    return 0;
+}
+
 static inline int nanosleep_ns(uint64_t ns)
 { return (int)__kercall(__KER_NANOSLEEP, (long)ns, 0, 0, 0, 0); }
 
 static inline unsigned delay(unsigned ms)       /* QNX's delay() */
 { nanosleep_ns((uint64_t)ms * 1000000ULL); return 0; }
+
+/* --- timers: QNX's calls ---------------------------------------------------
+ * A timer belongs to the process that made it and delivers its event, a
+ * pulse, when it expires: once, or every interval_nsec after that. Times are
+ * nanoseconds; the clock tick is 1 ms, and a timer never fires early.
+ * Clocks: CLOCK_REALTIME (0), CLOCK_MONOTONIC (2). A timer set to an
+ * absolute CLOCK_REALTIME time follows changes of that clock; all others
+ * count on the monotonic clock. */
+struct _itimer {
+    uint64_t    nsec;               /* when (TIMER_ABSTIME) or in how long; 0: stopped */
+    uint64_t    interval_nsec;      /* then every so often; 0: once */
+};
+#define TIMER_ABSTIME               0x80000000u
+#define _NTO_TIMER_RESET_OVERRUNS   0x20000000u     /* TimerInfo: count from 0 again */
+
+struct _timer_info {
+    struct _itimer  itime;          /* when it expires next (on its clock), and the interval */
+    struct _itimer  otime;          /* how long until then */
+    uint32_t        flags;          /* _NTO_TI_* */
+    int32_t         tid;            /* who made it */
+    int32_t         notify;         /* SIGEV_* */
+    int32_t         clockid;
+    uint32_t        overruns;       /* expiries that gave no event of their own: the thread was too
+                                       slow for the interval, or the channel's pulse queue was full */
+    struct sigevent event;
+};
+#define _NTO_TI_ACTIVE              0x0001
+#define _NTO_TI_ABSOLUTE            0x0002
+#define _NTO_TI_TOD_BASED           0x0004          /* follows the real-time clock */
+#define _NTO_TI_EXPIRED             0x0008          /* was set, has fired, is not set again */
+
+static inline int TimerCreate(int clockid, const struct sigevent *event)        /* returns the timer's id */
+{ return (int)__kercall(__KER_TIMER_CREATE, clockid, (long)event, 0, 0, 0); }
+static inline int TimerDestroy(int id)
+{ return (int)__kercall(__KER_TIMER_DESTROY, id, 0, 0, 0, 0); }
+static inline int TimerSettime(int id, unsigned flags, const struct _itimer *itime, struct _itimer *oitime)
+{ return (int)__kercall(__KER_TIMER_SETTIME, id, flags, (long)itime, (long)oitime, 0); }
+static inline int TimerInfo(int pid, int id, unsigned flags, struct _timer_info *info)
+{ return (int)__kercall(__KER_TIMER_INFO, pid, id, flags, (long)info, 0); }
+/* The process's alarm. NSK has no signals, so what happens when it expires
+ * is SIGALRM's default action: the process ends. itime 0 or nsec 0: cancel. */
+static inline int TimerAlarm(int clockid, const struct _itimer *itime, struct _itimer *otime)
+{ return (int)__kercall(__KER_TIMER_ALARM, clockid, (long)itime, (long)otime, 0, 0); }
+
+/* A timeout for the next kernel call of this thread, if that call blocks in
+ * one of the states in `flags`: it then returns -ETIMEDOUT at the given time.
+ * Armed inside the kernel together with the blocking, so the time cannot run
+ * out unnoticed between the two calls. It holds for one kernel call only,
+ * whether that blocks or not. The time counts from this call (*ntime: ns
+ * from now, or with TIMER_ABSTIME a time on the clock; ntime 0: do not wait
+ * at all). notify: 0 or an event of SIGEV_UNBLOCK. flags 0: cancel. */
+#define _NTO_TIMEOUT_SEND       (1u << 3)
+#define _NTO_TIMEOUT_REPLY      (1u << 4)
+#define _NTO_TIMEOUT_RECEIVE    (1u << 5)
+#define _NTO_TIMEOUT_NANOSLEEP  (1u << 6)
+#define _NTO_TIMEOUT_JOIN       (1u << 7)
+#define _NTO_TIMEOUT_MUTEX      (1u << 9)
+#define _NTO_TIMEOUT_CONDVAR    (1u << 10)
+#define _NTO_TIMEOUT_SEM        (1u << 11)
+static inline int TimerTimeout(int clockid, unsigned flags, const struct sigevent *notify,
+                               const uint64_t *ntime, uint64_t *otime)
+{ return (int)__kercall(__KER_TIMER_TIMEOUT, clockid, flags, (long)notify, (long)ntime, (long)otime); }
 
 /* --- message passing ---------------------------------------------------- */
 static inline int ChannelCreate(unsigned flags)

@@ -17,6 +17,14 @@
  * other. The Ethernet address comes from DHCP (QEMU's user network hands
  * out 10.0.2.15).
  */
+#ifdef __USAGE
+%C - the network process: the Ethernet driver and lwIP (started by init)
+
+runio %C <register base> <irq | driver << 16>
+Base 0: loopback only. The address comes from DHCP.
+On the Raspberry Pi 5 also Wi-Fi, with firmware in /sd/firmware and networks
+in /sd/wpa_supplicant.conf: see the shell's wifi command.
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,10 +39,12 @@
 #include "genet.h"
 #include "gem.h"
 #include "rtl8125.h"
+#include "wifi.h"
 
 #include "lwip/init.h"
 #include "lwip/netif.h"
 #include "lwip/dhcp.h"
+#include "lwip/dns.h"
 #include "lwip/etharp.h"
 #include "lwip/timeouts.h"
 #include "lwip/pbuf.h"
@@ -43,9 +53,11 @@
 #define PULSE_IRQ       1
 #define PULSE_POLL      3           /* from the ticker, between ticks, when there is no interrupt */
 #define PULSE_TICK      2
+#define PULSE_WIFI      4           /* from wifi.c: frames or a change of state wait */
 
 static int chid, coid;
 static struct netif nif;
+static int wired;                   /* nif is in use */
 
 /* ---- what lwIP needs from the platform -------------------------------------- */
 
@@ -129,10 +141,84 @@ static void receive_frames(void)
     }
 }
 
+/* How each interface gets its address: by DHCP unless SOCK_OP_IFCONFIG (the
+ * shell's ip command) has given it a fixed one. Kept by the two letters of
+ * the interface's name, so that it can be said before the interface exists
+ * (Wi-Fi comes late) and holds each time the link comes up. */
+static struct sock_ifconfig ifconf[2] = { { "en", 0, 0, 0, 0 }, { "wl", 0, 0, 0, 0 } };
+
+static struct sock_ifconfig *ifconf_of(const char *name)
+{
+    for (unsigned i = 0; i < 2; i++)
+        if (ifconf[i].name[0] == name[0] && ifconf[i].name[1] == name[1])
+            return &ifconf[i];
+    return 0;
+}
+
+/* The link is up, or the configuration changed: the fixed address, or ask DHCP */
+void net_address(struct netif *netif)
+{
+    struct sock_ifconfig *c = ifconf_of(netif->name);
+
+    if (c && c->fixed) {
+        ip4_addr_t a, k, g;
+        ip4_addr_set_u32(&a, c->addr);
+        ip4_addr_set_u32(&k, c->mask);
+        ip4_addr_set_u32(&g, c->gw);
+        dhcp_release_and_stop(netif);
+        netif_set_addr(netif, &a, &k, &g);
+    } else if (netif_is_link_up(netif)) {
+        if (!dhcp_supplied_address(netif))
+            netif_set_addr(netif, 0, 0, 0);     /* a fixed address that is no longer wanted */
+        dhcp_start(netif);
+    }
+}
+
+int net_ifconfig(const struct sock_ifconfig *want)
+{
+    struct sock_ifconfig *c = ifconf_of(want->name);
+    struct netif *n;
+
+    if (!strncmp(want->name, "dns", 3)) {
+        ip_addr_t a;
+        ip4_addr_set_u32(ip_2_ip4(&a), want->addr);
+        dns_setserver(0, &a);
+        return 0;
+    }
+    if (!c)
+        return -ENODEV;
+    if (want->fixed && (!want->addr || !want->mask))
+        return -EINVAL;
+    c->fixed = want->fixed;
+    c->addr = want->addr;
+    c->mask = want->mask;
+    c->gw = want->gw;
+    NETIF_FOREACH(n)
+        if (n->name[0] == c->name[0] && n->name[1] == c->name[1])
+            net_address(n);
+    return 0;
+}
+
+/* Packets for elsewhere than a connected network leave through the default
+ * interface: Ethernet if it has a router, else Wi-Fi if that has one. */
+static void choose_default(void)
+{
+    struct netif *wl = wifi_netif(), *best = &nif;
+
+    if (wl && netif_is_link_up(wl) && !ip4_addr_isany_val(*netif_ip4_gw(wl)) &&
+        !(netif_is_link_up(&nif) && !ip4_addr_isany_val(*netif_ip4_gw(&nif))))
+        best = wl;
+    if (!wired)
+        best = wl;
+    if (best && netif_default != best)
+        netif_set_default(best);
+}
+
 static void status_changed(struct netif *netif)
 {
     if (netif_is_up(netif) && !ip4_addr_isany_val(*netif_ip4_addr(netif)))
-        printf("io-net: address %s\n", ip4addr_ntoa(netif_ip4_addr(netif)));
+        printf("io-net: %s address %s\n", netif == &nif ? "Ethernet" : "Wi-Fi", ip4addr_ntoa(netif_ip4_addr(netif)));
+    choose_default();
 }
 
 /* ---- main loop -------------------------------------------------------------------- */
@@ -191,6 +277,7 @@ int main(void)
         netif_set_default(&nif);
         netif_set_status_callback(&nif, status_changed);
         netif_set_up(&nif);
+        wired = 1;
     } else {
         if (base)
             printf("io-net: no %s Ethernet MAC at %lx\n", drv->name, base);
@@ -201,6 +288,9 @@ int main(void)
         return 2;
 
     pthread_create(&t, 0, ticker, 0);
+    /* Wi-Fi: on the Raspberry Pi 5 itself (not QEMU's, which has no such chip) */
+    if (drv == &drivers[1] && (__nsk_arg[0] >> 32) == 0x1c)
+        wifi_init(coid, PULSE_WIFI);
     SchedSet(0, 0, SCHED_RR, 18);
 
     static union {
@@ -231,6 +321,8 @@ int main(void)
             InterruptUnmask(irq, id);
         } else if (msg.pulse.code == PULSE_POLL) {
             receive_frames();
+        } else if (msg.pulse.code == PULSE_WIFI) {
+            wifi_service(status_changed);
         } else if (msg.pulse.code == PULSE_TICK) {
             if (base && drv->tick && ticks % 100 == 0)
                 drv->tick();
@@ -241,7 +333,7 @@ int main(void)
                     if (link) {
                         printf("io-net: link up, %d Mbit/s\n", speed);
                         netif_set_link_up(&nif);
-                        dhcp_start(&nif);
+                        net_address(&nif);
                     } else {
                         printf("io-net: link down\n");
                         netif_set_link_down(&nif);
@@ -250,6 +342,7 @@ int main(void)
             }
             if (base)
                 receive_frames();               /* in case an interrupt was missed */
+            wifi_service(status_changed);
             sys_check_timeouts();
         }
         netif_poll_all();                       /* packets sent to ourselves (loopback) */

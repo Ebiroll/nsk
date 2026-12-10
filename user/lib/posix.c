@@ -407,24 +407,6 @@ int isatty(int fd)
 
 /* ---- time ----------------------------------------------------------------------- */
 
-int clock_gettime(clockid_t id, struct timespec *ts)
-{
-    uint64_t ns = ClockTime();
-    (void)id;
-    ts->tv_sec = (time_t)(ns / 1000000000UL);
-    ts->tv_nsec = (long)(ns % 1000000000UL);
-    return 0;
-}
-
-int gettimeofday(struct timeval *tv, void *tz)
-{
-    uint64_t ns = ClockTime();
-    (void)tz;
-    tv->tv_sec = (time_t)(ns / 1000000000UL);
-    tv->tv_usec = (suseconds_t)((ns / 1000UL) % 1000000UL);
-    return 0;
-}
-
 int nanosleep(const struct timespec *req, struct timespec *rem)
 {
     if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
@@ -435,14 +417,6 @@ int nanosleep(const struct timespec *req, struct timespec *rem)
     if (rem)
         rem->tv_sec = rem->tv_nsec = 0;
     return 0;
-}
-
-time_t time(time_t *t)
-{
-    time_t now = (time_t)(ClockTime() / 1000000000UL);
-    if (t)
-        *t = now;
-    return now;
 }
 
 clock_t clock(void)         { return (clock_t)(ClockTime() / 1000); }

@@ -14,6 +14,13 @@
  * process's memory as PT_LOAD segments. Without an SD card nothing is
  * written.
  */
+#ifdef __USAGE
+%C - writes a core file when a process faults (started by init)
+
+%C
+Cores go to /sd/core/<name>.core, the system log to /sd/log/<name>.log.
+On the PC: gdb-multiarch build/<board>/user/<name> <name>.core
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>

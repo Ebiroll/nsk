@@ -6,6 +6,11 @@
  *
  * To add a test: write a static function using CHECK(), call it from main.
  */
+#ifdef __USAGE
+%C - unit tests at EL0: C library, refused pointers, threads, sync objects
+
+%C
+#endif
 #include <stdio.h>
 #include <ctype.h>
 #include <strings.h>
@@ -21,6 +26,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <dirent.h>
+#include <glob.h>
+#include <termios.h>
+#include <sys/select.h>
 #include <nsk.h>
 #include "nskinfo.h"
 
@@ -514,6 +522,273 @@ static int cmp_int(const void *a, const void *b)
     return *(const int *)a - *(const int *)b;
 }
 
+/* ---- timers ---- */
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static struct timespec in_ms(int ms)            /* a time on CLOCK_REALTIME, that far ahead */
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)ms * 1000000L;
+    ts.tv_sec += ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    return ts;
+}
+
+static pthread_mutex_t tm_mutex;
+static pthread_cond_t tm_cond;
+static sem_t tm_sem;
+static int tm_chid;
+
+static void *mutex_holder(void *arg)            /* holds tm_mutex for a while */
+{
+    pthread_mutex_lock(&tm_mutex);
+    sem_post(&tm_sem);
+    usleep((unsigned)(long)arg * 1000);
+    pthread_mutex_unlock(&tm_mutex);
+    return 0;
+}
+
+static void *slow_server(void *arg)             /* answers after 60 ms: too late for the first send */
+{
+    char in[8];
+    (void)arg;
+    for (int i = 0; i < 2; i++) {
+        int rcvid = MsgReceive(tm_chid, in, sizeof(in), 0);
+        usleep(60000);
+        long r = MsgReply(rcvid, 5, "late", 5);
+        if (i == 0)
+            CHECK(r == -ESRCH);                 /* that sender has given up */
+    }
+    return 0;
+}
+
+static void t_timers(void)
+{
+    struct sigevent ev;
+    struct _pulse pulse;
+    struct itimerspec its, left;
+    struct _timer_info ti;
+    struct _itimer it;
+    timer_t id, id2;
+    pthread_t t;
+    uint64_t t0, ns;
+    char out[8];
+    int chid = ChannelCreate(0);
+    int coid = ConnectAttach(0, 0, chid, 0, 0);
+
+    /* once, after a relative time */
+    SIGEV_PULSE_INIT(&ev, coid, 10, 33, 77);
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &id) == 0 && id > 0);
+    memset(&its, 0, sizeof(its));
+    its.it_value.tv_nsec = 30000000;
+    t0 = mono_ms();
+    CHECK(timer_settime(id, 0, &its, 0) == 0);
+    CHECK(timer_gettime(id, &left) == 0 && left.it_value.tv_sec == 0 &&
+          left.it_value.tv_nsec > 0 && left.it_value.tv_nsec <= 30000000);
+    CHECK(MsgReceive(chid, &pulse, sizeof(pulse), 0) == 0 && pulse.code == 33 && pulse.value.sival_int == 77);
+    CHECK(mono_ms() - t0 >= 29 && mono_ms() - t0 < 200);
+    CHECK(TimerInfo(0, id, 0, &ti) == id && !(ti.flags & _NTO_TI_ACTIVE) && (ti.flags & _NTO_TI_EXPIRED) &&
+          ti.notify == SIGEV_PULSE && ti.clockid == CLOCK_MONOTONIC && ti.event.sigev_code == 33);
+
+    /* every 10 ms */
+    its.it_value.tv_nsec = its.it_interval.tv_nsec = 10000000;
+    t0 = mono_ms();
+    CHECK(timer_settime(id, 0, &its, 0) == 0);
+    for (int i = 0; i < 5; i++)
+        MsgReceive(chid, &pulse, sizeof(pulse), 0);
+    CHECK(mono_ms() - t0 >= 49 && mono_ms() - t0 < 200);
+    CHECK(timer_getoverrun(id) == 0);
+    usleep(45000);                              /* nobody receives: the pulses queue up, none is lost */
+    CHECK(timer_getoverrun(id) == 0);
+    /* stopping it gives what was left, and the interval */
+    memset(&its, 0, sizeof(its));
+    CHECK(timer_settime(id, 0, &its, &left) == 0 && left.it_interval.tv_nsec == 10000000 &&
+          left.it_value.tv_nsec > 0 && left.it_value.tv_nsec <= 10000000);
+    CHECK(timer_gettime(id, &left) == 0 && left.it_value.tv_nsec == 0);
+    ns = 0;                                     /* drain: "do not wait at all" */
+    int n = 0;
+    while (TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, 0, &ns, 0) == 0 &&
+           MsgReceive(chid, &pulse, sizeof(pulse), 0) == 0)
+        n++;
+    CHECK(n >= 3 && n <= 6);
+
+    /* a full pulse queue: the expiries that could not be delivered are overruns */
+    its.it_value.tv_nsec = its.it_interval.tv_nsec = 1000000;
+    timer_settime(id, 0, &its, 0);
+    usleep(60000);
+    memset(&its, 0, sizeof(its));
+    timer_settime(id, 0, 0, 0);                 /* (no new time: nothing changes) */
+    CHECK(TimerInfo(0, id, 0, &ti) == id && (ti.flags & _NTO_TI_ACTIVE) && ti.overruns >= 10);
+    timer_settime(id, 0, &its, 0);
+    while (TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, 0, &ns, 0) == 0 &&
+           MsgReceive(chid, &pulse, sizeof(pulse), 0) == 0)
+        ;
+
+    /* at an absolute time of day; it moves with the clock, which only a privileged program may set */
+    CHECK(timer_create(CLOCK_REALTIME, &ev, &id2) == 0 && id2 != id);
+    memset(&its, 0, sizeof(its));
+    its.it_value = in_ms(40);
+    t0 = mono_ms();
+    CHECK(timer_settime(id2, TIMER_ABSTIME, &its, 0) == 0);
+    CHECK(TimerInfo(0, id2, 0, &ti) == id2 && (ti.flags & _NTO_TI_TOD_BASED) && (ti.flags & _NTO_TI_ABSOLUTE) &&
+          ti.itime.nsec == (uint64_t)its.it_value.tv_sec * 1000000000UL + (uint64_t)its.it_value.tv_nsec);
+    CHECK(MsgReceive(chid, &pulse, sizeof(pulse), 0) == 0 && mono_ms() - t0 >= 39 && mono_ms() - t0 < 200);
+    /* a time already past fires at once */
+    its.it_value = in_ms(-500);
+    t0 = mono_ms();
+    CHECK(timer_settime(id2, TIMER_ABSTIME, &its, 0) == 0 &&
+          MsgReceive(chid, &pulse, sizeof(pulse), 0) == 0 && mono_ms() - t0 < 20);
+
+    /* what is refused */
+    CHECK(timer_delete(id2) == 0 && timer_delete(id2) == -1 && errno == EINVAL);
+    CHECK(timer_settime(id2, 0, &its, 0) == -1 && timer_gettime(id2, &left) == -1);
+    CHECK(timer_create(77, &ev, &id2) == -1 && errno == EINVAL);
+    CHECK(timer_create(CLOCK_MONOTONIC, 0, &id2) == -1 && errno == ENOSYS);
+    CHECK(TimerCreate(CLOCK_MONOTONIC, KERNEL_ADDR) == -EFAULT);
+    CHECK(TimerSettime(id, 0, KERNEL_ADDR, 0) == -EFAULT && TimerInfo(0, id, 0, KERNEL_ADDR) == -EFAULT);
+    ev.sigev_coid = 9999;
+    CHECK(TimerCreate(CLOCK_MONOTONIC, &ev) == -ESRCH);
+    SIGEV_NONE_INIT(&ev);                       /* a timer that is only read */
+    it.nsec = 20000000; it.interval_nsec = 0;
+    CHECK((id2 = TimerCreate(CLOCK_MONOTONIC, &ev)) > 0 && TimerSettime(id2, 0, &it, 0) == 0);
+    usleep(30000);
+    CHECK(TimerInfo(0, id2, 0, &ti) == id2 && (ti.flags & _NTO_TI_EXPIRED) && TimerDestroy(id2) == 0);
+    CHECK(timer_delete(id) == 0);
+
+    /* the alarm: set, read back, cancelled (letting it expire would end utest) */
+    CHECK(alarm(100) == 0 && alarm(0) == 100);
+
+    /* TimerTimeout: MsgReceive with nothing coming */
+    ns = 30000000;
+    t0 = mono_ms();
+    CHECK(TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, 0, &ns, 0) == 0);
+    CHECK(MsgReceive(chid, &pulse, sizeof(pulse), 0) == -ETIMEDOUT && mono_ms() - t0 >= 29 && mono_ms() - t0 < 200);
+    /* it holds for one kernel call only: this one does not block, the next sleeps its full time */
+    ns = 5000000;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_NANOSLEEP, 0, &ns, 0);
+    sched_yield();
+    t0 = mono_ms();
+    usleep(30000);
+    CHECK(mono_ms() - t0 >= 29);
+    /* a sleep cut short; and a state that was not asked for is not timed out */
+    t0 = mono_ms();                             /* (before: reading the clock is a kernel call too) */
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_NANOSLEEP, 0, &ns, 0);
+    usleep(100000);
+    CHECK(mono_ms() - t0 < 60);
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, 0, &ns, 0);
+    t0 = mono_ms();
+    usleep(30000);
+    CHECK(mono_ms() - t0 >= 29);
+    /* the event may only be "unblock"; unknown states and clocks are refused */
+    SIGEV_UNBLOCK_INIT(&ev);
+    CHECK(TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, &ev, &ns, 0) == 0 &&
+          MsgReceive(chid, &pulse, sizeof(pulse), 0) == -ETIMEDOUT);
+    SIGEV_PULSE_INIT(&ev, coid, 10, 1, 1);
+    CHECK(TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, &ev, &ns, 0) == -EINVAL);
+    CHECK(TimerTimeout(CLOCK_MONOTONIC, 1, 0, &ns, 0) == -EINVAL && TimerTimeout(9, 0, 0, &ns, 0) == -EINVAL);
+    CHECK(TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, 0, KERNEL_ADDR, 0) == -EFAULT);
+
+    /* MsgSend to a server that answers too late; its late reply must not answer the next send */
+    tm_chid = ChannelCreate(0);
+    int scoid = ConnectAttach(0, 0, tm_chid, 0, 0);
+    pthread_create(&t, 0, slow_server, 0);
+    ns = 20000000;
+    t0 = mono_ms();
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, 0, &ns, 0);
+    CHECK(MsgSend(scoid, "a", 2, out, sizeof(out)) == -ETIMEDOUT && mono_ms() - t0 < 50);
+    strcpy(out, "");
+    CHECK(MsgSend(scoid, "b", 2, out, sizeof(out)) == 5 && !strcmp(out, "late") && mono_ms() - t0 >= 110);
+    pthread_join(t, 0);
+    /* nobody receives at all: the send times out in the send queue */
+    ns = 10000000;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, 0, &ns, 0);
+    CHECK(MsgSend(scoid, "c", 2, out, sizeof(out)) == -ETIMEDOUT);
+
+    /* joining a thread that takes longer */
+    sem_init(&tm_sem, 0, 0);
+    pthread_create(&t, 0, mutex_holder, (void *)60);
+    sem_wait(&tm_sem);
+    ns = 10000000;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_JOIN, 0, &ns, 0);
+    CHECK(ThreadJoin(t, 0) == -ETIMEDOUT);
+
+    /* a mutex someone else holds for 60 ms: not in 10, but in time for 500 */
+    struct timespec abs = in_ms(10);
+    CHECK(pthread_mutex_timedlock(&tm_mutex, &abs) == ETIMEDOUT);
+    abs = in_ms(500);
+    t0 = mono_ms();
+    CHECK(pthread_mutex_timedlock(&tm_mutex, &abs) == 0 && mono_ms() - t0 < 200);
+    CHECK(pthread_join(t, 0) == 0);
+    /* a condition nobody signals: back after the time, holding the mutex */
+    abs = in_ms(20);
+    t0 = mono_ms();
+    CHECK(pthread_cond_timedwait(&tm_cond, &tm_mutex, &abs) == ETIMEDOUT && mono_ms() - t0 >= 19);
+    CHECK((tm_mutex.__owner & ~_NTO_SYNC_WAITING) == (unsigned)pthread_self());
+    CHECK(pthread_mutex_unlock(&tm_mutex) == 0 && pthread_mutex_trylock(&tm_mutex) == 0);
+    pthread_mutex_unlock(&tm_mutex);
+    /* a condition that times out while another thread holds the mutex: it still returns holding it */
+    pthread_mutex_lock(&tm_mutex);
+    abs = in_ms(10);
+    pthread_create(&t, 0, mutex_holder, (void *)40);    /* takes the mutex as soon as the wait lets go of it */
+    t0 = mono_ms();
+    CHECK(pthread_cond_timedwait(&tm_cond, &tm_mutex, &abs) == ETIMEDOUT && mono_ms() - t0 >= 39);
+    CHECK((tm_mutex.__owner & ~_NTO_SYNC_WAITING) == (unsigned)pthread_self());
+    pthread_mutex_unlock(&tm_mutex);
+    pthread_join(t, 0);
+    sem_wait(&tm_sem);
+    /* a semaphore: empty, then with something in it */
+    abs = in_ms(10);
+    CHECK(sem_timedwait(&tm_sem, &abs) == ETIMEDOUT);
+    sem_post(&tm_sem);
+    abs = in_ms(10);
+    CHECK(sem_timedwait(&tm_sem, &abs) == 0);
+    usleep(20000);                              /* nothing of all that is left running */
+    CHECK(mono_ms() > 0);
+}
+
+/* ---- glob, termios, select on something that is not a socket ---- */
+
+static void t_devices(void)
+{
+    glob_t g;
+    CHECK(glob("/proc/boot/sh*", 0, 0, &g) == 0 && g.gl_pathc >= 1 && !strcmp(g.gl_pathv[0], "/proc/boot/sh") &&
+          g.gl_pathv[g.gl_pathc] == 0);
+    globfree(&g);
+    CHECK(glob("/proc/boot/?tes?", 0, 0, &g) == 0 && g.gl_pathc == 1 && !strcmp(g.gl_pathv[0], "/proc/boot/utest"));
+    globfree(&g);
+    CHECK(glob("/proc/boot/*", 0, 0, &g) == 0 && g.gl_pathc > 10);
+    int sorted = 1;
+    for (size_t i = 1; i < g.gl_pathc; i++)
+        sorted &= strcmp(g.gl_pathv[i - 1], g.gl_pathv[i]) < 0;
+    CHECK(sorted);
+    globfree(&g);
+    CHECK(glob("/proc/boot/no-such-*", 0, 0, &g) == GLOB_NOMATCH && g.gl_pathc == 0);
+    CHECK(glob("/no-such-dir-at-all-here/x*", 0, 0, &g) != 0);
+
+    struct termios t;
+    memset(&t, 0xff, sizeof(t));
+    cfmakeraw(&t);
+    cfsetispeed(&t, B9600);
+    cfsetospeed(&t, B115200);
+    CHECK(!(t.c_lflag & (ICANON | ECHO)) && (t.c_cflag & CSIZE) == CS8 && t.c_cc[VMIN] == 1 &&
+          cfgetispeed(&t) == 9600 && cfgetospeed(&t) == 115200);
+    int fd = open("/proc/boot/sh", O_RDONLY | O_NOCTTY);
+    CHECK(fd >= 0 && tcgetattr(fd, &t) == -1 && errno != 0);    /* a file has no terminal settings */
+    fd_set r;                                                   /* and cannot be waited for */
+    FD_ZERO(&r);
+    FD_SET(fd, &r);
+    struct timeval tv = { 0, 1000 };
+    CHECK(select(fd + 1, &r, 0, 0, &tv) == -1);
+    close(fd);
+}
+
 static void t_posix(void)
 {
     char buf[64], *save, *end;
@@ -581,6 +856,58 @@ static void t_posix(void)
     nap.tv_nsec = 2000000000L;
     CHECK(nanosleep(&nap, 0) == -1 && errno == EINVAL);
 
+    /* calendar time: known dates both ways, leap years, fields out of range, text */
+    {
+        struct tm tm, *g;
+        char text[64];
+        time_t t = 1798761599;                              /* 2026-12-31 23:59:59, a Thursday */
+        g = gmtime_r(&t, &tm);
+        CHECK(g == &tm && tm.tm_year == 126 && tm.tm_mon == 11 && tm.tm_mday == 31 && tm.tm_hour == 23 &&
+              tm.tm_min == 59 && tm.tm_sec == 59 && tm.tm_wday == 4 && tm.tm_yday == 364 && timegm(&tm) == t);
+        t = 951782400;                                      /* 2000-02-29: a leap day in a century year */
+        gmtime_r(&t, &tm);
+        CHECK(tm.tm_year == 100 && tm.tm_mon == 1 && tm.tm_mday == 29 && tm.tm_wday == 2 && tm.tm_yday == 59);
+        t = 0;
+        CHECK(gmtime(&t)->tm_year == 70 && gmtime(&t)->tm_wday == 4 && !strcmp(ctime(&t), "Thu Jan  1 00:00:00 1970\n"));
+        t = -1;                                             /* before 1970 */
+        gmtime_r(&t, &tm);
+        CHECK(tm.tm_year == 69 && tm.tm_mon == 11 && tm.tm_mday == 31 && tm.tm_hour == 23 && tm.tm_sec == 59 && tm.tm_wday == 3);
+        t = 4107542400;                                     /* 2100-03-01: 2100 is no leap year */
+        gmtime_r(&t, &tm);
+        CHECK(tm.tm_year == 200 && tm.tm_mon == 2 && tm.tm_mday == 1 && tm.tm_yday == 59);
+        memset(&tm, 0, sizeof(tm));                         /* month 14 of 2025, day 0, 25 hours: carried */
+        tm.tm_year = 125; tm.tm_mon = 13; tm.tm_mday = 0; tm.tm_hour = 25;
+        t = mktime(&tm);
+        CHECK(t == 1769907600 && tm.tm_year == 126 && tm.tm_mon == 1 && tm.tm_mday == 1 && tm.tm_hour == 1 && tm.tm_wday == 0);  /* 2026-02-01 01:00, a Sunday */
+        for (t = -86400L * 800; t < 86400L * 366 * 140; t += 86400L * 13 + 3601) {     /* there and back, 1967 to 2110 */
+            struct tm r;
+            gmtime_r(&t, &r);
+            if (timegm(&r) != t || r.tm_mday < 1 || r.tm_mday > 31 || r.tm_mon < 0 || r.tm_mon > 11)
+                break;
+        }
+        CHECK(t >= 86400L * 366 * 140);
+        t = 1798761599;
+        gmtime_r(&t, &tm);
+        CHECK(strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S %Z %a %b %j %y %e%%", &tm) == 42 &&
+              !strcmp(text, "2026-12-31 23:59:59 UTC Thu Dec 365 26 31%"));
+        CHECK(strftime(text, sizeof(text), "%F %T %s %u %I%p", &tm) == 37 && !strcmp(text, "2026-12-31 23:59:59 1798761599 4 11PM"));
+        CHECK(strftime(text, 8, "%Y-%m-%d", &tm) == 0 && strftime(text, 11, "%Y-%m-%d", &tm) == 10);
+        /* the clocks: real time does not run backwards against the other, and a process without I/O privilege cannot set it */
+        struct timespec r0, r1, m0, m1;
+        clock_gettime(CLOCK_REALTIME, &r0);
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        usleep(2000);
+        clock_gettime(CLOCK_REALTIME, &r1);
+        clock_gettime(CLOCK_MONOTONIC, &m1);
+        long dr = (long)((r1.tv_sec - r0.tv_sec) * 1000000 + (r1.tv_nsec - r0.tv_nsec) / 1000);
+        long dm = (long)((m1.tv_sec - m0.tv_sec) * 1000000 + (m1.tv_nsec - m0.tv_nsec) / 1000);
+        /* (not "at least 2 ms": under QEMU a sleep can measure shorter, as nettest's own check shows) */
+        CHECK(dr > 0 && dr < 500000 && dm > 0 && dr - dm < 20000 && dm - dr < 20000 && time(0) - r1.tv_sec <= 1);
+        r1.tv_nsec = 1000000000L;
+        CHECK(clock_settime(CLOCK_REALTIME, &r1) == -1 && errno == EINVAL &&
+              clock_settime(CLOCK_MONOTONIC, &r0) == -1 && errno == EINVAL);
+    }
+
     pthread_mutex_t m;
     CHECK(!pthread_mutex_init(&m, 0) && !pthread_mutex_lock(&m) && !pthread_mutex_unlock(&m) &&
           !pthread_mutex_destroy(&m) && pthread_equal(pthread_self(), pthread_self()));
@@ -600,6 +927,8 @@ int main(void)
     t_sync();
     t_malloc();
     t_posix();
+    t_timers();
+    t_devices();
     printf("utest: %d checks passed, %d failed\n", passed, failed);
     MsgSendPulse(note, 10, failed ? 3 : 2, passed);
     return failed;

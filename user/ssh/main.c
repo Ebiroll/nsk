@@ -18,6 +18,13 @@
  * and a reader thread that blocks in the network and passes on what was
  * typed.
  */
+#ifdef __USAGE
+%C - the remote shell over SSH, on TCP port 22 (started by init)
+
+%C
+Logins: the ed25519 keys in /sd/authorized_keys; without that file anyone.
+Host key: /sd/ssh/host_key.
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>

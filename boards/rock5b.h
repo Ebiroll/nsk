@@ -1,6 +1,6 @@
 /* Radxa ROCK 5B (Rockchip RK3588), booted by U-Boot with booti, at EL2,
  * with TF-A (BL31) providing PSCI. Addresses from the RK3588 TRM and
- * Linux's rk3588-base.dtsi. Not run on the board yet. */
+ * Linux's rk3588-base.dtsi. */
 #define BOARD_NAME        "radxa-rock5b"
 #define UART_DW_BASE      0xFEB50000UL  /* UART2, the debug header, 1.5 Mbit/s from U-Boot */
 #define SDMMC_BASE        0xFE2C0000UL  /* the SD card slot (dw_mmc): see user/fs/dwmmc.c */

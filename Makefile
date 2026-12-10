@@ -63,7 +63,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd
 USER_BINS   := $(patsubst %,$(O)/user/%,$(USER_PROGS))
 USER_LIB    := $(patsubst user/lib/%.c,$(O)/user/lib/%.o,$(wildcard user/lib/*.c))
 USER_CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \
@@ -78,7 +78,7 @@ LWIP        := third_party/lwip/src
 NET_SRCS    := $(wildcard user/net/*.c) $(wildcard $(LWIP)/core/*.c $(LWIP)/core/ipv4/*.c) \
                $(LWIP)/netif/ethernet.c
 NET_OBJS    := $(patsubst %.c,$(O)/net/%.o,$(NET_SRCS))
-NET_CFLAGS  := $(USER_CFLAGS) -Iuser/net -I$(LWIP)/include
+NET_CFLAGS  := $(USER_CFLAGS) -Iuser/net -Iuser/wifi -I$(LWIP)/include
 USER_BINS   += $(O)/user/io-net
 
 # devb-sdmmc: the SD card as a file server = our driver (user/fs) + FatFs
@@ -100,6 +100,18 @@ SSH_SRCS    := $(wildcard user/ssh/*.c) $(NACL)/tweetnacl.c
 SSH_OBJS    := $(patsubst %.c,$(O)/ssh/%.o,$(SSH_SRCS))
 SSH_CFLAGS  := $(USER_CFLAGS) -Iuser/ssh -I$(NACL)
 USER_BINS   += $(O)/user/sshd
+
+# i2c-rp1 and spi-rp1 (Pi 5): a hardware driver each, linked with the part
+# that has main() and the resource manager: QNX's i2c-master library, and
+# io-spi of QNX's SPI framework
+I2C_OBJS    := $(O)/user/i2c/master.o $(O)/user/i2c/rp1.o
+SPI_OBJS    := $(O)/user/spi/io-spi.o $(O)/user/spi/rp1.o
+USER_BINS   += $(O)/user/i2c-rp1 $(O)/user/spi-rp1
+
+# Wi-Fi (Pi 5): the CYW43455's driver (user/wifi), linked into io-net and
+# into wifi-test, which tries the chip on its own
+WL_OBJS     := $(O)/user/wifi/wl_sdio.o $(O)/user/wifi/sdhc.o $(O)/user/wifi/bwfm_chip.o
+USER_BINS   += $(O)/user/wifi-test
 
 # wsd: a WebSocket server (user/ws, a C port of MengRao/websocket)
 WS_OBJS     := $(O)/ws/ws.o $(O)/ws/wsd.o
@@ -157,11 +169,45 @@ IFS ?= $(O)/nsk.ifs
 # again when a program leaves it (LIBCTEST=1 turned off again).
 IFS_LIST := $(O)/ifs.list
 $(shell mkdir -p $(O); echo "$(USER_BINS)" | cmp -s - $(IFS_LIST) || echo "$(USER_BINS)" > $(IFS_LIST))
-$(O)/nsk.ifs: tools/mkifs.py $(shell find ifs) $(USER_BINS) $(IFS_LIST)
-	@rm -rf $(O)/ifsroot && cp -a ifs $(O)/ifsroot
-	@for f in $(USER_BINS); do \
-	    $(OBJCOPY) --strip-debug $$f $(O)/ifsroot/proc/boot/$$(basename $$f); done
+# Each program's "#ifdef __USAGE" text goes into a .usage section, for the
+# shell's "use" (tools/usage.py).
+# /etc/init.sh, the boot script, is the board's own: boards/<board>.init.sh.
+$(O)/nsk.ifs: tools/mkifs.py tools/usage.py $(shell find ifs) boards/$(BOARD).init.sh $(USER_BINS) $(IFS_LIST)
+	@rm -rf $(O)/ifsroot && cp -a ifs $(O)/ifsroot && mkdir -p $(O)/usage
+	@cp boards/$(BOARD).init.sh $(O)/ifsroot/etc/init.sh
+	@for f in $(USER_BINS); do n=$$(basename $$f); \
+	    if python3 tools/usage.py $$n $(O)/usage/$$n; then \
+	        $(OBJCOPY) --strip-debug --add-section .usage=$(O)/usage/$$n \
+	            --set-section-flags .usage=noload,readonly $$f $(O)/ifsroot/proc/boot/$$n; \
+	    else $(OBJCOPY) --strip-debug $$f $(O)/ifsroot/proc/boot/$$n; fi; done
 	@python3 tools/mkifs.py -n -o $@ $(O)/ifsroot
+
+$(O)/user/i2c/%.o: user/i2c/%.c $(USER_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  USER $<"
+	@$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(O)/user/spi/%.o: user/spi/%.c $(USER_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  USER $<"
+	@$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(O)/user/wifi/%.o: user/wifi/%.c $(USER_DEPS) $(wildcard user/wifi/*.h)
+	@mkdir -p $(dir $@)
+	@echo "  USER $<"
+	@$(CC) $(USER_CFLAGS) -Wno-unused-parameter -Wno-sign-compare -c $< -o $@
+
+$(O)/user/wifi-test: $(O)/user/wifi/wifi-test.o $(WL_OBJS) $(USER_LIB) user/user.ld
+	@echo "  USER wifi-test"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(O)/user/wifi/wifi-test.o $(WL_OBJS) $(USER_LIB)
+
+$(O)/user/i2c-rp1: $(I2C_OBJS) $(USER_LIB) user/user.ld
+	@echo "  USER i2c-rp1 (with i2c-master)"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(I2C_OBJS) $(USER_LIB)
+
+$(O)/user/spi-rp1: $(SPI_OBJS) $(USER_LIB) user/user.ld
+	@echo "  USER spi-rp1 (with io-spi)"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(SPI_OBJS) $(USER_LIB)
 
 $(O)/user/lib/%.o: user/lib/%.c $(USER_DEPS)
 	@mkdir -p $(O)/user/lib
@@ -218,10 +264,10 @@ $(O)/user/wsd: $(WS_OBJS) $(USER_LIB) user/user.ld
 	@echo "  USER wsd"
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(WS_OBJS) $(USER_LIB)
 
-$(O)/user/io-net: $(NET_OBJS) $(USER_LIB) user/user.ld
+$(O)/user/io-net: $(NET_OBJS) $(WL_OBJS) $(USER_LIB) user/user.ld
 	@mkdir -p $(O)/user
-	@echo "  USER io-net (with lwIP)"
-	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(NET_OBJS) $(USER_LIB)
+	@echo "  USER io-net (with lwIP and the Wi-Fi driver)"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(NET_OBJS) $(WL_OBJS) $(USER_LIB)
 
 # fpbench measures floating point and SIMD: the one program built to use them
 $(O)/user/fpbench: USER_CFLAGS := $(filter-out -mgeneral-regs-only -ffreestanding,$(USER_CFLAGS)) -ffreestanding

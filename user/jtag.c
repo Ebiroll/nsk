@@ -17,6 +17,13 @@
  * Raspberry Pi 4 / 5: the firmware sets the debug port up, from config.txt
  * (enable_jtag_gpio=1); it cannot be switched on later from here.
  */
+#ifdef __USAGE
+%C - the CPU debug port (SWD/JTAG) for an external debugger
+
+The shell's command: jtag [on|off]
+ROCK 5B: "jtag on" gives the SD slot's pins to SWD while no card is in.
+Raspberry Pi: set up by the firmware (enable_jtag_gpio=1 in config.txt).
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <sys/mman.h>

@@ -741,6 +741,12 @@ void *init_main(void *arg)
     nsk_run_on("/proc/boot/relay", 0, 0, 0, "/dev/ser1");
 #endif
 
+    /* What comes after this is said in scripts, run by a shell (argument 2):
+     * /etc/init.sh of the image (the Pi 5's USB, I2C and SPI drivers, the
+     * clock), then /sd/etc/init.sh of the card, if there is one: what this
+     * one board should do besides (a fixed address, Wi-Fi, tests ...). */
+    nsk_run_on("/proc/boot/sh", 2, 0, NSK_RUN_IO, "/dev/ser1");
+
     /* The shell is a process on the serial port. */
     int sh = nsk_run_on("/proc/boot/sh", 1, 0, NSK_RUN_IO, "/dev/ser1");     /* 1: the console, never exits */
     if (sh < 0)

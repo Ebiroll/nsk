@@ -161,6 +161,21 @@ static void phy_rgmii_delays(void)
         mdio(1, 0x1c, 0x8000 | 0x03 << 10 | (v & 0x03ff) | 0x0200);   /* TXC delay */
 }
 
+/* Do not offer Energy-Efficient Ethernet. This driver does no low-power
+ * idle signalling; with EEE negotiated the PHY puts the link to sleep by
+ * itself between frames, and against some link partners (a Realtek USB
+ * adapter) frames were then lost in both directions with no error counted
+ * anywhere, and the link dropped now and then. The EEE advertisement is
+ * register 7.0x3c, reached through registers 13 and 14 (clause 45 over
+ * clause 22); it takes effect at the autonegotiation that follows. */
+static void phy_no_eee(void)
+{
+    mdio(1, 13, 7);                             /* device 7, */
+    mdio(1, 14, 0x3c);                          /* register 0x3c, */
+    mdio(1, 13, 0x4000 | 7);                    /* its data: */
+    mdio(1, 14, 0);                             /* no EEE for 100BASE-TX or 1000BASE-T */
+}
+
 int gem_init(uint64_t reg_base, uint8_t mac[6])
 {
     uint64_t ring_phys;
@@ -204,6 +219,7 @@ int gem_init(uint64_t reg_base, uint8_t mac[6])
 
     phy_out_of_reset();
     phy_rgmii_delays();
+    phy_no_eee();
     mdio(1, 0, 0x1200);                         /* autonegotiate, restart */
 
     /* The address the MAC already has (QEMU and the firmware's network boot

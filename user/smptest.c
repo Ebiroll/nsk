@@ -1,4 +1,9 @@
 /* EL0 regressions for affinity, migration, and stopping a running process. */
+#ifdef __USAGE
+%C - SMP tests at EL0: affinity, migration, stopping a running process
+
+%C
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <nsk.h>

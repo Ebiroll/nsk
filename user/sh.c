@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <fbdraw.h>
 #include <nsk.h>
 #include <dirent.h>
 #include <pthread.h>
@@ -20,6 +21,12 @@
 #include <sys/stat.h>
 #include "nskinfo.h"
 #include "sockmsg.h"
+#include "usbdi.h"
+#include <hw/i2c.h>
+#include <rpi_i2c.h>
+#include <hw/io-spi.h>
+#include <wpa_ctrl.h>
+#include <time.h>
 
 static void cat(const char *path)
 {
@@ -536,6 +543,11 @@ static void free_cmd(void)
 static int launch(const char *path, long a0, long a1, int flags)
 {
     struct stat st;
+    char boot[64];
+    if (!strchr(path, '/') && strlen(path) < sizeof(boot) - 11) {   /* a bare name: a program of the image */
+        snprintf(boot, sizeof(boot), "/proc/boot/%s", path);
+        path = boot;
+    }
     if (!strncmp(path, "/proc/boot/", 11) || stat(path, &st) < 0 || !S_ISREG(st.st_mode))
         return nsk_run_on(path, a0, a1, flags, 0);
     if (st.st_size < 64 || st.st_size > (2 << 20))
@@ -553,6 +565,98 @@ static int launch(const char *path, long a0, long a1, int flags)
         close(fd);
     free(image);
     return pid;
+}
+
+/* use <program>: how to run a program, as QNX's use. The build stores the
+ * text of the program's "#ifdef __USAGE" block in an ELF section .usage of
+ * the program file (tools/usage.py); "%C" in it stands for the name. */
+static void use(const char *name)
+{
+    char path[96];
+    snprintf(path, sizeof(path), strchr(name, '/') ? "%s" : "/proc/boot/%s", name);
+    const char *base = strrchr(path, '/') + 1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("use: no program %s (ls /proc/boot lists them)\n", path);
+        return;
+    }
+    uint8_t eh[64];
+    char *text = 0;
+    if (read(fd, eh, 64) == 64 && !memcmp(eh, "\177ELF", 4) && eh[4] == 2) {
+        uint64_t shoff;
+        uint16_t shentsize, shnum, shstrndx;
+        memcpy(&shoff, eh + 0x28, 8);
+        memcpy(&shentsize, eh + 0x3a, 2);
+        memcpy(&shnum, eh + 0x3c, 2);
+        memcpy(&shstrndx, eh + 0x3e, 2);
+        size_t tlen = (size_t)shnum * shentsize;
+        uint8_t *sh = shnum && shentsize == 64 && tlen < 65536 ? malloc(tlen) : 0;
+        if (sh && lseek(fd, (off_t)shoff, SEEK_SET) >= 0 && read(fd, sh, tlen) == (ssize_t)tlen && shstrndx < shnum) {
+            uint64_t stroff, strsize;
+            memcpy(&stroff, sh + shstrndx * 64 + 0x18, 8);
+            memcpy(&strsize, sh + shstrndx * 64 + 0x20, 8);
+            char *names = strsize < 65536 ? malloc(strsize + 1) : 0;
+            if (names && lseek(fd, (off_t)stroff, SEEK_SET) >= 0 && read(fd, names, strsize) == (ssize_t)strsize) {
+                names[strsize] = 0;
+                for (unsigned i = 0; i < shnum && !text; i++) {
+                    uint32_t nm;
+                    uint64_t off, size;
+                    memcpy(&nm, sh + i * 64, 4);
+                    memcpy(&off, sh + i * 64 + 0x18, 8);
+                    memcpy(&size, sh + i * 64 + 0x20, 8);
+                    if (nm < strsize && !strcmp(names + nm, ".usage") && size < 16384 &&
+                        (text = malloc(size + 1)) != 0) {
+                        if (lseek(fd, (off_t)off, SEEK_SET) < 0 || read(fd, text, size) != (ssize_t)size) {
+                            free(text);
+                            text = 0;
+                        } else {
+                            text[size] = 0;
+                        }
+                    }
+                }
+            }
+            free(names);
+        }
+        free(sh);
+    }
+    close(fd);
+    if (!text) {
+        printf("use: no usage text in %s\n", path);
+        return;
+    }
+    for (char *p = text; *p; p++) {                 /* %C: the program's name */
+        if (p[0] == '%' && p[1] == 'C') {
+            fputs(base, stdout);
+            p++;
+        } else {
+            putchar(*p);
+        }
+    }
+    free(text);
+}
+
+/* the programs in the image, for help */
+static void programs(void)
+{
+    DIR *d = opendir("/proc/boot");
+    struct dirent *e;
+    int col = 2;
+    if (!d)
+        return;
+    fputs("  ", stdout);
+    while ((e = readdir(d)) != 0) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "README"))
+            continue;
+        int n = (int)strlen(e->d_name) + 1;
+        if (col + n > 78) {
+            fputs("\n  ", stdout);
+            col = 2;
+        }
+        printf("%s ", e->d_name);
+        col += n;
+    }
+    closedir(d);
+    putchar('\n');
 }
 
 /* slay <name or pid>: end a process. By name, every process of that name
@@ -583,6 +687,423 @@ static void slay(const char *arg)
     }
     if (!n)
         printf("slay: no process named '%s' (see ps)\n", arg);
+}
+
+/* usb: what the USB servers (io-usb, one per controller) have found, and
+ * the drivers for it. */
+static void usb(const char *arg)
+{
+    static const char *const speed[] = { "?", "full", "low", "high", "super" };
+    if (!strcmp(arg, "camera") || !strcmp(arg, "l515")) {
+        int pid = nsk_run_on("/proc/boot/devu-uvc", arg[0] == 'l', 0, 0, 0);
+        if (pid < 0)
+            printf("usb: cannot start devu-uvc (error %d)\n", -pid);
+        else
+            printf("usb: devu-uvc started, pid %d: %s; usb stop ends it\n", pid, arg[0] == 'l' ?
+                   "depth frames on TCP port 5150 (PC: tools/l515view.py)" :
+                   "pictures on TCP port 5151 (PC: tools/uvcview.py)");
+        return;
+    }
+    if (!strcmp(arg, "stop")) {
+        slay("devu-uvc");
+        return;
+    }
+    if (*arg) {
+        printf("usb: list the devices; usb camera | usb l515: start the video driver; usb stop: end it\n");
+        return;
+    }
+    int servers = 0;
+    for (int c = 0; c < USBD_CONTROLLERS; c++) {
+        int u = usbd_connect(c);
+        if (u < 0)
+            continue;
+        struct usb_device_info list[16];
+        int n = usbd_list(u, list, 16);
+        if (!servers++)
+            printf("ctrl dev port  id         class     speed  driver  product\n");
+        for (int i = 0; i < n; i++) {
+            char driver[12] = "-";
+            if (list[i].owner_pid)
+                snprintf(driver, sizeof(driver), "pid %d", list[i].owner_pid);
+            printf("%4d %3d %3d%s  %04x:%04x  %02x/%02x/%02x  %-5s  %-6s  %s\n", c, list[i].dev, list[i].port,
+                   list[i].depth ? "+" : " ", list[i].vendor, list[i].product, list[i].cls, list[i].sub,
+                   list[i].proto, speed[list[i].speed < 5 ? list[i].speed : 0], driver, list[i].name);
+        }
+        if (n <= 0)
+            printf("%4d   (nothing plugged in)\n", c);
+        usbd_disconnect(u);
+    }
+    if (!servers)
+        printf("usb: no USB server is running. Pi 5: init starts them; ROCK 5B, after U-Boot's \"usb start\":\n"
+               "     runio io-usb 0xfc400000 0\n");
+}
+
+/* i2c: the bus of /dev/i2c1 (Pi 5: header pins 3 and 5), through the calls
+ * a program would use: devctl() for the scan and the speed, smbus_ for the rest. */
+static void i2c(char *arg)
+{
+    unsigned bus = 1, v[40], n = 0;
+    char *word = strtok(arg, " "), *op = word;
+    if (word && !strcmp(word, "-b")) {
+        word = strtok(0, " ");
+        bus = word ? (unsigned)strtoul(word, 0, 0) : 1;
+        op = strtok(0, " ");
+    }
+    while ((word = strtok(0, " ")) && n < 40)
+        v[n++] = (unsigned)strtoul(word, 0, 0);
+    char path[24];
+    snprintf(path, sizeof(path), "/dev/i2c%u", bus);
+    int fd = open(path, O_RDWR), e;
+    if (fd < 0) {
+        printf("i2c: no %s: the driver is not running (Pi 5: runio i2c-rp1 0x1c00074000 1)\n", path);
+        return;
+    }
+    if (op && !strcmp(op, "scan")) {
+        int found = 0;
+        printf("     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f\n");
+        for (unsigned a = 0; a < 0x80; a++) {
+            struct { i2c_recv_t h; uint8_t byte; } m = { { { a, I2C_ADDRFMT_7BIT }, 1, 1 }, 0 };
+            if (!(a & 15))
+                printf("%02x: ", a);
+            if (a < 0x08 || a > 0x77)
+                printf("   ");                      /* reserved addresses */
+            else if ((e = devctl(fd, DCMD_I2C_RECV, &m, sizeof(m), 0)) == EOK)
+                printf("%02x ", a), found++;
+            else
+                printf(e == ENXIO ? "-- " : "?? ");  /* ??: not a plain "no answer": the bus itself */
+            if ((a & 15) == 15)
+                putchar('\n');
+        }
+        printf("%d device(s) answered on %s\n", found, path);
+    } else if (op && !strcmp(op, "read") && n >= 2) {
+        uint8_t buf[32];
+        unsigned count = n > 2 && v[2] >= 1 && v[2] <= 32 ? v[2] : 1;
+        if (smbus_read_block_data(bus, (uint8_t)v[0], (uint8_t)v[1], buf, (uint8_t)count) != I2C_SUCCESS) {
+            printf("i2c: device 0x%02x: %s\n", v[0], errno == ENXIO ? "no answer" : "bus error");
+        } else {
+            printf("0x%02x register 0x%02x:", v[0], v[1]);
+            for (unsigned i = 0; i < count; i++)
+                printf(" %02x", buf[i]);
+            putchar('\n');
+        }
+    } else if (op && !strcmp(op, "write") && n >= 3) {
+        uint8_t buf[40];
+        for (unsigned i = 2; i < n; i++)
+            buf[i - 2] = (uint8_t)v[i];
+        if (smbus_write_block_data(bus, (uint8_t)v[0], (uint8_t)v[1], buf, (uint8_t)(n - 2)) != I2C_SUCCESS)
+            printf("i2c: device 0x%02x: %s\n", v[0], errno == ENXIO ? "no answer" : "bus error");
+    } else if (op && !strcmp(op, "speed") && n == 1) {
+        uint32_t hz = v[0];
+        if (devctl(fd, DCMD_I2C_SET_BUS_SPEED, &hz, sizeof(hz), 0) != EOK)
+            printf("i2c: speed: 10000 to 400000 Hz\n");
+    } else {
+        printf("i2c [-b <bus>] scan | read <addr> <reg> [count] | write <addr> <reg> <byte>... | speed <Hz>\n"
+               "    numbers as in C: 0x54 or 84. The bus is /dev/i2c1 unless -b says another.\n");
+    }
+    smbus_cleanup(bus);
+    close(fd);
+}
+
+/* spi: the devices of /dev/io-spi/spi0, as a program would use them:
+ * open() and devctl() with the DCMD_SPI_ commands of <hw/io-spi.h>. */
+static int spi_dev_open(unsigned devno)
+{
+    char path[40];
+    snprintf(path, sizeof(path), "/dev/io-spi/spi0/dev%u", devno);
+    int fd = open(path, O_RDWR);
+    if (fd < 0)
+        printf("spi: no %s: not in spi.conf, or the driver is not running (Pi 5: runio spi-rp1 0x1c00050000)\n", path);
+    return fd;
+}
+
+static int spi_exchange(int fd, uint8_t *bytes, unsigned n)
+{
+    static struct { spi_xchng_t x; uint8_t data[1000]; } m;
+    if (n > sizeof(m.data))
+        return EINVAL;
+    m.x.nbytes = n;
+    m.x.zero = 0;
+    memcpy(m.data, bytes, n);
+    int e = devctl(fd, DCMD_SPI_DATA_XCHNG, &m, sizeof(m.x) + n, 0);
+    if (e == EOK)
+        memcpy(bytes, m.data, n);
+    return e;
+}
+
+/* wifi: the WPA supplicant in io-net (Pi 5), through its control interface
+ * <wpa_ctrl.h>, as wpa_cli does it: a word in capitals goes there as it is. */
+static int wpa(struct wpa_ctrl *c, char *reply, size_t size, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static int wpa(struct wpa_ctrl *c, char *reply, size_t size, const char *fmt, ...)
+{
+    char cmd[256];
+    size_t len = size - 1;
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof(cmd), fmt, ap);
+    va_end(ap);
+    if (wpa_ctrl_request(c, cmd, strlen(cmd), reply, &len, 0))
+        len = 0;
+    reply[len] = 0;
+    return len ? 0 : -1;
+}
+
+/* Waits for an unsolicited message that begins with one of two texts: 1 or 2; 0 after `ms` */
+static int wpa_wait(struct wpa_ctrl *c, const char *one, const char *two, int ms, char *msg, size_t size)
+{
+    for (int t = 0; t < ms; t += 50) {
+        while (wpa_ctrl_pending(c) > 0) {
+            size_t len = size - 1;
+            char *text = msg;
+            if (wpa_ctrl_recv(c, msg, &len))
+                return 0;
+            msg[len] = 0;
+            if (text[0] == '<' && strchr(text, '>'))
+                text = strchr(text, '>') + 1;
+            if (!strncmp(text, one, strlen(one)))
+                return 1;
+            if (two && !strncmp(text, two, strlen(two)))
+                return 2;
+        }
+        usleep(50000);
+    }
+    return 0;
+}
+
+/* The next word of a command line, which may be in quotes; 0 at the end */
+static char *word(char **p)
+{
+    char *s = *p, *w;
+    while (*s == ' ')
+        s++;
+    if (!*s)
+        return 0;
+    if (*s == '"') {
+        w = ++s;
+        while (*s && *s != '"')
+            s++;
+    } else {
+        w = s;
+        while (*s && *s != ' ')
+            s++;
+    }
+    if (*s)
+        *s++ = 0;
+    *p = s;
+    return w;
+}
+
+static void wifi(char *arg)
+{
+    static char reply[WPA_REPLY_MAX];
+    char msg[200];
+    struct wpa_ctrl *c = wpa_ctrl_open(0);
+
+    if (!c) {
+        printf("wifi: no Wi-Fi on this board (the supplicant is part of io-net on the Raspberry Pi 5)\n");
+        return;
+    }
+    while (*arg == ' ')
+        arg++;
+    if (!*arg || !strcmp(arg, "status")) {
+        if (!wpa(c, reply, sizeof(reply), "STATUS"))
+            fputs(reply, stdout);      /* not printf: an answer may be long */
+    } else if (!strcmp(arg, "scan")) {
+        wpa_ctrl_attach(c);
+        wpa(c, reply, sizeof(reply), "SCAN");
+        if (strncmp(reply, "OK", 2) && strncmp(reply, "FAIL-BUSY", 9)) {
+            printf("wifi: cannot scan: %s", reply);
+        } else {
+            wpa_wait(c, WPA_EVENT_SCAN_RESULTS, 0, 12000, msg, sizeof(msg));
+            if (!wpa(c, reply, sizeof(reply), "SCAN_RESULTS")) {
+                char *line = strchr(reply, '\n'), *next;
+                printf("bssid              freq  signal  flags                          ssid\n");
+                for (line = line ? line + 1 : 0; line && *line; line = next) {
+                    char *f[5];
+                    int n = 0;
+                    if ((next = strchr(line, '\n')))
+                        *next++ = 0;
+                    for (f[n++] = line; n < 5 && (line = strchr(line, '\t')); f[n++] = line)
+                        *line++ = 0;
+                    if (n == 5)
+                        printf("%s  %4s  %6s  %-29s  %s\n", f[0], f[1], f[2], f[3], f[4]);
+                }
+            }
+        }
+    } else if (!strncmp(arg, "join ", 5)) {
+        char *p = arg + 5, *ssid = word(&p), *psk = word(&p), *line;
+        int id = -1, r;
+        if (!ssid) {
+            printf("wifi join <ssid> [passphrase]\n");
+        } else {
+            /* a network of that name already in the list? */
+            wpa(c, reply, sizeof(reply), "LIST_NETWORKS");
+            for (line = strchr(reply, '\n'); line && line[1]; line = strchr(line + 1, '\n')) {
+                char *tab = strchr(line + 1, '\t');
+                if (tab && !strncmp(tab + 1, ssid, strlen(ssid)) && tab[1 + strlen(ssid)] == '\t')
+                    id = atoi(line + 1);
+            }
+            if (id < 0) {
+                wpa(c, reply, sizeof(reply), "ADD_NETWORK");
+                id = strncmp(reply, "FAIL", 4) ? atoi(reply) : -1;
+                if (id >= 0 && !psk)
+                    wpa(c, reply, sizeof(reply), "SET_NETWORK %d key_mgmt NONE", id);
+            }
+            if (id < 0) {
+                printf("wifi: the list of networks is full (wifi forget <id>)\n");
+            } else if (wpa(c, reply, sizeof(reply), "SET_NETWORK %d ssid \"%s\"", id, ssid) || strncmp(reply, "OK", 2)) {
+                printf("wifi: that name is not accepted\n");
+            } else if (psk && (wpa(c, reply, sizeof(reply), "SET_NETWORK %d psk \"%s\"", id, psk) || strncmp(reply, "OK", 2))) {
+                printf("wifi: that passphrase is not accepted: 8 to 63 characters\n");
+            } else {
+                wpa_ctrl_attach(c);
+                wpa(c, reply, sizeof(reply), "SELECT_NETWORK %d", id);
+                printf("wifi: joining %s ...\n", ssid);
+                r = wpa_wait(c, WPA_EVENT_CONNECTED, WPA_EVENT_TEMP_DISABLED, 30000, msg, sizeof(msg));
+                if (r == 1) {
+                    for (int t = 0; t < 100; t++) {             /* DHCP */
+                        wpa(c, reply, sizeof(reply), "STATUS");
+                        if (strstr(reply, "ip_address="))
+                            break;
+                        usleep(100000);
+                    }
+                    fputs(reply, stdout);
+                    if (!strstr(reply, "ip_address="))
+                        printf("wifi: connected, but no address from DHCP yet\n");
+                    printf("wifi: \"wifi save\" keeps this network for the next start\n");
+                } else if (r == 2) {
+                    printf("wifi: not joined: %s\n", strstr(msg, "reason=") ? strstr(msg, "reason=") + 7 : msg);
+                    wpa(c, reply, sizeof(reply), "DISCONNECT");
+                } else {
+                    printf("wifi: no such network in range, or no answer yet (wifi status)\n");
+                }
+            }
+        }
+    } else if (!strcmp(arg, "leave")) {
+        wpa(c, reply, sizeof(reply), "DISCONNECT");
+        fputs(reply, stdout);
+    } else if (!strcmp(arg, "list")) {
+        wpa(c, reply, sizeof(reply), "LIST_NETWORKS");
+        fputs(reply, stdout);
+    } else if (!strncmp(arg, "forget ", 7)) {
+        wpa(c, reply, sizeof(reply), "REMOVE_NETWORK %s", arg + 7);
+        fputs(reply, stdout);
+    } else if (!strcmp(arg, "save")) {
+        wpa(c, reply, sizeof(reply), "SAVE_CONFIG");
+        printf(strncmp(reply, "OK", 2) ? "wifi: could not write /sd/wpa_supplicant.conf\n" : "wifi: saved in /sd/wpa_supplicant.conf\n");
+    } else if (!strcmp(arg, "off")) {
+        wpa(c, reply, sizeof(reply), "TERMINATE");
+        fputs(reply, stdout);
+    } else if (!strcmp(arg, "on")) {
+        wpa(c, reply, sizeof(reply), "START");
+        fputs(reply, stdout);
+    } else if (!strncmp(arg, "watch", 5)) {                     /* the unsolicited messages, for some seconds */
+        int secs = atoi(arg + 5) ? atoi(arg + 5) : 30;
+        wpa_ctrl_attach(c);
+        for (int t = 0; t < secs * 20; t++) {
+            while (wpa_ctrl_pending(c) > 0) {
+                size_t len = sizeof(msg) - 1;
+                if (wpa_ctrl_recv(c, msg, &len))
+                    break;
+                msg[len] = 0;
+                printf("%s\n", msg);
+            }
+            usleep(50000);
+        }
+    } else if (arg[0] >= 'A' && arg[0] <= 'Z') {                /* a command of the control interface itself */
+        if (wpa(c, reply, sizeof(reply), "%s", arg))
+            printf("wifi: no answer\n");
+        else
+            fputs(reply, stdout);
+    } else {
+        printf("wifi [status]                  state, network, address\n"
+               "wifi scan                      the networks in range\n"
+               "wifi join <ssid> [passphrase]  join a network (WPA2 with a passphrase, or open); quotes around a name with spaces\n"
+               "wifi leave | list | forget <id>|all | save | off | on | watch [seconds]\n"
+               "wifi <COMMAND> ...             a command of the WPA control interface, as PING, STATUS, SCAN_RESULTS,\n"
+               "                               ADD_NETWORK, SET_NETWORK 0 ssid \"name\", SELECT_NETWORK 0, SAVE_CONFIG\n");
+    }
+    wpa_ctrl_close(c);
+}
+
+static void spi(char *arg)
+{
+    unsigned v[66], n = 0;
+    char *op = strtok(arg, " "), *word;
+    while ((word = strtok(0, " ")) && n < 66)
+        v[n++] = (unsigned)strtoul(word, 0, 0);
+    spi_devinfo_t info;
+    int fd, e;
+    if (op && !strcmp(op, "loopback")) {
+        /* the controller's output joined to its input inside: every byte must come back, and in the time its speed says */
+        static uint8_t out[1000], in[1000];
+        unsigned hz = n ? v[0] : 1000000;
+        if ((fd = spi_dev_open(0)) < 0)
+            return;
+        devctl(fd, DCMD_SPI_GET_DEVINFO, &info, sizeof(info), 0);
+        spi_cfg_t was = info.cfg, cfg = { 8 | SPI_MODE_BODER_MSB | SPI_MODE_NSK_LOOPBACK, hz };
+        if ((e = devctl(fd, DCMD_SPI_SET_CONFIG, &cfg, sizeof(cfg), 0)) != EOK) {
+            printf("spi: cannot set %u Hz (error %d)\n", hz, e);
+        } else {
+            devctl(fd, DCMD_SPI_GET_DEVINFO, &info, sizeof(info), 0);
+            for (unsigned i = 0; i < sizeof(out); i++)
+                in[i] = out[i] = (uint8_t)(i * 7 + 3);
+            uint64_t t = ClockTime();
+            e = spi_exchange(fd, in, sizeof(in));
+            unsigned us = (unsigned)((ClockTime() - t) / 1000), bad = 0;
+            for (unsigned i = 0; i < sizeof(out); i++)
+                bad += in[i] != out[i];
+            printf("spi: loopback, %u bytes at %u Hz: %s (%u wrong), %u us (the bits alone take %u us)\n",
+                   (unsigned)sizeof(out), info.current_clkrate, e == EOK && !bad ? "ok" : "FAILED", bad, us,
+                   (unsigned)(8000000ull * sizeof(out) / info.current_clkrate));
+            devctl(fd, DCMD_SPI_SET_CONFIG, &was, sizeof(was), 0);      /* as it was */
+        }
+        close(fd);
+    } else if (op && !strcmp(op, "speed") && n >= 2) {
+        spi_cfg_t cfg = { 8 | SPI_MODE_BODER_MSB | (n > 2 && (v[2] & 2) ? SPI_MODE_CPOL_1 : 0) |
+                          (n > 2 && (v[2] & 1) ? SPI_MODE_CPHA_1 : 0), v[1] };
+        if ((fd = spi_dev_open(v[0])) < 0)
+            return;
+        if (devctl(fd, DCMD_SPI_SET_CONFIG, &cfg, sizeof(cfg), 0) != EOK)
+            printf("spi: 3052 to 50000000 Hz, mode 0 to 3\n");
+        else if (devctl(fd, DCMD_SPI_GET_DEVINFO, &info, sizeof(info), 0) == EOK)
+            printf("spi: %s: %u Hz, mode %u\n", info.name, info.current_clkrate,
+                   (info.cfg.mode & SPI_MODE_CPOL_1 ? 2u : 0) | (info.cfg.mode & SPI_MODE_CPHA_1 ? 1u : 0));
+        close(fd);
+    } else if (op && !strcmp(op, "info")) {
+        spi_drvinfo_t drv;
+        for (unsigned d = 0; d < 2; d++) {
+            if ((fd = spi_dev_open(d)) < 0)
+                continue;
+            if (!d && devctl(fd, DCMD_SPI_GET_DRVINFO, &drv, sizeof(drv), 0) == EOK)
+                printf("driver: %s, version %u.%u.%u\n", drv.name, drv.version >> 16, drv.version >> 8 & 255, drv.version & 255);
+            if (devctl(fd, DCMD_SPI_GET_DEVINFO, &info, sizeof(info), 0) == EOK)
+                printf("/dev/io-spi/spi0/%s: devno %d, %u Hz, mode %u, %u bits\n", info.name, info.devno,
+                       info.current_clkrate, (info.cfg.mode & SPI_MODE_CPOL_1 ? 2u : 0) | (info.cfg.mode & SPI_MODE_CPHA_1 ? 1u : 0),
+                       info.cfg.mode & SPI_MODE_WORD_WIDTH_MASK);
+            close(fd);
+        }
+    } else if (op && op[0] >= '0' && op[0] <= '9' && n >= 1) {
+        uint8_t bytes[66];
+        for (unsigned i = 0; i < n; i++)
+            bytes[i] = (uint8_t)v[i];
+        if ((fd = spi_dev_open((unsigned)strtoul(op, 0, 0))) < 0)
+            return;
+        if ((e = spi_exchange(fd, bytes, n)) != EOK) {
+            printf("spi: failed (error %d)\n", e);
+        } else {
+            printf("in:");
+            for (unsigned i = 0; i < n; i++)
+                printf(" %02x", bytes[i]);
+            putchar('\n');
+        }
+        close(fd);
+    } else {
+        printf("spi info                           the devices of spi.conf and their settings\n"
+               "spi loopback [Hz]                  test the controller, no wires needed\n"
+               "spi <devno> <byte>...              send the bytes to dev0 (CE0) or dev1 (CE1), print what came back\n"
+               "spi speed <devno> <Hz> [mode 0-3]  numbers as in C: 0x9f or 159\n");
+    }
 }
 
 /* A command for the board server, e.g. "led green on" or "reboot". */
@@ -635,6 +1156,66 @@ static void temp(void)
 }
 
 /* ip: the network interfaces, as io-net sees them. */
+/* ip <interface> dhcp | <address>[/<bits>] [<gateway>], and ip dns <address>:
+ * how an interface gets its address. The interface is en or wl (a digit
+ * after it is ignored); it need not exist yet. */
+static void ip_set(char *arg)
+{
+    struct { struct _io_sock h; struct sock_ifconfig c; } m;
+    char *what = strchr(arg, ' '), *gw, *slash;
+    struct in_addr a;
+    int bits = 24;
+
+    memset(&m, 0, sizeof(m));
+    m.h.type = _IO_SOCK;
+    m.h.op = SOCK_OP_IFCONFIG;
+    m.h.len = sizeof(m.c);
+    if (!what || strlen(arg) < 2)
+        goto usage;
+    *what++ = 0;
+    while (*what == ' ')
+        what++;
+    memcpy(m.c.name, arg, strlen(arg) < 3 ? strlen(arg) : 3);
+    if (strcmp(arg, "dns") && strncmp(arg, "en", 2) && strncmp(arg, "wl", 2))
+        goto usage;
+    if ((gw = strchr(what, ' ')))
+        *gw++ = 0;
+    if (!strcmp(arg, "dns")) {
+        if (inet_pton(AF_INET, what, &a) != 1)
+            goto usage;
+        m.c.addr = a.s_addr;
+    } else if (strcmp(what, "dhcp")) {
+        if ((slash = strchr(what, '/'))) {
+            *slash++ = 0;
+            bits = atoi(slash);
+        }
+        if (inet_pton(AF_INET, what, &a) != 1 || bits < 1 || bits > 32)
+            goto usage;
+        m.c.fixed = 1;
+        m.c.addr = a.s_addr;
+        m.c.mask = htonl(0xffffffffu << (32 - bits));
+        if (gw) {
+            while (*gw == ' ')
+                gw++;
+            if (inet_pton(AF_INET, gw, &a) != 1)
+                goto usage;
+            m.c.gw = a.s_addr;
+        }
+    }
+    int fd = nsk_path_open("/dev/socket");
+    long r = fd < 0 ? fd : MsgSend(fd, &m, sizeof(m), 0, 0);
+    if (fd >= 0)
+        ConnectDetach(fd);
+    if (r < 0)
+        printf("ip: not done (%s)\n", strerror((int)-r));
+    return;
+usage:
+    printf("ip                                         the interfaces\n"
+           "ip en|wl dhcp                              address from DHCP (as from the start)\n"
+           "ip en|wl <address>[/<bits>] [<gateway>]    a fixed address; /24 if not said\n"
+           "ip dns <address>                           the name server (DHCP sets it too)\n");
+}
+
 static void ip_cmd(void)
 {
     int fd = nsk_path_open("/dev/socket");
@@ -689,9 +1270,11 @@ static void help(void)
         "  jtag [on|off]       the CPU debug port (SWD/JTAG): state, pins, how to switch it on",
         "  ls [dir]            list a directory, e.g. ls /proc/boot",
         "  cat <file>          print a file",
-        "  run <file> [a0 [a1]]  run a program, e.g. run /proc/boot/hello or run /sd/myprog",
+        "  run <file> [a0 [a1]]  run a program, e.g. run hello (from /proc/boot) or run /sd/myprog",
         "                      (runio: with I/O privilege, as a driver)",
-        "  debug <file> [port] run a program under a gdb server (port 2345): see its message",
+        "  use <program>       how to run a program of the image, e.g. use kitty",
+        "  debug <file> [a0 [a1]]  run a program stopped, under a gdb server on port 2345",
+        "                      (debugio: with I/O privilege; debug -p <port> ...: another port)",
         "  start board | sd    Pi 4: the board server (/dev/board), if it is not running; the SD card (/sd)",
         "  cp <from> <to>, mv <from> <to>, rm <file>, mkdir <dir>, sum <file>   (writing: /sd only)",
         "  recv <port> <file>  store what a TCP connection sends: nc <address> <port> < file",
@@ -707,18 +1290,170 @@ static void help(void)
         "  led <green|red> <on|off>   Pi 4; reboot [tryboot], shutdown   (boards with /dev/board)",
         "  clock <MHz>         Pi 4/5: the cores' frequency, e.g. 1500 or 600; cat /dev/board shows it",
         "  fan <0-255>|auto    Pi 5: the fan at a fixed speed (0 off, 255 full), or by temperature",
+        "  usb                 USB devices (from io-usb, the USB server) and which driver has each",
+        "  usb camera | l515 | stop   start the video driver for a UVC camera or the L515 lidar; end it",
+        "  fb [clear | test | text <x> <y> <text> | console full|off|<lines>]   the screen (start fbdraw)",
+        "  i2c scan | read <addr> <reg> [n] | write <addr> <reg> <byte>... | speed <Hz>   Pi 5: /dev/i2c1, pins 3 and 5",
+        "  spi info | loopback | <devno> <byte>... | speed <devno> <Hz> [mode]   Pi 5: /dev/io-spi/spi0/dev0, dev1",
+        "  wifi [status] | scan | join <ssid> [passphrase] | leave | list | save | off | on   Pi 5: Wi-Fi; wifi help for more",
         "  send <text>         MsgSend text to the echo server",
         "  bench               1000 message round trips",
         "  spin <prio> <ms>    busy thread (above prio 20 it starves this shell for a while)",
+        "  date [<yyyy-mm-dd> <hh:mm[:ss]>]   the real-time clock, UTC: show it, or set it",
+        "  source <file>       run the commands in a file; # begins a comment. At boot: /etc/init.sh, then /sd/etc/init.sh",
         "  uptime, help, exit",
+        "Programs in /proc/boot (run <name> [a0 [a1]]; use <name> says what they do):",
     };
     for (unsigned i = 0; i < sizeof(text) / sizeof(text[0]); i++)
         puts(text[i]);                              /* one printf holds 255 characters */
+    programs();
+}
+
+static int scripted;                /* a script is being run: what a board has not is no error */
+
+/* fb: the screen, through nsk_fbdraw as any program reaches it (fbdraw.h) */
+static void fb_command(char *arg)
+{
+    int w = 0, h = 0;
+    if (fb_init(0) || fb_size(&w, &h)) {
+        printf("fb: no screen server (nsk_fbdraw): start fbdraw\n");
+        return;
+    }
+    if (!*arg) {
+        printf("fb: screen %d x %d\n"
+               "fb clear | fb test | fb text <x> <y> <text> | fb console full | off | <lines at the bottom>\n", w, h);
+    } else if (!strcmp(arg, "clear")) {
+        clearScreen();
+    } else if (!strncmp(arg, "console ", 8)) {
+        const char *v = arg + 8;
+        fb_console(!strcmp(v, "full") ? -1 : !strcmp(v, "off") ? 0 : atoi(v));
+    } else if (!strncmp(arg, "text ", 5)) {
+        char *p = arg + 5;
+        long x = strtol(p, &p, 0), y = strtol(p, &p, 0);
+        while (*p == ' ')
+            p++;
+        drawStringScaled((int)x, (int)y, p, COLOR_YELLOW, 2);
+    } else if (!strcmp(arg, "test")) {          /* every kind of drawing, in the top half */
+        static unsigned char ramp[256 * 64];
+        for (int i = 0; i < 256 * 64; i++)
+            ramp[i] = (unsigned char)(i % 256);
+        fb_console(20);
+        for (int i = 0; i < 16; i++)
+            drawRect(40 + i * 60, 40, 40 + i * 60 + 50, 90, (t_color)i, 1);
+        drawRect(30, 30, 1010, 100, COLOR_WHITE, 0);
+        drawCircle(200, 260, 100, COLOR_RED, 1);
+        drawCircle(200, 260, 120, COLOR_YELLOW, 0);
+        drawLine(360, 140, 1000, 380, COLOR_LIGHT_GREEN);
+        drawLine(360, 380, 1000, 140, COLOR_CYAN);
+        drawGreyscaleAt(360, 420, ramp, 256, 64);
+        drawString(40, 420, "nsk_fbdraw: 8 x 8 text", COLOR_WHITE);
+        drawStringScaled(40, 450, "NSK", COLOR_ORANGE, 6);
+        printf("fb: test picture drawn; the console has the bottom 20 lines (fb console full)\n");
+    } else {
+        printf("usage: fb | fb clear | fb test | fb text <x> <y> <text> | fb console full|off|<lines>\n");
+    }
+    fb_close();
+}
+
+/* start usb | i2c | spi | wittypi: the Pi 5's drivers for what is in RP1 and
+ * on the header, with their register addresses. Where RP1 is, the board
+ * server knows (init found it). /etc/init.sh does this at boot. */
+static void start_rp1(const char *what)
+{
+    char buf[400], *p;
+    unsigned long rp1 = 0;
+    int fd = open("/dev/board", O_RDONLY), pid = 0;
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+
+    if (fd >= 0)
+        close(fd);
+    if (n > 0) {
+        buf[n] = 0;
+        if ((p = strstr(buf, ", rp1 ")))
+            rp1 = strtoul(p + 6, 0, 16);
+    }
+    if (!rp1) {
+        if (!scripted)
+            printf("start: no RP1 chip on this board (it is the Raspberry Pi 5's)\n");
+        return;
+    }
+    if (!strcmp(what, "usb")) {                 /* a server for each of RP1's two controllers */
+        if (usbd_connect(0) >= 0) {
+            printf("start: usb is running already\n");
+            return;
+        }
+        pid = nsk_run_io("/proc/boot/io-usb", (long)(rp1 + 0x200000), 0);
+        if (pid > 0)
+            pid = nsk_run_io("/proc/boot/io-usb", (long)(rp1 + 0x300000), 1);
+    } else if (!strcmp(what, "i2c")) {          /* header pins 3 and 5: /dev/i2c1 */
+        if ((fd = open("/dev/i2c1", O_RDWR)) >= 0) {
+            close(fd);
+            printf("start: i2c is running already\n");
+            return;
+        }
+        pid = nsk_run_io("/proc/boot/i2c-rp1", (long)(rp1 + 0x74000), 1);
+    } else if (!strcmp(what, "spi")) {          /* header pins 19, 21, 23, 24, 26: the devices of spi.conf */
+        if ((fd = open("/dev/io-spi/spi0/dev0", O_RDWR)) >= 0) {
+            close(fd);
+            printf("start: spi is running already\n");
+            return;
+        }
+        pid = nsk_run_io("/proc/boot/spi-rp1", (long)(rp1 + 0x50000), 0);
+    } else {                                    /* the time of day from a Witty Pi HAT, if one is there */
+        pid = nsk_run_io("/proc/boot/wittypi", 4, 0);
+    }
+    if (pid <= 0)
+        printf("start: %s failed (%d)\n", what, pid);
+    else if (!scripted)
+        printf("started %s\n", what);
+}
+
+static void run_line(char *line);
+
+/* A script: one command a line, as typed at the prompt. # begins a comment,
+ * at the start of a line or after a space, but not between quotes. */
+static int script(const char *path, int announce)
+{
+    FILE *f = fopen(path, "r");
+    char line[256];
+    int was = scripted;
+
+    if (!f)
+        return -1;
+    if (announce)
+        printf("sh: running %s\n", path);
+    scripted = 1;
+    while (fgets(line, sizeof(line), f)) {
+        int quoted = 0;
+        char *s = line;
+        for (char *p = line; *p; p++) {
+            if (*p == '"')
+                quoted = !quoted;
+            if ((*p == '#' && !quoted && (p == line || p[-1] == ' ' || p[-1] == '\t')) || *p == '\n' || *p == '\r') {
+                *p = 0;
+                break;
+            }
+        }
+        while (*s == ' ' || *s == '\t')
+            s++;
+        for (size_t n = strlen(s); n && (s[n - 1] == ' ' || s[n - 1] == '\t'); )
+            s[--n] = 0;
+        if (!*s || !strcmp(s, "exit"))
+            continue;
+        if (announce)
+            printf("%s: %s\n", path, s);
+        run_line(s);
+    }
+    fclose(f);
+    scripted = was;
+    return 0;
 }
 
 static void run_line(char *line)
 {
     while (*line == ' ') line++;
+    for (size_t n = strlen(line); n && (line[n - 1] == ' ' || line[n - 1] == '\t'); )
+        line[--n] = 0;                              /* "use kitty   " is "use kitty" */
     char *arg = strchr(line, ' ');
     if (arg) {
         *arg++ = 0;
@@ -740,18 +1475,60 @@ static void run_line(char *line)
         cat(arg);
     } else if (!strcmp(line, "temp")) {
         temp();
+    } else if (!strcmp(line, "date")) {
+        /* date: the real-time clock (UTC); date <yyyy-mm-dd> <hh:mm[:ss]> sets it */
+        struct timespec ts;
+        struct tm tm;
+        char text[40];
+        memset(&tm, 0, sizeof(tm));
+        if (*arg) {
+            int n = sscanf(arg, "%d-%d-%d %d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
+            if (n < 5 || tm.tm_year < 1970 || tm.tm_mon < 1 || tm.tm_mon > 12 || tm.tm_mday < 1 || tm.tm_mday > 31 ||
+                tm.tm_hour > 23 || tm.tm_min > 59 || tm.tm_sec > 59 || tm.tm_hour < 0 || tm.tm_min < 0 || tm.tm_sec < 0) {
+                printf("date [<yyyy-mm-dd> <hh:mm[:ss]>]   show the clock, or set it; UTC\n");
+                return;
+            }
+            tm.tm_year -= 1900;
+            tm.tm_mon--;
+            ts.tv_sec = timegm(&tm);
+            ts.tv_nsec = 0;
+            if (clock_settime(CLOCK_REALTIME, &ts)) {
+                printf("date: cannot set the clock: %s\n", strerror(errno));
+            } else {                            /* Pi 5: its own clock keeps the time for the next start */
+                int fd = open("/dev/board", O_WRONLY);
+                if (fd >= 0) {
+                    if (write(fd, "rtc set", 7) == 7)
+                        printf("date: also written to the board's clock\n");
+                    close(fd);
+                }
+            }
+        }
+        clock_gettime(CLOCK_REALTIME, &ts);
+        gmtime_r(&ts.tv_sec, &tm);
+        strftime(text, sizeof(text), "%a %Y-%m-%d %H:%M:%S UTC", &tm);
+        printf("%s%s\n", text, tm.tm_year < 100 ? "  (not set: counting from boot)" : "");
+    } else if ((!strcmp(line, "source") || !strcmp(line, ".")) && *arg) {
+        if (script(arg, 0))
+            printf("source: cannot read %s\n", arg);
     } else if (!strcmp(line, "uptime")) {
         uint64_t ns = ClockTime();
         printf("up %lu.%03lu s\n", ns / 1000000000UL, (ns / 1000000UL) % 1000);
-    } else if (!strcmp(line, "debug") && *arg) {
-        /* debug <file> [port]: start it stopped, and a gdb server for it */
+    } else if ((!strcmp(line, "debug") || !strcmp(line, "debugio")) && *arg) {
+        /* debug[io] [-p port] <file> [a0 [a1]]: start it stopped, as run or
+         * runio would, and a gdb server for it */
+        long port = 0, a0 = 0, a1 = 0;
+        if (!strncmp(arg, "-p ", 3)) {
+            port = strtol(arg + 3, &arg, 0);
+            while (*arg == ' ')
+                arg++;
+        }
         char *rest = strchr(arg, ' ');
-        long port = 0;
         if (rest) {
             *rest++ = 0;
-            port = strtol(rest, 0, 0);
+            a0 = strtol(rest, &rest, 0);
+            a1 = strtol(rest, 0, 0);
         }
-        int pid = launch(arg, 0, 0, NSK_RUN_STOPPED);
+        int pid = launch(arg, a0, a1, NSK_RUN_STOPPED | (line[5] ? NSK_RUN_IO : 0));
         if (pid < 0)
             printf("debug: %s: cannot start (%d)\n", arg, pid);
         else if (nsk_run("/proc/boot/pdebug", pid, port) < 0) {
@@ -762,6 +1539,36 @@ static void run_line(char *line)
         /* The Pi 4's optional servers, with their register addresses. Not
          * when one is running already: init starts them, and on the Pi 5
          * those addresses are RAM. */
+        if (!strcmp(arg, "fbdraw")) {           /* the screen: drawing for all programs, and the console text */
+            int pid;
+            if (fb_init(0) == 0) {
+                fb_close();
+                printf("start: fbdraw is running already\n");
+            } else if ((pid = nsk_run_io("/proc/boot/nsk_fbdraw", 0, 0)) <= 0) {
+                printf("start: fbdraw failed (%d)\n", pid);
+            }
+            return;
+        }
+        if (!strcmp(arg, "kbd") || !strcmp(arg, "kbd se")) {    /* a USB keyboard types on the console */
+            int pid = nsk_run("/proc/boot/devu-kbd", arg[3] != 0, scripted);
+            if (pid <= 0)
+                printf("start: kbd failed (%d)\n", pid);
+            return;
+        }
+        if (!strcmp(arg, "serusb")) {           /* USB serial devices (a GPS receiver): /dev/serusb1 */
+            int fd = open("/dev/serusb1", O_RDONLY), pid;
+            if (fd >= 0) {
+                close(fd);
+                printf("start: serusb is running already\n");
+            } else if ((pid = nsk_run("/proc/boot/devc-serusb", 1, scripted)) <= 0) {
+                printf("start: serusb failed (%d)\n", pid);
+            }
+            return;
+        }
+        if (!strcmp(arg, "usb") || !strcmp(arg, "i2c") || !strcmp(arg, "spi") || !strcmp(arg, "wittypi")) {
+            start_rp1(arg);
+            return;
+        }
         int fd = !strcmp(arg, "board") ? open("/dev/board", O_RDONLY) : !strcmp(arg, "sd") ? open("/sd", O_RDONLY) : -1;
         if (fd >= 0) {
             close(fd);
@@ -774,7 +1581,7 @@ static void run_line(char *line)
         if (pid > 0)
             printf("started pid %d\n", pid);
         else
-            printf(pid == -EINVAL ? "usage: start board | start sd | start tunnel\n" :
+            printf(pid == -EINVAL ? "usage: start usb | i2c | spi | wittypi | serusb | kbd [se] (Pi 5), start fbdraw, start board | sd | tunnel (Pi 4)\n" :
                    "start: failed (%d)\n", pid);
     } else if ((!strcmp(line, "run") || !strcmp(line, "runio")) && *arg) {
         /* run <file> [arg0 [arg1]]; runio gives the program I/O privilege */
@@ -791,13 +1598,20 @@ static void run_line(char *line)
         else
             printf("run: %s: %s (%d)\n", arg, pid == -ENOENT ? "not found" :
                    pid == -ENOEXEC ? "not an aarch64 ELF executable" : "failed", pid);
+    } else if (!strcmp(line, "fb")) {
+        fb_command(arg);
+    } else if (!strcmp(line, "use") && *arg) {
+        use(arg);
     } else if (!strcmp(line, "jtag")) {
         long op = !*arg ? 0 : !strcmp(arg, "on") ? 1 : !strcmp(arg, "off") ? 2 : -1;
         int pid = op < 0 ? -EINVAL : launch("/proc/boot/jtag", op, 0, NSK_RUN_IO);
         if (pid < 0)
             printf(op < 0 ? "usage: jtag [on|off]\n" : "jtag: cannot start (%d)\n", pid);
     } else if (!strcmp(line, "ip") || !strcmp(line, "ifconfig")) {
-        ip_cmd();
+        if (*arg)
+            ip_set(arg);
+        else
+            ip_cmd();
     } else if (!strcmp(line, "free")) {
         free_cmd();
     } else if (!strcmp(line, "dmesg")) {
@@ -835,6 +1649,14 @@ static void run_line(char *line)
             printf("rm: %s: failed (error %d)\n", arg, errno);
     } else if (!strcmp(line, "slay") && *arg) {
         slay(arg);
+    } else if (!strcmp(line, "usb")) {
+        usb(arg);
+    } else if (!strcmp(line, "i2c")) {
+        i2c(arg);
+    } else if (!strcmp(line, "spi")) {
+        spi(arg);
+    } else if (!strcmp(line, "wifi")) {
+        wifi(arg);
     } else if (!strcmp(line, "sync")) {
         sync();
     } else if (!strcmp(line, "reboot") || !strcmp(line, "shutdown")) {
@@ -902,6 +1724,24 @@ int main(void)
 {
     char line[256];
 
+    if (__nsk_arg[0] == 2) {
+        /* Started by init to run the boot scripts: the image's own, which is
+         * the board's (boards/<board>.init.sh) and starts what that board has
+         * by default, then the card's, for what this one board should do besides. The card's file server is started
+         * just before this: wait for it a little. */
+        pthread_setname_np(0, "init.sh");
+        script("/etc/init.sh", 0);
+        for (int i = 0; i < 50; i++) {
+            int fd = open("/sd", O_RDONLY);
+            if (fd >= 0) {
+                close(fd);
+                break;
+            }
+            usleep(100000);
+        }
+        script("/sd/etc/init.sh", 1);
+        return 0;
+    }
     pthread_setname_np(0, "sh");
     SchedSet(0, 0, SCHED_RR, 20);                   /* an interactive priority */
     cat("/etc/motd");

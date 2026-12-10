@@ -13,6 +13,9 @@
 #define _IO_SYNC        0x116       /* fsync(): same layout as _io_close */
 #define _IO_STAT        0x104       /* fstat(): replies with a struct _io_stat_reply */
 #define _IO_LSEEK       0x109       /* lseek(): struct _io_lseek; replies with the new offset (8 bytes) */
+#define _IO_NOTIFY      0x105       /* select(): struct _io_notify; replies with what is ready */
+#define _IO_DEVCTL      0x106       /* devctl(): struct _io_devctl, then the data */
+#define _IO_MSG         0x113       /* a manager's own messages: struct _io_msg, mgrid says whose */
 #define _IO_CONNECT_OPEN   0         /* _io_connect.subtype */
 #define _IO_CONNECT_UNLINK 3
 #define _IO_CONNECT_RENAME 4        /* a second path, the new name, follows the first */
@@ -84,3 +87,44 @@ struct _io_stat_reply {
     uint32_t    ino;
     uint64_t    size;
 };
+
+/* devctl(): a command for the device behind a descriptor, with data going
+ * in, out or both, as the command's number says (user/include/devctl.h).
+ * The data follows the header; the reply is a struct _io_devctl_reply and
+ * then the data coming back. As QNX's, in one part. */
+struct _io_devctl {
+    uint16_t    type;               /* _IO_DEVCTL */
+    uint16_t    combine_len;
+    int32_t     dcmd;
+    uint32_t    nbytes;             /* of data, each way */
+    int32_t     zero;
+};
+struct _io_devctl_reply {
+    uint32_t    zero;
+    int32_t     ret_val;            /* what devctl() stores in *dev_info_ptr */
+    uint32_t    nbytes;
+    int32_t     zero2;
+};
+#define IO_DEVCTL_MAX   4096        /* data bytes per devctl */
+
+struct _io_msg {
+    uint16_t    type;               /* _IO_MSG */
+    uint16_t    combine_len;
+    uint16_t    mgrid;              /* _IOMGR_SPI ... */
+    uint16_t    subtype;
+};
+#define _IOMGR_SPI      0x0c        /* user/include/hw/spi-master.h */
+
+/* select() on a device (not a socket: those go to io-net in one message).
+ * Much less than QNX's ionotify(): the server replies with the conditions
+ * of `flags` that hold, as its status; if none does it replies 0 at once
+ * (nowait), or holds the reply until one does. A time limit is the
+ * client's TimerTimeout(): the server then finds nobody to reply to. */
+struct _io_notify {
+    uint16_t    type;               /* _IO_NOTIFY */
+    uint16_t    combine_len;
+    uint32_t    flags;              /* _NOTIFY_COND_INPUT */
+    uint32_t    nowait;
+    uint32_t    zero;
+};
+#define _NOTIFY_COND_INPUT  0x10000000u     /* there is something to read */

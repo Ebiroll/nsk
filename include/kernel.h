@@ -8,12 +8,12 @@
 #include "sync.h"
 #include "smp.h"
 
-#define NSK_VERSION     "0.16"
+#define NSK_VERSION     "0.17"
 
 #define MAX_THREADS     96          /* an idle system on four cores uses 26 */
 #define MAX_CHANNELS    32
 #define MAX_CONNECTS    64
-#define MAX_NAMES       16
+#define MAX_NAMES       32
 #define NAME_LEN        32
 #define MAX_IRQS        512
 #define DEFAULT_STACK   (16 * 1024)
@@ -163,6 +163,17 @@ struct thread {
     struct thread  *rq_next, *rq_prev;  /* ready queue */
     struct thread  *wnext;              /* sleep list / channel queues */
     uint64_t        wake_tick;
+
+    /* TimerTimeout */
+    unsigned        tmo_flags;      /* states the next kernel call may time out in; 0: none asked */
+    uint64_t        tmo_deadline;   /* ns on the monotonic clock */
+    uint8_t         tmo_active;     /* blocked with the timeout running */
+    uint8_t         tmo_state;      /* the state it blocked in */
+    unsigned        tmo_mask;       /* the states asked for */
+    long            wake_status;    /* what a mutex wait returns when the mutex comes (0, or -ETIMEDOUT
+                                       for a condvar wait that timed out and now takes its mutex back) */
+    uint16_t        send_seq;       /* MsgSend: which send this is; part of the rcvid, so that a late
+                                       MsgReply to a send that timed out cannot answer the next one */
 
     /* MsgSend side */
     struct channel *chan;

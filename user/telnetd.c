@@ -21,6 +21,13 @@
  * The connection is closed when the last program has closed the terminal
  * (the shell exited); if the peer goes first, reads fail and the shell exits.
  */
+#ifdef __USAGE
+%C - the remote shell on TCP port 23 (started by init)
+
+%C
+Connect with telnet <board> or nc <board> 23. Turned off when
+/sd/authorized_keys exists: then use ssh.
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>

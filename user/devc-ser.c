@@ -19,12 +19,19 @@
  * The kernel keeps its own polled output on the same UART for kprintf,
  * like the debug callouts in QNX's startup.
  */
+#ifdef __USAGE
+%C - the serial port driver: serves /dev/ser1 (started by init)
+
+runio %C <register base> <irq>
+  irq with bit 16 set: a 16550 (DesignWare) UART instead of a PL011
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <sys/mman.h>
 #include <nsk.h>
 #include <nsk_tty.h>
+#include <termios.h>
 #include "neutrino.h"
 #include "iomsg.h"
 
@@ -92,6 +99,7 @@ static void rx_drain(void)
 static void tx_echo(void *ctx, const char *s, unsigned n)
 {
     (void)ctx;
+    nsk_log_add(s, n);                          /* what is typed is console output too: the screen shows the log */
     while (n--)
         tx(*s++);
 }
@@ -139,6 +147,7 @@ int main(void)
         struct _pulse    pulse;
         struct _io_write wr;
         struct _io_read  rd;
+        struct { struct _io_devctl dc; struct _chr_inject in; } inj;
         char             raw[sizeof(struct _io_write) + IO_WRITE_MAX];
     } msg;
 
@@ -173,6 +182,15 @@ int main(void)
                 reader = rcvid;                 /* answered from the pulse branch */
                 reader_want = msg.rd.nbytes;
             }
+        } else if (msg.type == _IO_DEVCTL && msg.inj.dc.dcmd == DCMD_CHR_INJECT) {
+            /* input from elsewhere than the line: a USB keyboard's driver */
+            unsigned n = msg.inj.in.n < sizeof(msg.inj.in.data) ? msg.inj.in.n : sizeof(msg.inj.in.data);
+            for (unsigned i = 0; i < n; i++)
+                tty_input(&tty, msg.inj.in.data[i]);
+            struct _io_devctl_reply rep = { 0, 0, 0, 0 };
+            MsgReply(rcvid, 0, &rep, sizeof(rep));
+            if (reader && answer_reader(reader, reader_want))
+                reader = 0;
         } else if (msg.type == _IO_CONNECT || msg.type == _IO_CLOSE) {
             MsgReply(rcvid, 0, 0, 0);           /* open() and close(): nothing to keep */
         } else {

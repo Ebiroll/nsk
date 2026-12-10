@@ -26,6 +26,15 @@
  * "o" to get a shell and "t<keys>"; the board sends "t<output>", and "x"
  * when the shell has ended.
  */
+#ifdef __USAGE
+%C - a WebRTC peer: video test pattern and a shell, for our viewer page
+
+%C [0 S]     wait for a viewer (MQTT signaling over TLS)
+%C 2 [S]     the same, and pairing for 10 minutes
+%C 1         self test
+S: 0 640x480 (default), 1 320x240, 2 1280x720, 3 no video
+See user/webrtc/README.md.
+#endif
 #include <errno.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>

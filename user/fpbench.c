@@ -15,6 +15,11 @@
  * is meant to build unchanged for QNX (qcc -o fpbench fpbench.c), to
  * compare the two on the same board; that build has not been tried. This file is compiled without -mgeneral-regs-only.
  */
+#ifdef __USAGE
+%C - what floating point and SIMD cost: round trips, first-use trap, NEON
+
+%C
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>

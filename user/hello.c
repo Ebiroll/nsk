@@ -1,6 +1,11 @@
 /* hello: the first NSK program. Runs at EL0 in its own address space and
  * reaches the kernel only through kernel calls; printf is a message to the
  * console server. */
+#ifdef __USAGE
+%C - the first NSK program: prints a greeting
+
+%C
+#endif
 #include <stdio.h>
 #include <unistd.h>
 #include <pthread.h>

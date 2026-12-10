@@ -1,5 +1,10 @@
 /* threads: several threads in one process. Each has its own stack, its
  * own __thread variables and its own errno; they share everything else. */
+#ifdef __USAGE
+%C - several threads in one process, each with its own stack, TLS and errno
+
+%C
+#endif
 #include <stdio.h>
 #include <errno.h>
 #include <pthread.h>

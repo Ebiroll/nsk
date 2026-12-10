@@ -6,6 +6,11 @@
  *          with a free interrupt number in its low 12 bits
  *   arg1 = connection for progress pulses
  */
+#ifdef __USAGE
+%C - what a privileged process may and may not do (run by init's tests)
+
+runio %C <kernel image address | free irq> <pulse connection>
+#endif
 #include <errno.h>
 #include <sys/mman.h>
 #include <nsk.h>

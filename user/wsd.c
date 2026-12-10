@@ -14,6 +14,12 @@
  * library against this server over loopback (handshake, text and binary
  * messages up to the size limit, ping, close codes).
  */
+#ifdef __USAGE
+%C - a WebSocket server on TCP port 1234: echo, ping, perf messages
+
+%C          serve; from a browser: new WebSocket("ws://<board>:1234/")
+%C 1        self test over loopback
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>

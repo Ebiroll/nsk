@@ -183,6 +183,7 @@ def main():
     sh.until(b"listening")
     t0 = time.time()
     with socket.create_connection((a.host, a.connect_port or a.data_port), timeout=10) as d:
+        d.settimeout(180)       # for all of sendall(): the card takes some 400 kB/s
         d.sendall(data)
     out = sh.until(b"nsk# ", 120)
     if want not in out:

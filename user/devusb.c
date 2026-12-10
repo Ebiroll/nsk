@@ -6,11 +6,26 @@
  *
  * Like the PCIe Ethernet, this relies on U-Boot: "usb start" has switched
  * the DWC3 to host mode and brought up its PHYs. The driver resets the xHCI
- * part, then runs it by polling (no interrupts).
+ * part and runs it from its interrupt (see events_wait); a controller whose
+ * interrupt it does not know, and the EHCI code, are polled.
  *
  *   runio /proc/boot/devusb [base]       base 0 = 0xfcd00000, the ROCK 5B's USB 3 host (xHCI)
  *   runio /proc/boot/devusb [base] 1     an EHCI controller (USB 2): base 0 = 0xfc800000
  *   runio /proc/boot/devusb [base] 2     xHCI, and take depth frames from a RealSense L515 found there
+ *   runio /proc/boot/devusb [base] 5     xHCI, and serve the pictures of a UVC camera that streams over
+ *                                        a bulk endpoint (YUY2 640 x 480, TCP port 5151: tools/uvcview.py)
+ *
+ * Raspberry Pi 5: the two xHCI controllers (DWC3, left in host mode by the
+ * firmware) are in RP1, behind PCIe, at RP1 + 0x200000 and RP1 + 0x300000,
+ * each with one USB 3 and one USB 2 Type-A port:
+ *
+ *   runio /proc/boot/devusb 0x1c00200000 [2|3]    (0x1f00200000 under QEMU)
+ *
+ * A base above 64 GB is taken to be in RP1: the driver then switches on the
+ * ports' power (VBUS_EN on GPIO42, over-current on GPIO43, as the QNX BSP's
+ * "gpio-rp1 set 42 a2 pn; gpio-rp1 set 43 a2 pu"), and gives the controller
+ * bus addresses: RAM as RP1 sees it, through the PCIe controller's inbound
+ * window (the firmware leaves it at 0, Linux would use 0x10_0000_0000).
  *
  * The board's USB 2 ports (and the hub behind its blue Type-A ports) are on the
  * EHCI controllers. Only high-speed devices: low and full speed ones would need
@@ -18,6 +33,18 @@
  *
  * Written from the xHCI 1.1 specification's register and TRB layouts.
  */
+#ifdef __USAGE
+%C - USB host driver (xHCI, EHCI): lists devices; RealSense L515 depth
+
+runio %C [base]          xHCI: list what is plugged in
+runio %C [base] 1        an EHCI controller (USB 2)
+runio %C [base] 2        xHCI: one L515 depth frame to /sd/l515.z16
+runio %C [base] 3        xHCI: L515 depth on TCP port 5150 (tools/l515view.py)
+runio %C [base] 4        EHCI: a UVC webcam on TCP port 5151 (tools/uvcview.py)
+runio %C [base] 5        xHCI: a UVC camera with a bulk stream, on TCP port 5151
+Bases: ROCK 5B xHCI 0xfc400000 (default 0xfcd00000), EHCI 0xfc800000;
+       Raspberry Pi 5 xHCI 0x1c00200000 and 0x1c00300000 (in RP1)
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -30,9 +57,19 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include "rp1.h"
 
 #define DEFAULT_BASE    0xfcd00000UL
 #define EHCI_BASE       0xfc800000UL
+
+/* Raspberry Pi 5: RP1 and the PCIe controller it hangs on */
+#define RP1_MIN         0x1000000000UL  /* a base above this is in RP1 */
+#define RP1_SIZE        0x400000UL      /* RP1's BAR1: its peripherals */
+#define RP1_IO_BANK2    0x0d8000        /* GPIO 34..53 */
+#define RP1_PADS_BANK2  0x0f8000
+#define PCIE2_BASE      0x1000120000UL
+#define RC_BAR2_CONFIG  0x4034          /* the inbound window for RAM: PCI base and size code */
+static uint64_t bus_offset;             /* added to every address the controller is given */
 
 /* ---- registers ---- */
 #define CAPLENGTH       0x00            /* u8 */
@@ -63,7 +100,11 @@
 #define  PS_PRC         (1u << 21)
 #define  PS_PLS(v)      (((v) >> 5) & 0xf)
 
+#define  CMD_INTE       (1u << 2)       /* interrupts from the interrupters */
+#define  STS_EINT       (1u << 3)       /* an interrupter has something: write 1 to clear */
 #define IR0             0x20            /* interrupter 0, from the runtime registers */
+#define  IMAN           0x00            /* bit 0: pending (write 1 to clear), bit 1: enable */
+#define  IMOD           0x04            /* least time between interrupts, in units of 250 ns */
 #define  ERSTSZ         0x08
 #define  ERSTBA         0x10
 #define  ERDP           0x18
@@ -107,6 +148,8 @@ struct dev {
     struct ring ring[32];               /* the other endpoints' transfer rings, by context index */
     volatile uint8_t *out;              /* device context (output) */
     uint64_t out_phys;
+    uint32_t eps;                       /* xHCI: endpoints configured, a bit per context index */
+    uint16_t int_mps[32];               /* an interrupt endpoint's packet size, by context index; 0: bulk */
     int addr;                           /* EHCI: the USB address */
     volatile uint32_t *qh;              /* EHCI: its endpoint 0 queue head */
     uint64_t qh_phys;
@@ -205,6 +248,147 @@ static int event_get(struct event *e)
     return 1;
 }
 
+/* ---- waiting for events: the interrupt, or polling ----
+ *
+ * With an interrupt (xhci_irq_setup), the driver sleeps in MsgReceive until
+ * the controller says that the event ring has something, and uses no
+ * processor while nothing happens; before, it read the ring in a loop and
+ * kept one core busy. The order is the usual one: clear "event interrupt"
+ * and the interrupter's "pending", let RP1 send its next message, and only
+ * then read the ring until it is empty. An event that arrives after the
+ * last look raises the interrupt again, so none is slept through. A ticker
+ * wakes the loop every 10 ms all the same: for the timeouts, and so that a
+ * lost interrupt costs a pause and not the stream.
+ *
+ * The interrupter is moderated (IMOD): at most one interrupt in 500 us, so
+ * a camera's thousands of payloads a second come a handful at a time. */
+#define PULSE_IRQ       1
+#define PULSE_TICK      2
+#ifdef IO_USB                           /* io-usb.c: this file with a server around it */
+static union srv_msg srv_msg;
+static struct _msg_info srv_info;
+static void server_defer(int rcvid);
+static void server_gone(int scoid);
+static void server_event(const struct event *e);
+struct dev;
+static void server_found(struct dev *d, const uint8_t *dd);
+#endif
+static int irq_chid = -1, irq_coid, irq_num, irq_id, irq_rp1_line = -1;
+static unsigned long irq_count, tick_wakes;
+
+static void *irq_ticker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        usleep(10000);
+        MsgSendPulse(irq_coid, 10, PULSE_TICK, 0);
+    }
+    return 0;
+}
+
+/* Sleep until the controller may have events (or 10 ms have gone). Without
+ * an interrupt: returns at once after a short sleep if `nap`, else at once. */
+static void events_wait(int nap)
+{
+    if (irq_chid < 0) {
+        if (nap)
+            usleep(100);
+        return;
+    }
+#ifdef IO_USB
+    /* The server's one channel carries its clients' messages too. One that
+     * arrives while a transfer is being waited for is put aside
+     * (server_defer) and answered when the server is back in its loop. */
+    int rcvid = MsgReceive(irq_chid, &srv_msg, sizeof(srv_msg), &srv_info);
+    if (rcvid != 0) {
+        if (rcvid > 0)
+            server_defer(rcvid);
+        return;
+    }
+    struct _pulse p = srv_msg.pulse;
+    if (p.code == _PULSE_CODE_DISCONNECT) {
+        server_gone(p.value.sival_int);
+        return;
+    }
+#else
+    struct _pulse p;
+    if (MsgReceive(irq_chid, &p, sizeof(p), 0) != 0)
+        return;
+#endif
+    if (p.code == PULSE_IRQ) {
+        irq_count++;
+        wr32(op, USBSTS, STS_EINT);
+        wr32(rt, IR0 + IMAN, rd32(rt, IR0 + IMAN) | 3);         /* pending off, still enabled */
+        /* "Event handler busy" was set with the interrupt, and only a write
+         * of the dequeue pointer clears it. event_get() does that for each
+         * event, but the ring may be empty already (a wake-up by the ticker
+         * read it): then nothing would clear it, and no interrupt would
+         * come again until the ticker's next round. */
+        wr64(rt, IR0 + ERDP, ev_ring.phys + ev_deq * sizeof(struct trb) | 8);
+        if (irq_rp1_line >= 0)
+            rp1_irq_ack((unsigned)irq_rp1_line);                /* RP1 may report the line again */
+        InterruptUnmask(irq_num, irq_id);
+    } else {
+        tick_wakes++;
+    }
+}
+
+/* The channel that events_wait sleeps on, and its ticker. */
+static int events_channel(void)
+{
+    int chid = ChannelCreate(0);
+    pthread_t t;
+    irq_coid = ConnectAttach(0, 0, chid, 0, 0);
+    if (chid < 0 || irq_coid < 0 || pthread_create(&t, 0, irq_ticker, 0))
+        return -1;
+    return chid;
+}
+
+/* Turn the controller's interrupt on. irq: the GIC interrupt number, or 0
+ * with rp1_line >= 0 for a controller in RP1 (MSI-X: an edge). On failure
+ * the driver polls as before. Called when the controller runs. */
+static void xhci_irq_setup(int irq, int rp1_line)
+{
+    unsigned flags = 0;
+    if (rp1_line >= 0) {
+        irq = rp1_irq_enable((unsigned)rp1_line);
+        flags = NSK_INTR_FLAGS_EDGE;
+        if (irq < 0) {
+            printf("devusb: no RP1 interrupt (step %d): polling\n", -irq);
+            return;
+        }
+    }
+    if (irq <= 0)
+        return;
+    int chid = irq_chid >= 0 ? irq_chid : events_channel();     /* the server has made it already */
+    struct sigevent ev;
+    if (chid < 0)
+        return;
+    SIGEV_PULSE_INIT(&ev, irq_coid, 21, PULSE_IRQ, 0);
+    irq_id = InterruptAttachEvent(irq, &ev, flags);
+    if (irq_id < 0) {
+        printf("devusb: cannot attach interrupt %d (%d): polling\n", irq, irq_id);
+        return;
+    }
+    irq_num = irq;
+    irq_rp1_line = rp1_line;
+    irq_chid = chid;
+    wr32(rt, IR0 + IMOD, 2000);                                 /* 500 us between interrupts */
+    wr32(rt, IR0 + IMAN, 3);                                    /* enabled, nothing pending */
+    wr32(op, USBCMD, rd32(op, USBCMD) | CMD_INTE);
+    printf("devusb: interrupt %d%s\n", irq, rp1_line >= 0 ? " (RP1, MSI-X)" : "");
+}
+
+/* Before the controller is stopped at the end: no more interrupts from it. */
+static void xhci_irq_off(void)
+{
+    if (irq_chid < 0)
+        return;
+    wr32(op, USBCMD, rd32(op, USBCMD) & ~CMD_INTE);
+    wr32(rt, IR0 + IMAN, 1);
+    printf("devusb: %lu interrupts, %lu wake-ups by the ticker\n", irq_count, tick_wakes);
+}
+
 /* wait for the event of a given type (command completion or transfer)
  * for the TRB at `trb_phys`; other events are dropped. Returns the
  * completion code, or -1 on a timeout. */
@@ -212,7 +396,8 @@ static struct event last_event;         /* the one wait_event returned for */
 
 static int wait_event(unsigned type, uint64_t trb_phys, int ms, int *slot_out)
 {
-    for (int i = 0; i < ms * 10; i++) {
+    uint64_t end = ClockTime() + (uint64_t)ms * 1000000ull;
+    for (;;) {
         struct event e;
         while (event_get(&e)) {
             unsigned t = (e.control >> 10) & 0x3f;
@@ -227,10 +412,14 @@ static int wait_event(unsigned type, uint64_t trb_phys, int ms, int *slot_out)
                     *slot_out = (int)(e.control >> 24);
                 return (int)(e.status >> 24);
             }
+#ifdef IO_USB
+            server_event(&e);                   /* not ours: a stream's, perhaps */
+#endif
         }
-        usleep(100);
+        if (ClockTime() >= end)
+            return -1;
+        events_wait(1);
     }
-    return -1;
 }
 
 static int command(uint64_t param, uint32_t status, uint32_t control, int *slot_out)
@@ -387,13 +576,15 @@ static const char *speed_name(int s)
 }
 
 static void enumerate(int speed, uint32_t route, int root_port, int parent_slot, int parent_port, int depth);
-static void dump_config(struct dev *d, int speed);
+__attribute__((unused)) static void dump_config(struct dev *d, int speed);
 static void l515_capture(struct dev *d);
 static void ep_restart(struct dev *d, unsigned dci, struct ring *r);
 static int capture;                     /* arg1 == 2: take frames from an L515; 3: and serve them */
 static int stream;                      /* arg1 == 3: frames to a TCP client, until stopped */
 static int webcam;                      /* arg1 == 4: EHCI, and serve a UVC camera's pictures */
 static void uvc_iso_capture(struct dev *d);
+static void uvc_bulk_capture(struct dev *d);
+static int bulkcam;                     /* arg1 == 5: xHCI, and serve a UVC camera that streams over bulk */
 
 static void walk_hub(struct dev *hub, int depth)
 {
@@ -479,14 +670,22 @@ static void enumerate(int speed, uint32_t route, int root_port, int parent_slot,
     print_string(d, dd[15], "product");
     print_string(d, dd[16], "serial");
     printf("\n");
+#ifdef IO_USB
+    server_found(d, dd);
+    if (dd[4] == 9)
+        walk_hub(d, depth);
+#else
     if (dd[4] == 9)
         walk_hub(d, depth);
     else
         dump_config(d, speed);
+#endif
     if (capture && (dd[8] | dd[9] << 8) == 0x8086 && (dd[10] | dd[11] << 8) == 0x0b64)
         l515_capture(d);
     if (webcam)
         uvc_iso_capture(d);
+    if (bulkcam && dd[4] == 0xef && dd[5] == 2)                 /* a composite device: is it a camera? */
+        uvc_bulk_capture(d);
 }
 
 /* ---- the configuration descriptor, in words ---- */
@@ -651,27 +850,64 @@ static void dump_config(struct dev *d, int speed)
 
 /* ---- bulk endpoints, and depth frames from a RealSense L515 ---- */
 
-/* Add a bulk endpoint to the device's configuration in the controller. */
+/* Add a bulk endpoint to the device's configuration in the controller, or
+ * an interrupt endpoint: then `interval` is its bInterval (not 0). */
+static int add_endpoint(struct dev *d, unsigned address, unsigned mps, unsigned burst, unsigned interval);
 static int add_bulk(struct dev *d, unsigned address, unsigned mps, unsigned burst)
 {
+    return add_endpoint(d, address, mps, burst, 0);
+}
+
+static int add_endpoint(struct dev *d, unsigned address, unsigned mps, unsigned burst, unsigned interval)
+{
     unsigned dci = 2 * (address & 15) + (address >> 7);
-    if (ring_init(&d->ring[dci]))
+    struct ring *r = &d->ring[dci];
+    if (r->trb) {                               /* opened before: the same ring, from its start */
+        memset((void *)r->trb, 0, (NTRB - 1) * sizeof(struct trb));
+        r->enq = 0;
+        r->cycle = 1;
+        r->trb[NTRB - 1].control = TRB_LINK << 10 | 1u << 1 | 0;
+    } else if (ring_init(r))
         return -ENOMEM;
-    uint64_t in_phys;
-    volatile uint8_t *in = dma(csz * 33, 64, &in_phys);
+    static uint64_t in_phys;
+    static volatile uint8_t *in;
+    if (!in)
+        in = dma(64 * 33, 64, &in_phys);
     if (!in)
         return -ENOMEM;
+    memset((void *)in, 0, 64 * 33);
     static unsigned entries = 1;
     if (dci > entries)
         entries = dci;
+    /* An endpoint that is configured already is dropped and added in one
+     * command: that also sets the controller's data toggle (or sequence
+     * number) back, as CLEAR_FEATURE(halt) did in the device. */
+    if (d->eps & (1u << dci))
+        ctx(in, 0)[0] = 1u << dci;
+    d->eps |= 1u << dci;
     ctx(in, 0)[1] = 1u | 1u << dci;                            /* the slot, and this endpoint */
     slot_context(ctx(in, 1), d, entries);
     volatile uint32_t *c = ctx(in, 1 + dci);
-    c[1] = 3u << 1 | ((address & 0x80) ? 6u : 2u) << 3 | (burst - 1) << 8 | mps << 16;
+    d->int_mps[dci] = interval ? (uint16_t)mps : 0;
+    if (interval) {
+        /* The controller counts the interval as a power of two of 125 us:
+         * high and super speed devices give that exponent (plus one), full
+         * and low speed ones a number of milliseconds. */
+        unsigned exp = interval - 1;
+        if (d->speed == 1 || d->speed == 2)
+            for (exp = 3; exp < 10 && (1u << (exp - 2)) <= interval; exp++)
+                ;
+        if (exp > 15)
+            exp = 15;
+        c[0] = exp << 16;
+        c[1] = 3u << 1 | ((address & 0x80) ? 7u : 3u) << 3 | mps << 16;
+    } else {
+        c[1] = 3u << 1 | ((address & 0x80) ? 6u : 2u) << 3 | (burst - 1) << 8 | mps << 16;
+    }
     uint64_t deq = d->ring[dci].phys | 1;
     c[2] = (uint32_t)deq;
     c[3] = (uint32_t)(deq >> 32);
-    c[4] = 16 * 1024;                                          /* average TRB length: a guess */
+    c[4] = interval ? mps << 16 | mps : 16 * 1024;             /* most in an interval; average TRB length (bulk: a guess) */
     int code = command(in_phys, 0, TRB_CONFIGURE << 10 | (uint32_t)d->slot << 24, 0);
     if (code != 1) {
         printf("devusb: configure endpoint %02x failed (code %d)\n", address, code);
@@ -895,6 +1131,18 @@ static void l515_capture(struct dev *d)
         if (n > 0)
             hex("l515: answer:", buf, n < 48 ? (unsigned)n : 48);
     }
+    /* One plain transfer on the depth endpoint into uncached memory, as the
+     * command channel's: tells "the camera does not send" from "the ring of
+     * cached buffers is not serviced". */
+    {
+        volatile uint32_t *c5 = ctx(d->out, 5);
+        printf("l515: endpoint 82 context %08x %08x %08x %08x %08x\n", c5[0], c5[1], c5[2], c5[3], c5[4]);
+        int sh = 0;
+        long n = bulk(d, L515_EP, buf_phys, CHUNK, 2000, &sh);
+        printf("l515: one transfer on 82: %ld (short %d, endpoint state %u)\n", n, sh, (unsigned)(c5[0] & 7));
+        if (n > 0)
+            hex("l515: it starts:", buf, 32);
+    }
     /* The stream is a row of payloads: a header (its length, flags: bit 0
      * toggles with every frame, bit 1 marks the frame's end), then data. A
      * payload ends with a short packet or at `payload` bytes.
@@ -911,6 +1159,7 @@ static void l515_capture(struct dev *d)
     }
     memset(sb, 0, (NBUF + 1) * CHUNK);
     nsk_dma_sync(sb, (NBUF + 1) * CHUNK);
+    sb_phys += bus_offset;
     size_t skip = (CHUNK - (sb_phys & (CHUNK - 1))) & (CHUNK - 1);  /* each buffer inside one 32 KiB block */
     sb += skip;
     sb_phys += skip;
@@ -935,17 +1184,32 @@ static void l515_capture(struct dev *d)
     }
     static uint8_t header[256];
     unsigned sizes[12];
+    static unsigned ev_seen[64], ep_seen[32], ev_other;
+    printf("l515: stream buffers at bus %lx, ring at %lx, endpoint 82 state %u\n", (unsigned long)sb_phys,
+           (unsigned long)sr->phys, (unsigned)(ctx(d->out, 5)[0] & 7));
     while (stream || (!saved && frames < 12 && ClockTime() - start < 6000000000ull)) {
         struct event e;
         if (!event_get(&e)) {
-            if (stream && (++idle & 0xfffff) == 0 && ClockTime() - last_frame > 5000000000ull) {
-                printf("l515: no frame for 5 s, giving up\n");
+            events_wait(0);
+            if (stream && ((++idle & 0xfffff) == 0 || irq_chid >= 0) && ClockTime() - last_frame > 5000000000ull) {
+                printf("l515: no frame for 5 s, giving up (endpoint 82 state %u, dequeue %08x%08x, "
+                       "buffers at bus %lx, USBSTS %08x, PORTSC %08x)\n",
+                       (unsigned)(ctx(d->out, 5)[0] & 7), (unsigned)ctx(d->out, 5)[3],
+                       (unsigned)(ctx(d->out, 5)[2] & ~15u), (unsigned long)sb_phys,
+                       rd32(op, USBSTS), rd32(op, PORTSC(d->root_port - 1)));
                 break;
             }
             continue;
         }
-        if (((e.control >> 10) & 0x3f) != TRB_EV_TRANSFER || ((e.control >> 16) & 0x1f) != 5)
+        ev_seen[(e.control >> 10) & 0x3f]++;
+        if (((e.control >> 10) & 0x3f) == TRB_EV_TRANSFER)
+            ep_seen[(e.control >> 16) & 0x1f]++;
+        if (((e.control >> 10) & 0x3f) != TRB_EV_TRANSFER || ((e.control >> 16) & 0x1f) != 5) {
+            if (ev_other++ < 8)
+                printf("l515: other event: type %u endpoint %u code %u param %lx\n", (e.control >> 10) & 0x3f,
+                       (e.control >> 16) & 0x1f, e.status >> 24, (unsigned long)e.param);
             continue;
+        }
         unsigned cc = e.status >> 24;
         unsigned at = (unsigned)((e.param - sr->phys) / sizeof(struct trb));
         if (at >= NTRB || (cc != 1 && cc != 13)) {
@@ -1006,6 +1270,15 @@ static void l515_capture(struct dev *d)
         wr32(dbell, d->slot * 4, 5);
     }
     unsigned long ms = (unsigned long)((ClockTime() - start) / 1000000);
+    printf("l515: events by type:");
+    for (int i = 0; i < 64; i++)
+        if (ev_seen[i])
+            printf(" %d:%u", i, ev_seen[i]);
+    printf("; transfer events by endpoint:");
+    for (int i = 0; i < 32; i++)
+        if (ep_seen[i])
+            printf(" %d:%u", i, ep_seen[i]);
+    printf("; endpoint 82 state %u, USBSTS %08x\n", (unsigned)(ctx(d->out, 5)[0] & 7), rd32(op, USBSTS));
     printf("l515: frame sizes:");
     for (unsigned i = 0; i < frames && i < 12; i++)
         printf(" %u", sizes[i]);
@@ -1581,7 +1854,10 @@ static void xhci_ports(void)
             /* USB 3: the link trains by itself. If it is not enabled and in U0
              * (an "inactive" link after an error is the usual case), only a
              * warm reset brings it back. */
-            for (int tries = 0; tries < 3 && (!(v & PS_PED) || PS_PLS(v) != 0); tries++) {
+            /* Always once: a device left running by an earlier run (its
+             * power stays on across a reboot on the Pi 5, where no boot
+             * loader resets the ports) starts from its reset state. */
+            for (int tries = 0; tries < 3 && (tries == 0 || !(v & PS_PED) || PS_PLS(v) != 0); tries++) {
                 printf("devusb: port %u: warm reset (link state %u)\n", i + 1, PS_PLS(v));
                 wr32(op, PORTSC(i), (v & PS_KEEP) | PS_WPR | (v & PS_CHANGES));
                 for (int k = 0; k < 200; k++) {
@@ -1610,15 +1886,231 @@ static void xhci_ports(void)
     }
 }
 
+/* ---- a UVC camera that streams over a bulk endpoint (xHCI) ---- */
+
+/* Many USB 2 cameras (here an Arducam, 0c40:0454) offer their pictures on a
+ * bulk endpoint, as the L515 does, and not on an isochronous one. Then the
+ * xHCI bulk code above is all that is needed: probe and commit (UVC 1.0: 26
+ * bytes) for YUY2 640 x 480, and the endpoint delivers payloads, each a
+ * header (its length; flags: bit 0 toggles per frame, bit 1 ends a frame)
+ * and picture bytes, each ended by a short packet. The pictures go to TCP
+ * port 5151 for tools/uvcview.py, as from the EHCI camera. */
+static void uvc_bulk_capture(struct dev *d)
+{
+    static uint8_t cfg[4096];
+    unsigned vs_if = 0, ep = 0, mps = 0, total;
+    if (get_descriptor(d, 2, 0, 0, cfg, 9) || (total = le16(cfg + 2)) > sizeof(cfg) ||
+        get_descriptor(d, 2, 0, 0, cfg, (uint16_t)total))
+        return;
+    int in_vs = 0;
+    for (unsigned at = 9; at + 2 <= total && !ep; at += cfg[at]) {
+        const uint8_t *p = cfg + at;
+        if (p[0] < 2 || at + p[0] > total)
+            break;
+        if (p[1] == 4 && p[0] >= 9) {
+            in_vs = p[5] == 0x0e && p[6] == 2;                  /* video, streaming */
+            if (in_vs)
+                vs_if = p[2];
+        } else if (p[1] == 5 && p[0] >= 7 && in_vs && (p[3] & 3) == 2 && (p[2] & 0x80)) {
+            ep = p[2];
+            mps = le16(p + 4) & 0x7ff;
+        }
+    }
+    if (!ep) {
+        printf("uvc: no video stream on a bulk endpoint in this device\n");
+        return;
+    }
+    unsigned dci = 2 * (ep & 15) + 1;
+    printf("uvc: stream interface %u, bulk endpoint %02x, max packet %u\n", vs_if, ep, mps);
+    if (control(d, 0x00, 9, 1, 0, 0, 0)) {                      /* SET_CONFIGURATION 1 */
+        printf("uvc: SET_CONFIGURATION failed\n");
+        return;
+    }
+    if (add_bulk(d, ep, mps, 1))
+        return;
+
+    uint8_t pc[26];
+    memset(pc, 0, sizeof(pc));
+    int r = control(d, 0xa1, 0x81, 1 << 8, (uint16_t)vs_if, sizeof(pc), pc);  /* GET_CUR(probe) */
+    pc[0] = 1; pc[1] = 0;                                       /* keep the frame interval */
+    pc[2] = 1;                                                  /* format 1: YUY2 */
+    pc[3] = 1;                                                  /* frame 1: 640 x 480 */
+    pc[4] = 0x15; pc[5] = 0x16; pc[6] = 0x05; pc[7] = 0;        /* 333333 x 100 ns: 30 a second */
+    int r2 = control(d, 0x21, 0x01, 1 << 8, (uint16_t)vs_if, sizeof(pc), pc);
+    int r3 = control(d, 0xa1, 0x81, 1 << 8, (uint16_t)vs_if, sizeof(pc), pc);
+    unsigned frame_size = le32(pc + 18), payload = le32(pc + 22);
+    printf("uvc: probe %d %d %d: format %u frame %u, interval %u, frame size %u, payload size %u\n",
+           r, r2, r3, pc[2], pc[3], le32(pc + 4), frame_size, payload);
+    if (frame_size != CAM_W * CAM_H * 2) {
+        printf("uvc: not %u x %u YUY2: giving up\n", CAM_W, CAM_H);
+        return;
+    }
+    if (control(d, 0x21, 0x01, 2 << 8, (uint16_t)vs_if, sizeof(pc), pc)) {   /* SET_CUR(commit) */
+        printf("uvc: commit failed\n");
+        return;
+    }
+
+    /* a ring kept full of buffers, as for the L515 */
+    #define UNBUF 48                                            /* an interrupt brings a dozen payloads at once */
+    uint64_t sb_phys;
+    uint8_t *sb = nsk_dma_alloc_cached((UNBUF + 1) * CHUNK, &sb_phys);
+    if ((void *)sb == MAP_FAILED) {
+        printf("uvc: no memory for the stream buffers\n");
+        return;
+    }
+    memset(sb, 0, (UNBUF + 1) * CHUNK);
+    nsk_dma_sync(sb, (UNBUF + 1) * CHUNK);
+    sb_phys += bus_offset;
+    size_t skip = (CHUNK - (sb_phys & (CHUNK - 1))) & (CHUNK - 1);
+    sb += skip;
+    sb_phys += skip;
+    struct ring *sr = &d->ring[dci];
+    static int slot_buf[NTRB];
+    for (int i = 0; i < UNBUF; i++) {
+        slot_buf[sr->enq] = i;
+        ring_put(sr, sb_phys + (uint64_t)i * CHUNK, CHUNK, TRB_NORMAL << 10 | 1u << 2 | 1u << 5);
+    }
+    wr32(dbell, d->slot * 4, dci);
+
+    pthread_t th;
+    static const struct served cam = { CAM_PORT, { 'Y', 'U', 'Y', '2' }, CAM_W, CAM_H, CAM_W * CAM_H * 2, 0 };
+    if (pthread_create(&th, 0, l515_sender, (void *)&cam)) {
+        printf("uvc: cannot start the sender thread\n");
+        return;
+    }
+
+    uint8_t *frame = l515_frame;
+    unsigned in_payload = 0, got = 0, frames = 0, payloads = 0, flags = 0, bad = 0, damaged = 0, idle = 0;
+    unsigned fid = 2, said = 0;
+    uint64_t start = ClockTime(), last_frame = start, total_bytes = 0;
+    for (;;) {
+        struct event e;
+        if (!event_get(&e)) {
+            events_wait(0);
+            if (((++idle & 0xfffff) == 0 || irq_chid >= 0) && ClockTime() - last_frame > 5000000000ull) {
+                printf("uvc: no picture for 5 s, giving up (%u payloads, %lu bytes, endpoint state %u)\n",
+                       payloads, (unsigned long)total_bytes, (unsigned)(ctx(d->out, dci)[0] & 7));
+                break;
+            }
+            continue;
+        }
+        if (((e.control >> 10) & 0x3f) != TRB_EV_TRANSFER || ((e.control >> 16) & 0x1f) != dci)
+            continue;
+        unsigned cc = e.status >> 24;
+        unsigned at = (unsigned)((e.param - sr->phys) / sizeof(struct trb));
+        if (at >= NTRB || (cc != 1 && cc != 13)) {
+            printf("uvc: transfer error %u\n", cc);
+            if (++bad > 3)
+                break;
+            continue;
+        }
+        int b = slot_buf[at];
+        const uint8_t *p = sb + (size_t)b * CHUNK;
+        unsigned len = CHUNK - (e.status & 0xffffff);
+        nsk_dma_sync(p, CHUNK);                                 /* forget what the cache held of this buffer */
+        total_bytes += len;
+        unsigned hl = 0;
+        if (!in_payload && len >= 2) {                          /* a payload starts: its header */
+            hl = p[0] > len ? len : p[0];
+            flags = p[1];
+            payloads++;
+            if (fid != 2 && (flags & 1u) != fid && got) {       /* a new picture, and the last never ended */
+                damaged++;
+                got = 0;
+            }
+            fid = flags & 1u;
+        }
+        if (got + (len - hl) <= FRAME_MAX + CHUNK)
+            memcpy(frame + got, p + hl, len - hl);
+        got += len - hl;
+        in_payload += len;
+        if (cc == 13 || (payload && in_payload >= payload) || len == 0) {
+            in_payload = 0;                                     /* the payload is complete */
+            if (flags & 2) {                                    /* and with it the picture */
+                frames++;
+                last_frame = ClockTime();
+                if (got != CAM_W * CAM_H * 2) {
+                    damaged++;
+                } else if (want_frame) {                        /* the sender takes this one */
+                    want_frame = 0;
+                    out_frame = frame;
+                    out_number = frames;
+                    out_damaged = damaged;
+                    out_time = last_frame;
+                    frame = frame == l515_frame ? frame2 : l515_frame;
+                    sem_post(&out_ready);
+                }
+                got = 0;
+                unsigned sec = (unsigned)((last_frame - start) / 1000000000ull);
+                if (sec >= said + 5 || frames == 1) {           /* a line now and then */
+                    said = sec;
+                    printf("uvc: %u pictures (%u damaged), %u payloads, %lu KiB in %u s; %lu interrupts\n",
+                           frames, damaged, payloads, (unsigned long)(total_bytes / 1024), sec, irq_count);
+                }
+            }
+        }
+        nsk_dma_sync(p, CHUNK);                                 /* nothing of it in the cache while the device writes */
+        slot_buf[sr->enq] = b;
+        ring_put(sr, sb_phys + (uint64_t)b * CHUNK, CHUNK, TRB_NORMAL << 10 | 1u << 2 | 1u << 5);
+        wr32(dbell, d->slot * 4, dci);
+    }
+    control(d, 0x02, 1, 0, (uint16_t)ep, 0, 0);                 /* CLEAR_FEATURE(halt): how a bulk stream is stopped */
+}
+
+/* Pi 5: power on RP1's USB ports and find where RAM is as RP1 sees it */
+static int rp1_usb_setup(uint64_t base)
+{
+    uint64_t rp1 = base & ~(RP1_SIZE - 1);
+    volatile uint32_t *io = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, rp1 + RP1_IO_BANK2);
+    volatile uint32_t *pads = mmap_device_memory(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, rp1 + RP1_PADS_BANK2);
+    volatile uint32_t *rc = mmap_device_memory(0, 0x10000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, PCIE2_BASE);
+    if ((void *)io == MAP_FAILED || (void *)pads == MAP_FAILED || (void *)rc == MAP_FAILED) {
+        printf("devusb: cannot map RP1's GPIO or the PCIe controller\n");
+        return -1;
+    }
+    /* GPIO42 (bank 2 pin 8): alt2, VBUS_EN, no pull; GPIO43 (pin 9): alt2,
+     * the over-current input, pull-up. CTRL at ((pin*2)+1)*4, FUNCSEL in
+     * bits 4:0; the pad at 4 + pin*4: OD bit 7, IE bit 6, PUE bit 3, PDE bit 2. */
+    static const struct { unsigned pin; uint32_t pull; } p[] = { { 8, 0 }, { 9, 1u << 3 } };
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned c = (p[i].pin * 2 + 1), q = 1 + p[i].pin;
+        io[c] = (io[c] & ~0x1fu) | 2;
+        pads[q] = (pads[q] & ~(1u << 7 | 1u << 3 | 1u << 2)) | 1u << 6 | p[i].pull;
+    }
+    uint64_t bar = (uint64_t)rc[(RC_BAR2_CONFIG + 4) / 4] << 32 | rc[RC_BAR2_CONFIG / 4];
+    bus_offset = bar & 0x1f ? bar & ~0xfffUL : 0;               /* a size code of 0: window off */
+    printf("devusb: RP1 at %lx: USB port power on, RAM at bus address +%lx\n",
+           (unsigned long)rp1, (unsigned long)bus_offset);
+    return 0;
+}
+
+static int xhci_start(uint64_t base);
+
 int main(void)
 {
     webcam = __nsk_arg[1] == 4;
+    bulkcam = __nsk_arg[1] == 5;
     ehci_mode = __nsk_arg[1] == 1 || webcam;
     stream = __nsk_arg[1] == 3;
     capture = __nsk_arg[1] == 2 || stream;
     uint64_t base = (uint64_t)__nsk_arg[0] ? (uint64_t)__nsk_arg[0] : ehci_mode ? EHCI_BASE : DEFAULT_BASE;
     if (ehci_mode)
         return ehci_main(base);
+    if (xhci_start(base))
+        return 1;
+    xhci_ports();
+    xhci_irq_off();
+    wr32(op, USBCMD, rd32(op, USBCMD) & ~CMD_RUN);              /* not to leave it using our memory */
+    printf("devusb: done\n");
+    return 0;
+}
+
+/* Bring the xHCI controller at `base` up, with its interrupt if it has one
+ * we know. The ports are not looked at yet (xhci_ports). */
+static int xhci_start(uint64_t base)
+{
+    if (base >= RP1_MIN && rp1_usb_setup(base))
+        return 1;
     cap = mmap_device_memory(0, 0x10000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base);
     if ((void *)cap == MAP_FAILED) {
         printf("devusb: cannot map %lx\n", (unsigned long)base);
@@ -1661,6 +2153,7 @@ int main(void)
         printf("devusb: no DMA memory (%d)\n", errno);
         return 1;
     }
+    pool_phys += bus_offset;                                    /* from here on: bus addresses */
     if (max_slots > MAX_SLOTS)
         max_slots = MAX_SLOTS;
     dcbaa = dma(256 * 8, 64, &dcbaa_phys);
@@ -1700,8 +2193,14 @@ int main(void)
         return 1;
     }
 
-    xhci_ports();
-    wr32(op, USBCMD, rd32(op, USBCMD) & ~CMD_RUN);              /* not to leave it using our memory */
-    printf("devusb: done\n");
+    /* The controller's interrupt: in RP1 by its place there; on the ROCK 5B
+     * from Linux's rk3588-base.dtsi (GIC_SPI 220, 221 and 222 for the hosts
+     * at fc000000, fc400000 and fcd00000). Any other base: polled. */
+    if (base >= RP1_MIN)
+        xhci_irq_setup(0, (base & (RP1_SIZE - 1)) == 0x200000 ? RP1_IRQ_USB0 :
+                          (base & (RP1_SIZE - 1)) == 0x300000 ? RP1_IRQ_USB1 : -1);
+    else
+        xhci_irq_setup(base == 0xfc000000UL ? 32 + 220 : base == 0xfc400000UL ? 32 + 221 :
+                       base == 0xfcd00000UL ? 32 + 222 : 0, -1);
     return 0;
 }

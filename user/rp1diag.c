@@ -16,6 +16,12 @@
  *
  * arg0 = the address init probed (only printed).
  */
+#ifdef __USAGE
+%C - Raspberry Pi 5: why RP1 does not answer, with Linux's repairs
+
+runio %C [address probed]
+Prints the PCIe controller's state and RP1's configuration space.
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <unistd.h>
