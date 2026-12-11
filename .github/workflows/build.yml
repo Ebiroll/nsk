@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        board: [virt, virt3, rpi4, rpi5, rock5b]
+        board: [virt, virt3, rpi4, rpi5, rock5b, beagley]
     
     steps:
     - uses: actions/checkout@v4

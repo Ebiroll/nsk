@@ -116,6 +116,8 @@ def which_board(sh):
     out = sh.run("cat /dev/board", 30)
     if "raspberrypi5" in out:
         return "rpi5"
+    if "radxa-rock5b" in out:                       # its board server, rkboard
+        return "rock5b"
     if "revision" in out:                           # the Pi 4 board server's status line
         return "rpi4"
     if "radxa-rock5b" in sh.run("dmesg", 60):       # "board   : radxa-rock5b"

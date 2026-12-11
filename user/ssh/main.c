@@ -281,10 +281,13 @@ static void *session_thread(void *arg)
 static const char *host_key(void)
 {
     int fd = -1;
-    for (int i = 0; i < 30 && fd < 0; i++) {    /* the card server may still be starting */
+    /* The card server may still be starting: wait up to 3 s for /sd. (This
+     * once gave up at once on boards without a board server, the ROCK 5B
+     * for one: the card was not there yet, a new key was made at every
+     * boot and written over the old one, and ssh clients warned that the
+     * host had changed.) */
+    for (int i = 0; i < 30 && fd < 0; i++) {
         fd = open("/sd", O_RDONLY);
-        if (fd < 0 && open("/dev/board", O_RDONLY) < 0)
-            break;                              /* no board server: no card to wait for */
         if (fd < 0)
             usleep(100000);
     }

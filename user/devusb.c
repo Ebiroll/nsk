@@ -14,6 +14,8 @@
  *   runio /proc/boot/devusb [base] 2     xHCI, and take depth frames from a RealSense L515 found there
  *   runio /proc/boot/devusb [base] 5     xHCI, and serve the pictures of a UVC camera that streams over
  *                                        a bulk endpoint (YUY2 640 x 480, TCP port 5151: tools/uvcview.py)
+ *   runio /proc/boot/devusb [base] 6     EHCI, and the same for a camera with a bulk stream that sits in a
+ *                                        USB 2 socket (8 bit grey or YUY2)
  *
  * Raspberry Pi 5: the two xHCI controllers (DWC3, left in host mode by the
  * firmware) are in RP1, behind PCIe, at RP1 + 0x200000 and RP1 + 0x300000,
@@ -42,6 +44,7 @@ runio %C [base] 2        xHCI: one L515 depth frame to /sd/l515.z16
 runio %C [base] 3        xHCI: L515 depth on TCP port 5150 (tools/l515view.py)
 runio %C [base] 4        EHCI: a UVC webcam on TCP port 5151 (tools/uvcview.py)
 runio %C [base] 5        xHCI: a UVC camera with a bulk stream, on TCP port 5151
+runio %C [base] 6        EHCI: a UVC camera with a bulk stream (8 bit grey or YUY2), on TCP port 5151
 Bases: ROCK 5B xHCI 0xfc400000 (default 0xfcd00000), EHCI 0xfc800000;
        Raspberry Pi 5 xHCI 0x1c00200000 and 0x1c00300000 (in RP1)
 #endif
@@ -581,9 +584,10 @@ static void l515_capture(struct dev *d);
 static void ep_restart(struct dev *d, unsigned dci, struct ring *r);
 static int capture;                     /* arg1 == 2: take frames from an L515; 3: and serve them */
 static int stream;                      /* arg1 == 3: frames to a TCP client, until stopped */
-static int webcam;                      /* arg1 == 4: EHCI, and serve a UVC camera's pictures */
+static int webcam;                      /* EHCI, and serve a UVC camera's pictures: 1 isochronous (arg1 4), 2 bulk (6) */
 static void uvc_iso_capture(struct dev *d);
 static void uvc_bulk_capture(struct dev *d);
+static void uvc_ehci_bulk_capture(struct dev *d);
 static int bulkcam;                     /* arg1 == 5: xHCI, and serve a UVC camera that streams over bulk */
 
 static void walk_hub(struct dev *hub, int depth)
@@ -682,8 +686,10 @@ static void enumerate(int speed, uint32_t route, int root_port, int parent_slot,
 #endif
     if (capture && (dd[8] | dd[9] << 8) == 0x8086 && (dd[10] | dd[11] << 8) == 0x0b64)
         l515_capture(d);
-    if (webcam)
+    if (webcam == 1)
         uvc_iso_capture(d);
+    if (webcam == 2 && dd[4] == 0xef && dd[5] == 2)
+        uvc_ehci_bulk_capture(d);
     if (bulkcam && dd[4] == 0xef && dd[5] == 2)                 /* a composite device: is it a camera? */
         uvc_bulk_capture(d);
 }
@@ -1886,6 +1892,266 @@ static void xhci_ports(void)
     }
 }
 
+/* ---- a UVC camera that streams over a bulk endpoint, on EHCI ----
+ *
+ * A camera made for USB 3 that sits in a USB 2 socket (the e-con See3CAM
+ * cameras, for one) still streams over its bulk endpoint, at high speed.
+ * On EHCI that is a queue head for the endpoint and a chain of transfer
+ * descriptors, each for 16 KiB. The controller fills them one after the
+ * other and stops at the first short packet, which is how a UVC payload
+ * ends; then the chain is looked at, the picture data taken out and the
+ * chain queued again. The data toggle lives in the queue head.
+ *
+ * The format is the first of 8 bit grey ("Y8  ", "GREY") or YUY2 that has
+ * a 640 x 480 frame.
+ */
+#define EB_QTD_BYTES    16384u
+#define EB_NQTD         24u
+#define EB_QTD(i)       ((volatile struct qtd *)((volatile uint8_t *)qt + 64 * (i)))   /* 64 bytes apart */
+
+static void uvc_ehci_bulk_capture(struct dev *d)
+{
+    static uint8_t cfg[4096];
+    unsigned vs_if = 0, ep = 0, mps = 0, total, format = 0, frame_index = 0, bpp = 0, cur_format = 0, cur_bpp = 0;
+    char magic[4] = { 'Y', 'U', 'Y', '2' };
+    if (get_descriptor(d, 2, 0, 0, cfg, 9) || (total = le16(cfg + 2)) > sizeof(cfg) ||
+        get_descriptor(d, 2, 0, 0, cfg, (uint16_t)total))
+        return;
+    int in_vs = 0, usable = 0;
+    for (unsigned at = 9; at + 2 <= total; at += cfg[at]) {
+        const uint8_t *q = cfg + at;
+        if (q[0] < 2 || at + q[0] > total)
+            break;
+        if (q[1] == 4 && q[0] >= 9) {
+            in_vs = q[5] == 0x0e && q[6] == 2;                  /* video, streaming */
+            if (in_vs && !ep)
+                vs_if = q[2];
+        } else if (q[1] == 5 && q[0] >= 7 && in_vs && (q[3] & 3) == 2 && (q[2] & 0x80) && !ep) {
+            ep = q[2];
+            mps = le16(q + 4) & 0x7ff;
+        } else if (q[1] == 0x24 && in_vs && q[2] == 4 && q[0] >= 27) {         /* a format, uncompressed */
+            usable = !memcmp(q + 5, "Y8  ", 4) || !memcmp(q + 5, "GREY", 4) || !memcmp(q + 5, "YUY2", 4);
+            cur_format = q[3];
+            cur_bpp = q[21];
+            if (usable && !format)
+                memcpy(magic, memcmp(q + 5, "YUY2", 4) ? "Y8  " : "YUY2", 4);
+        } else if (q[1] == 0x24 && in_vs && q[2] == 5 && q[0] >= 9 && usable && !format &&
+                   le16(q + 5) == CAM_W && le16(q + 7) == CAM_H) {
+            format = cur_format;
+            frame_index = q[3];
+            bpp = cur_bpp;
+        }
+    }
+    if (!ep || !format) {
+        printf("uvc: not a camera this driver can use (8 bit grey or YUY2, %u x %u, over a bulk endpoint)\n",
+               CAM_W, CAM_H);
+        return;
+    }
+    unsigned want = CAM_W * CAM_H * bpp / 8;
+    printf("uvc: stream interface %u, bulk endpoint %02x, max packet %u; format %u (%.4s), frame %u\n",
+           vs_if, ep, mps, format, magic, frame_index);
+    if (control(d, 0x00, 9, cfg[5], 0, 0, 0)) {                 /* SET_CONFIGURATION */
+        printf("uvc: SET_CONFIGURATION failed\n");
+        return;
+    }
+    uint8_t pc[26];
+    memset(pc, 0, sizeof(pc));
+    pc[0] = 1;                                                  /* keep the frame interval */
+    pc[2] = (uint8_t)format;
+    pc[3] = (uint8_t)frame_index;
+    pc[4] = 0x15; pc[5] = 0x16; pc[6] = 0x05;                   /* 333333 x 100 ns: 30 a second */
+    int r = control(d, 0x21, 0x01, 1 << 8, (uint16_t)vs_if, sizeof(pc), pc);
+    int r2 = control(d, 0xa1, 0x81, 1 << 8, (uint16_t)vs_if, sizeof(pc), pc);
+    unsigned frame_size = le32(pc + 18), payload = le32(pc + 22);
+    printf("uvc: probe %d %d: format %u frame %u, interval %u, frame size %u, payload size %u\n",
+           r, r2, pc[2], pc[3], le32(pc + 4), frame_size, payload);
+    if (frame_size != want || !payload) {
+        printf("uvc: the camera offers a frame of %u bytes, not %u: giving up\n", frame_size, want);
+        return;
+    }
+
+    /* the endpoint's queue head, the chain and its buffers */
+    uint64_t qh_phys, qtd_phys, sb_phys;
+    volatile struct qh *q = new_qh(&qh_phys);
+    volatile struct qtd *qt = dma((EB_NQTD + 1) * 64, 64, &qtd_phys);
+    uint8_t *sb = nsk_dma_alloc_cached(EB_NQTD * EB_QTD_BYTES, &sb_phys);
+    if (!q || !qt || (void *)sb == MAP_FAILED || (sb_phys & 0xfff) || (sb_phys + EB_NQTD * EB_QTD_BYTES) >> 32) {
+        printf("uvc: no memory for the stream (or not below 4 GB)\n");
+        return;
+    }
+    memset(sb, 0, EB_NQTD * EB_QTD_BYTES);
+    nsk_dma_sync(sb, EB_NQTD * EB_QTD_BYTES);
+    unsigned placeholder = 0;
+    static unsigned slot[EB_NQTD + 2];
+    volatile struct qtd *first = (volatile struct qtd *)(volatile void *)qt;
+    first->next = first->alt = 1;
+    first->token = 0;                                           /* not active: the controller waits here */
+    q->ep_char = (unsigned)d->addr | (ep & 15u) << 8 | 2u << 12 /* high speed */ | mps << 16 | 4u << 28;
+    q->ep_caps = 1u << 30;
+    q->token = 0;                                               /* not halted; data toggle 0 */
+    q->alt = 1;
+    q->next = (uint32_t)qtd_phys;
+    qh_link(q, qh_phys);
+    if (control(d, 0x21, 0x01, 2 << 8, (uint16_t)vs_if, sizeof(pc), pc)) {     /* commit: the camera starts */
+        printf("uvc: commit failed\n");
+        return;
+    }
+
+    pthread_t th;
+    static struct served cam = { CAM_PORT, { 'Y', 'U', 'Y', '2' }, CAM_W, CAM_H, 0, 0 };
+    memcpy(cam.magic, magic, 4);
+    cam.bytes = want;
+    if (pthread_create(&th, 0, l515_sender, &cam)) {
+        printf("uvc: cannot start the sender thread\n");
+        return;
+    }
+
+    uint8_t *frame = l515_frame;
+    unsigned in_payload = 0, got = 0, frames = 0, payloads = 0, flags = 0, bad = 0, damaged = 0, fid = 2, said = 0;
+    uint64_t start = ClockTime(), last_frame = start, total_bytes = 0;
+    for (;;) {
+        /* A chain for as many whole payloads as it holds: a payload that is
+         * full ends on a packet boundary and the next follows without a
+         * break, so a whole picture arrives in one go and the chain ends at
+         * the short packet of its last payload. (A payload size that is not
+         * a number of packets: one payload a chain.) */
+        unsigned ask, n = 0;
+        if (in_payload)
+            ask = payload - in_payload;
+        else if (payload % mps == 0 && payload <= EB_NQTD * EB_QTD_BYTES)
+            ask = EB_NQTD * EB_QTD_BYTES / payload * payload;
+        else
+            ask = payload;
+        ask = (ask + mps - 1) / mps * mps;                      /* whole packets: no babble */
+        if (ask > EB_NQTD * EB_QTD_BYTES)
+            ask = EB_NQTD * EB_QTD_BYTES;
+        /* The queue always ends in a descriptor that is not active, the
+         * placeholder: the controller waits at it, and a short packet sends
+         * it there too. A new chain starts IN the placeholder, written last,
+         * and ends in a new one, so the queue head itself is never written
+         * while the controller may be using it. */
+        unsigned free_slot = 0, last_slot = 0;
+        n = (ask + EB_QTD_BYTES - 1) / EB_QTD_BYTES;
+        for (unsigned i = 0; i <= n; i++) {                     /* slots: the placeholder, then free ones */
+            if (i) {
+                if (free_slot == placeholder)
+                    free_slot++;
+                slot[i] = free_slot++;
+            } else {
+                slot[0] = placeholder;
+            }
+        }
+        last_slot = slot[n];                                    /* the next placeholder */
+        EB_QTD(last_slot)->next = EB_QTD(last_slot)->alt = 1;
+        EB_QTD(last_slot)->token = 0;
+        for (unsigned i = n; i-- > 0; ) {
+            unsigned len = i + 1 < n ? EB_QTD_BYTES : ask - i * EB_QTD_BYTES;
+            uint32_t b = (uint32_t)sb_phys + i * EB_QTD_BYTES;
+            volatile struct qtd *t = EB_QTD(slot[i]);
+            for (unsigned k = 0; k < 5; k++) {
+                t->buf[k] = b + k * 4096;
+                t->buf_hi[k] = 0;
+            }
+            t->next = (uint32_t)qtd_phys + slot[i + 1] * 64;
+            t->alt = (uint32_t)qtd_phys + last_slot * 64;       /* a short packet ends the chain */
+            __asm__ volatile("dmb sy" ::: "memory");
+            t->token = len << 16 | 1u << 8 /* in */ | 3u << 10 | 0x80;     /* slot[0], the old placeholder, last */
+        }
+        __asm__ volatile("dmb sy" ::: "memory");
+        placeholder = last_slot;
+
+        /* done: a descriptor that ended short or in an error, or the last one */
+        unsigned done = 0, len = 0, error = 0;
+        for (unsigned waited = 0; !done; waited++) {
+            len = 0;
+            for (unsigned i = 0; i < n; i++) {
+                uint32_t tok = EB_QTD(slot[i])->token;
+                if (tok & 0x80)
+                    break;                                      /* still to be filled */
+                unsigned asked = i + 1 < n ? EB_QTD_BYTES : ask - i * EB_QTD_BYTES;
+                unsigned left = (tok >> 16) & 0x7fff;
+                len += asked - left;
+                if (tok & 0x7c)
+                    error = tok & 0x7c;
+                if (left || error || i + 1 == n) {
+                    done = 1;
+                    break;
+                }
+            }
+            if (done)
+                break;
+            if (ClockTime() - last_frame > 5000000000ull && waited > 1000) {
+                printf("uvc: no data for 5 s, giving up (%u pictures, %u payloads, %lu bytes; queue head token %08x)\n",
+                       frames, payloads, (unsigned long)total_bytes, q->token);
+                return;
+            }
+            usleep(250);
+        }
+        if (error) {
+            printf("uvc: transfer error (token bits %02x)\n", error);
+            if (++bad > 3 || (error & 0x40))
+                break;
+            in_payload = 0;
+            continue;
+        }
+        nsk_dma_sync(sb, ask);                                  /* forget what the cache held of the buffers */
+        total_bytes += len;
+        for (unsigned at = 0; at < len || (!len && !at); ) {
+            const uint8_t *p = sb + at;
+            unsigned part = len - at, hl = 0;
+            if (part > payload - in_payload)
+                part = payload - in_payload;                    /* the rest belongs to the next payload */
+            if (!in_payload && part >= 2) {                     /* a payload starts: its header */
+                hl = p[0] > part ? part : p[0];
+                flags = p[1];
+                payloads++;
+                if (fid != 2 && (flags & 1u) != fid && got) {   /* a new picture, and the last never ended */
+                    damaged++;
+                    got = 0;
+                }
+                fid = flags & 1u;
+            }
+            if (got + (part - hl) <= FRAME_MAX + CHUNK)
+                memcpy(frame + got, p + hl, part - hl);
+            got += part - hl;
+            in_payload += part;
+            at += part;
+            if (in_payload < payload && !(at == len && len < ask))
+                break;                                          /* the chain was full in the middle of a payload */
+            in_payload = 0;                                     /* the payload is complete */
+            if (flags & 2) {                                    /* and with it the picture */
+                frames++;
+                last_frame = ClockTime();
+                if (got != want) {
+                    damaged++;
+                    if (damaged <= 3)
+                        printf("uvc: a picture of %u bytes, not %u\n", got, want);
+                } else if (want_frame) {                        /* the sender takes this one */
+                    want_frame = 0;
+                    out_frame = frame;
+                    out_number = frames;
+                    out_damaged = damaged;
+                    out_time = last_frame;
+                    frame = frame == l515_frame ? frame2 : l515_frame;
+                    sem_post(&out_ready);
+                }
+                got = 0;
+                flags = 0;
+                unsigned sec = (unsigned)((last_frame - start) / 1000000000ull);
+                if (sec >= said + 30 || frames == 1) {          /* a line now and then */
+                    said = sec;
+                    printf("uvc: %u pictures (%u damaged), %u payloads, %lu KiB in %u s\n",
+                           frames, damaged, payloads, (unsigned long)(total_bytes / 1024), sec);
+                }
+            }
+            if (!len)
+                break;
+        }
+        nsk_dma_sync(sb, ask);                                  /* nothing of them in the cache while the device writes */
+    }
+    control(d, 0x02, 1, 0, (uint16_t)ep, 0, 0);                 /* CLEAR_FEATURE(halt): how a bulk stream is stopped */
+}
+
 /* ---- a UVC camera that streams over a bulk endpoint (xHCI) ---- */
 
 /* Many USB 2 cameras (here an Arducam, 0c40:0454) offer their pictures on a
@@ -2088,7 +2354,7 @@ static int xhci_start(uint64_t base);
 
 int main(void)
 {
-    webcam = __nsk_arg[1] == 4;
+    webcam = __nsk_arg[1] == 4 ? 1 : __nsk_arg[1] == 6 ? 2 : 0;
     bulkcam = __nsk_arg[1] == 5;
     ehci_mode = __nsk_arg[1] == 1 || webcam;
     stream = __nsk_arg[1] == 3;

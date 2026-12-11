@@ -66,6 +66,8 @@ enum {
     __KER_TIMER_INFO,
     __KER_TIMER_ALARM,
     __KER_TIMER_TIMEOUT,
+    __KER_NSK_CMDLINE,              /* new calls go at the end: programs on a card keep their numbers */
+    __KER_NSK_DMA_FREE,         /* (va, len): give a whole nsk_dma_alloc() allocation back */
     __KER_NCALLS
 };
 
@@ -514,6 +516,13 @@ struct nsk_run_image {
 };
 static inline int nsk_run_image(const struct nsk_run_image *r)
 { return (int)__kercall(__KER_NSK_RUN_IMAGE, (long)r, 0, 0, 0, 0); }
+
+/* The line this process was started with: its program's path and, after a
+ * space, whatever followed it (nsk_run("/proc/boot/prog --flag value", ...)).
+ * NSK passes two numbers to a program, not argv: a program that wants words
+ * asks for the line and cuts it up. */
+static inline int nsk_cmdline(char *buf, size_t len)
+{ return (int)__kercall(__KER_NSK_CMDLINE, (long)buf, (long)len, 0, 0, 0); }
 
 /* The stdio device this process was started on. */
 static inline int nsk_stdio_path(char *buf, size_t len)

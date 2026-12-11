@@ -137,6 +137,7 @@ Reading /dev/board gives a status line; /dev/random gives random bytes.
 #define PWM_PERIOD_NS   41566           /* about 24 kHz, from a 50 MHz clock (20 ns) */
 
 static int pi5;
+#define CLOCK_MAX_MHZ   (pi5 ? 3000 : 2200)     /* what "clock <MHz>" takes, from 100 */
 static uint64_t rp1_at;                /* RP1's registers (Pi 5), for the status line: the shell's start */
 static volatile uint32_t *mbox, *pm, *gpio, *rng, *pwm;
 static uint32_t *prop;                  /* DMA memory for the property buffer */
@@ -469,7 +470,7 @@ static int command(char *line)
     if (!strncmp(line, "clock ", 6)) {
         long mhz = strtol(line + 6, 0, 10);
         uint32_t v[3] = { CLOCK_ARM, (uint32_t)mhz * 1000000u, 0 };    /* 0: turbo voltage allowed */
-        if (mhz < 100 || mhz > (pi5 ? 3000 : 2200))
+        if (mhz < 100 || mhz > CLOCK_MAX_MHZ)
             return -EINVAL;
         if (property(TAG_SET_CLOCK_RATE, v, 3))
             return -EIO;
@@ -541,10 +542,10 @@ static unsigned describe(char *out, size_t size)
                  fb.pitch, fb.width, fb.height);
     return (unsigned)snprintf(out, size,
                               "%srevision %x, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u.%u C, emmc2 %u Hz, "
-                              "cores %u MHz (measured %u), throttled %x%s\n",
+                              "cores %u MHz (measured %u), throttled %x%s, clock range 100-%u MHz\n",
                               pi5 ? "raspberrypi5, " : "", rev[0], m[0], m[1], m[2], m[3], m[4], m[5],
                               temp[1] / 1000, (temp[1] % 1000) / 100, clk[1], arm[1] / 1000000, armm[1] / 1000000,
-                              thr[0], fan);
+                              thr[0], fan, CLOCK_MAX_MHZ);
 }
 
 int main(void)

@@ -15,6 +15,7 @@
 #define MAX_CONNECTS    64
 #define MAX_NAMES       32
 #define NAME_LEN        32
+#define CMDLINE_LEN     224             /* a program with its arguments */
 #define MAX_IRQS        512
 #define DEFAULT_STACK   (16 * 1024)
 #define MIN_STACK       4096
@@ -94,6 +95,7 @@ struct process {
     uint64_t    dev_next;           /* next free address for device mappings */
     uint64_t    mmap_next;          /* next free address for anonymous memory (the heap) */
     char        stdio[NAME_LEN];    /* device its descriptors 0-2 are opened on */
+    char        cmdline[CMDLINE_LEN];   /* the program and its arguments, as given to run it */
     char        name[THREAD_NAME_LEN];  /* the program */
     int         debugger;           /* coid for stop and exit pulses, or 0 */
     int         stopped;            /* no thread of it runs */
@@ -215,7 +217,10 @@ void  mmu_drop_identity(void);
 void  mmu_user_switch(struct process *p);
 int   mmu_user_map(struct process *p, uint64_t va, void *page, int writable, int executable);
 int   mmu_user_map_device(struct process *p, uint64_t va, uint64_t pa);
+int   mmu_user_map_shared(struct process *p, uint64_t va, uint64_t pa);
 int   mmu_user_map_dma(struct process *p, uint64_t va, void *page, int cached);
+void *mmu_user_unmap_dma(struct process *p, uint64_t va, size_t pages);
+void  page_free_contig(void *mem, size_t pages);
 void *page_alloc_contig(size_t pages);
 void *mmu_user_ptr(struct process *p, uint64_t va, int write);
 void  mmu_user_destroy(struct process *p);
@@ -235,10 +240,11 @@ void  page_free(void *page);
 size_t page_free_count(void);
 
 /* proc.c */
-int   proc_spawn(const char *path, long arg0, long arg1, int io, const char *stdio);
-int   proc_spawn_image(const uint8_t *image, size_t size, const char *path, long arg0, long arg1,
+int   proc_spawn(const char *cmdline, long arg0, long arg1, int io, const char *stdio);
+int   proc_spawn_image(const uint8_t *image, size_t size, const char *cmdline, long arg0, long arg1,
                        int io, const char *stdio);
 long  proc_mmap_dma(struct process *p, size_t len, uint64_t *phys, int cached);
+long  proc_munmap_dma(struct process *p, uint64_t va, size_t len);
 long  proc_mmap_anon(struct process *p, size_t len);
 long  proc_munmap(struct process *p, uint64_t va, size_t len);
 long  proc_mmap_device(struct process *p, uint64_t pa, size_t len);
@@ -335,4 +341,7 @@ static inline void irq_restore(uint64_t d)
 /* apps (run as threads) */
 void *init_main(void *arg);
 void *ifs_server(void *arg);
+struct cpu_ident { uint64_t midr, pfr0, isar0, isar1; };     /* midr 0: this CPU never started */
+extern struct cpu_ident cpu_idents[MAX_CPUS];
+void  cpu_ident_note(int cpu);
 uint64_t fp_work(unsigned seed, unsigned n);    /* apps/fptest.c, built with FP */

@@ -28,12 +28,17 @@ from l515view import HEADER, read_exactly
 def read_picture(sock):
     magic, hbytes, width, height, number, nbytes, damaged, time_us = HEADER.unpack(
         read_exactly(sock, HEADER.size))
-    if magic != b"YUY2" or hbytes < HEADER.size or nbytes != width * height * 2:
-        raise ValueError("not a YUY2 picture header: %r" % magic)
+    grey = magic == b"Y8  "                 # a monochrome camera: one byte a pixel
+    if magic not in (b"YUY2", b"Y8  ") or hbytes < HEADER.size or nbytes != width * height * (1 if grey else 2):
+        raise ValueError("not a YUY2 or Y8 picture header: %r" % magic)
     if hbytes > HEADER.size:
         read_exactly(sock, hbytes - HEADER.size)
-    return dict(width=width, height=height, number=number, time_us=time_us,
-                damaged=damaged, data=read_exactly(sock, nbytes))
+    data = read_exactly(sock, nbytes)
+    if grey:                                # as YUY2 without colour, so that the rest is the same
+        both = bytearray(b"\x80" * (2 * nbytes))
+        both[0::2] = data
+        data = bytes(both)
+    return dict(width=width, height=height, number=number, time_us=time_us, damaged=damaged, data=data)
 
 
 def clamp(v):

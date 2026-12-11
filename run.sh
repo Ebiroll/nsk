@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run nsk in QEMU.  usage: ./run.sh [virt|virt3|rpi4|rpi5] [gdb]
+# Run nsk in QEMU.  usage: ./run.sh [virt|virt3|rpi4|rpi5|beagley] [gdb]
 #   virt3: virt with a GICv3, entered at EL2 (EL2=0: at EL1)
 #   QEMU=/path/to/qemu-system-aarch64 ./run.sh rpi5
 #   PCAP=genet.pcap ./run.sh rpi4      (Pi 4: capture network traffic)
@@ -16,6 +16,7 @@ ELF=build/$BOARD/nsk.elf
 case "$BOARD" in
   virt) IMG=build/virt/nsk.bin ;;
   virt3) IMG=build/virt3/nsk.bin ;;
+  beagley) IMG=build/beagley/nsk.bin ;;
   rpi4) IMG=build/rpi4/kernel8.img ;;
   rpi5) IMG=build/rpi5/kernel_2712.img ;;
 esac
@@ -23,6 +24,8 @@ make -s BOARD=$BOARD >/dev/null || exit 1
 
 case "$BOARD" in
   virt) MACHINE="-M virt,gic-version=2 -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
+  beagley) # the QEMU fork's beagley-ai machine (hw/arm/beagley_ai.c): QEMU=/path/to/qemu-system-aarch64
+         MACHINE="-M beagley-ai -m 1G -smp ${SMP:-4}" ;;
   virt3) V=",virtualization=on"; [ "$EL2" = 0 ] && V=""
          MACHINE="-M virt,gic-version=3$V -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
   rpi4) MACHINE="-M raspi4b"

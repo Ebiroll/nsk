@@ -14,4 +14,11 @@
 #   run utest                            # tests
 #   run nettest
 
+# The board server: /dev/board ("cat /dev/board", "clock").
+runio /proc/boot/rkboard
+
+# The NPU: devrocket is its driver and serves /dev/rocket ("cat /dev/rocket"
+# shows its state, "net_run --use_npu" runs a model on it; "use devrocket").
+runio /proc/boot/devrocket
+
 # Nothing more to start on this board by default.

@@ -18,7 +18,58 @@ static struct open_file {
     struct ifs_entry e;
     uint32_t        offset;         /* files: read position */
     uint32_t        dirpos;         /* directories: iteration position */
+    int             extra;          /* /proc: cpuinfo has been listed */
 } opens[MAX_OPEN];
+
+/* /proc/cpuinfo: not in the image, written here when it is opened, in the
+ * form Linux gives it on arm64 so that programs and people who look there
+ * find what they expect. One block per CPU that is running. Features are
+ * the names Linux uses, decoded from that CPU's ID registers; "evtstrm"
+ * and "cpuid" are Linux services NSK does not have, so they are not listed. */
+static char cpuinfo[2048];
+
+static size_t cpuinfo_write(void)
+{
+    static const struct { uint8_t reg, shift, min; const char *name; } feats[] = {
+        { 1, 4, 1, "aes" }, { 1, 4, 2, "pmull" }, { 1, 8, 1, "sha1" }, { 1, 12, 1, "sha2" },
+        { 1, 16, 1, "crc32" }, { 1, 20, 2, "atomics" }, { 0, 16, 1, "fphp" }, { 0, 20, 1, "asimdhp" },
+        { 1, 28, 1, "asimdrdm" }, { 2, 12, 1, "jscvt" }, { 2, 16, 1, "fcma" }, { 2, 20, 1, "lrcpc" },
+        { 2, 0, 1, "dcpop" }, { 1, 32, 1, "sha3" }, { 1, 36, 1, "sm3" }, { 1, 40, 1, "sm4" },
+        { 1, 44, 1, "asimddp" }, { 1, 12, 2, "sha512" },
+    };
+    size_t n = 0;
+    unsigned bogo = (unsigned)(timer_freq() / 5000);        /* as Linux: twice the timer's MHz, two decimals */
+#define ADD(...) (n += n < sizeof(cpuinfo) ? (size_t)ksnprintf(cpuinfo + n, sizeof(cpuinfo) - n, __VA_ARGS__) : 0)
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        const struct cpu_ident *c = &cpu_idents[cpu];
+        uint64_t reg[3] = { c->pfr0, c->isar0, c->isar1 };
+        if (!c->midr)
+            continue;
+        ADD("processor\t: %d\nBogoMIPS\t: %u.%02u\nFeatures\t:", cpu, bogo / 100, bogo % 100);
+        if (((c->pfr0 >> 16) & 15) != 15)
+            ADD(" fp");
+        if (((c->pfr0 >> 20) & 15) != 15)
+            ADD(" asimd");
+        for (unsigned i = 0; i < sizeof(feats) / sizeof(feats[0]); i++) {
+            unsigned v = (reg[feats[i].reg] >> feats[i].shift) & 15;
+            if (v >= feats[i].min && !(feats[i].reg == 0 && v == 15))
+                ADD(" %s", feats[i].name);
+        }
+        ADD("\nCPU implementer\t: 0x%02x\nCPU architecture: 8\nCPU variant\t: 0x%x\nCPU part\t: 0x%03x\n"
+            "CPU revision\t: %u\n\n", (unsigned)(c->midr >> 24) & 0xff, (unsigned)(c->midr >> 20) & 15,
+            (unsigned)(c->midr >> 4) & 0xfff, (unsigned)c->midr & 15);
+    }
+    ADD("Hardware\t: %s\n", BOARD_NAME);
+#undef ADD
+    return n < sizeof(cpuinfo) ? n : sizeof(cpuinfo) - 1;
+}
+
+static int is_cpuinfo(const char *path)
+{
+    while (*path == '/')
+        path++;
+    return !strcmp(path, "proc/cpuinfo");
+}
 
 static struct open_file *find(int coid)
 {
@@ -57,6 +108,17 @@ static int next_child(struct open_file *o, struct dirent *d)
         d->d_reclen = sizeof(*d);
         d->d_namelen = (uint16_t)n;
         memcpy(d->d_name, name, n);
+        return 1;
+    }
+    if (!strcmp(dir, "proc") && !o->extra) {
+        o->extra = 1;
+        memset(d, 0, sizeof(*d));
+        d->d_ino = 0x7fff0001;
+        d->d_mode = S_IFREG | 0444;
+        d->d_size = (uint32_t)cpuinfo_write();
+        d->d_reclen = sizeof(*d);
+        d->d_namelen = 7;
+        memcpy(d->d_name, "cpuinfo", 7);
         return 1;
     }
     return 0;
@@ -98,6 +160,15 @@ void *ifs_server(void *arg)
             struct ifs_entry e;
             msg.raw[sizeof(msg.raw) - 1] = 0;
             int missing = ifs_lookup(msg.raw + sizeof(msg.connect), &e) != 0;
+            if (missing && is_cpuinfo(msg.raw + sizeof(msg.connect))) {
+                memset(&e, 0, sizeof(e));
+                e.path = "proc/cpuinfo";
+                e.mode = S_IFREG | 0444;
+                e.ino = 0x7fff0001;
+                e.size = (uint32_t)cpuinfo_write();
+                e.data = (const uint8_t *)cpuinfo;
+                missing = 0;
+            }
             if (msg.connect.subtype != _IO_CONNECT_OPEN || (msg.connect.ioflag & 0x100) ||
                 (!missing && (msg.connect.ioflag & 0x603))) {
                 MsgError(rcvid, EROFS);     /* unlink, rename, mkdir, create; an existing file for writing */
@@ -116,6 +187,7 @@ void *ifs_server(void *arg)
             o->coid = info.coid;
             o->e = e;
             o->offset = o->dirpos = 0;
+            o->extra = 0;
             MsgReply(rcvid, 0, 0, 0);
             break;
         }

@@ -540,16 +540,19 @@ static void free_cmd(void)
 
 /* Start a program: one of the image filesystem's directly, any other file
  * (the SD card) by reading it and handing the kernel the image. */
-static int launch(const char *path, long a0, long a1, int flags)
+/* `args`, if any, is what was typed after the program's name: the program
+ * gets it, behind its path, as its command line (nsk_cmdline). */
+static int launch_args(const char *path, long a0, long a1, int flags, const char *args)
 {
     struct stat st;
-    char boot[64];
+    char boot[64], line[224];
     if (!strchr(path, '/') && strlen(path) < sizeof(boot) - 11) {   /* a bare name: a program of the image */
         snprintf(boot, sizeof(boot), "/proc/boot/%s", path);
         path = boot;
     }
+    snprintf(line, sizeof(line), args && *args ? "%s %s" : "%s", path, args);
     if (!strncmp(path, "/proc/boot/", 11) || stat(path, &st) < 0 || !S_ISREG(st.st_mode))
-        return nsk_run_on(path, a0, a1, flags, 0);
+        return nsk_run_on(line, a0, a1, flags, 0);
     if (st.st_size < 64 || st.st_size > (2 << 20))
         return -ENOEXEC;
     char *image = malloc((size_t)st.st_size);
@@ -558,13 +561,18 @@ static int launch(const char *path, long a0, long a1, int flags)
     if (image && fd >= 0) {
         while (got < st.st_size && (n = read(fd, image + got, (size_t)(st.st_size - got))) > 0)
             got += n;
-        struct nsk_run_image r = { image, (size_t)got, path, a0, a1, flags };
+        struct nsk_run_image r = { image, (size_t)got, line, a0, a1, flags };
         pid = got == st.st_size ? nsk_run_image(&r) : -EIO;
     }
     if (fd >= 0)
         close(fd);
     free(image);
     return pid;
+}
+
+static int launch(const char *path, long a0, long a1, int flags)
+{
+    return launch_args(path, a0, a1, flags, 0);
 }
 
 /* use <program>: how to run a program, as QNX's use. The build stores the
@@ -1116,6 +1124,8 @@ static void board(const char *text)
     }
     if (write(fd, text, strlen(text)) >= 0)
         ;
+    else if (errno == EOPNOTSUPP)
+        printf("board: this board's clock cannot be changed ('clock' shows why)\n");
     else if (errno == EPERM)
         printf("board: the firmware kept the cores' clock (see 'temp'); "
                "force_turbo=1 in config.txt pins it at the maximum\n");
@@ -1153,6 +1163,31 @@ static void temp(void)
     *c = 0;
     int mhz = cores ? atoi(cores + 6) : 0;
     printf("temperature %s C, cores %d MHz, throttled %s", start, mhz, thr ? thr + 10 : "?\n");
+}
+
+/* "clock": the cores' clock now and the range "clock <MHz>" takes, both
+ * from the board server's status line. */
+static void clock_show(void)
+{
+    char buf[400];
+    int fd = open("/dev/board", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+    if (fd >= 0)
+        close(fd);
+    if (n <= 0) {
+        printf("clock: no /dev/board on this board, so its clock is neither known nor changeable\n");
+        return;
+    }
+    buf[n] = 0;
+    char *cores = strstr(buf, "cores "), *range = strstr(buf, "clock range ");
+    unsigned mhz = 0, measured = 0;
+    if (cores)
+        sscanf(cores, "cores %u MHz (measured %u)", &mhz, &measured);
+    printf("cores at %u MHz (measured %u)\n", mhz, measured);
+    if (range) {
+        range[strcspn(range, "\n")] = 0;
+        printf("allowed: %s\n", range + 12);
+    }
 }
 
 /* ip: the network interfaces, as io-net sees them. */
@@ -1288,7 +1323,7 @@ static void help(void)
         "  sync                write files held back to the card",
         "  temp                Pi 4/5: SoC temperature, core clock, throttling, fan (also in cat /dev/board)",
         "  led <green|red> <on|off>   Pi 4; reboot [tryboot], shutdown   (boards with /dev/board)",
-        "  clock <MHz>         Pi 4/5: the cores' frequency, e.g. 1500 or 600; cat /dev/board shows it",
+        "  clock [<MHz>]       the cores' clock and the range allowed; Pi 4/5: set it, e.g. 1500 or 600",
         "  fan <0-255>|auto    Pi 5: the fan at a fixed speed (0 off, 255 full), or by temperature",
         "  usb                 USB devices (from io-usb, the USB server) and which driver has each",
         "  usb camera | l515 | stop   start the video driver for a UVC camera or the L515 lidar; end it",
@@ -1586,18 +1621,31 @@ static void run_line(char *line)
     } else if ((!strcmp(line, "run") || !strcmp(line, "runio")) && *arg) {
         /* run <file> [arg0 [arg1]]; runio gives the program I/O privilege */
         char *rest = strchr(arg, ' ');
+        const char *words = "";             /* numbers for the program's two arguments, or words for its command line */
         long a0 = 0, a1 = 0;
         if (rest) {
             *rest++ = 0;
+            words = rest;
             a0 = strtol(rest, &rest, 0);
             a1 = strtol(rest, 0, 0);
         }
-        int pid = launch(arg, a0, a1, line[3] ? NSK_RUN_IO : 0);           /* on our terminal */
+        int pid = launch_args(arg, a0, a1, line[3] ? NSK_RUN_IO : 0, words);   /* on our terminal */
         if (pid > 0)
             printf("started pid %d\n", pid);
         else
             printf("run: %s: %s (%d)\n", arg, pid == -ENOENT ? "not found" :
                    pid == -ENOEXEC ? "not an aarch64 ELF executable" : "failed", pid);
+    } else if (!strcmp(line, "net_run")) {
+        /* net_run --container <model.tflite> ...: run a TensorFlow Lite model (use net_run) */
+        /* --use_npu: the NPU's driver is part of the program, which then needs I/O privilege */
+        int pid = launch_args("net_run", 0, 0, strstr(arg, "--use_npu") ? NSK_RUN_IO : 0, arg);
+        if (pid <= 0)
+            printf("net_run: cannot start /proc/boot/net_run (%d)\n", pid);
+    } else if (!strcmp(line, "detect")) {
+        /* detect [--frames n] ...: people in a USB camera's pictures (use detect); I/O privilege for the NPU */
+        int pid = launch_args("detect", 0, 0, NSK_RUN_IO, arg);
+        if (pid <= 0)
+            printf("detect: cannot start /proc/boot/detect (%d)\n", pid);
     } else if (!strcmp(line, "fb")) {
         fb_command(arg);
     } else if (!strcmp(line, "use") && *arg) {
@@ -1674,6 +1722,8 @@ static void run_line(char *line)
         } else if (nsk_power(line[0] == 's') == -ENOSYS) {      /* no board server: the firmware (PSCI) */
             printf("%s: this board cannot do it\n", line);
         }
+    } else if (!strcmp(line, "clock") && !*arg) {
+        clock_show();
     } else if (!strcmp(line, "clock") && *arg) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "clock %s", arg);

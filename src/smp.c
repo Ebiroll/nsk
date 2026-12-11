@@ -191,8 +191,22 @@ void smp_start(const void *dtb, int firmware_el)
     kprintf("smp     : %d CPUs online, runmask 0x%x\n", __builtin_popcount(online_cpus), online_cpus);
 }
 
+/* What each CPU says about itself, for /proc/cpuinfo: the ID registers can
+ * only be read on the CPU they describe (and not from EL0). */
+struct cpu_ident cpu_idents[MAX_CPUS];
+
+void cpu_ident_note(int cpu)
+{
+    struct cpu_ident *c = &cpu_idents[cpu];
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(c->midr));
+    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(c->pfr0));
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(c->isar0));
+    __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(c->isar1));
+}
+
 void secondary_main(void)
 {
+    cpu_ident_note(cpu_id());
     mmu_drop_identity();
     __asm__ volatile("msr oslar_el1, xzr; isb");
     gic_cpu_init();

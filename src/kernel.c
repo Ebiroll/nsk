@@ -1932,7 +1932,7 @@ static long kernel_call(struct frame *f)
     case __KER_MSG_SEND_PULSE:
         return k_msg_send_pulse(a0, a1, a2, a3);
     case __KER_NSK_RUN: {
-        char path[64], stdio[NAME_LEN] = "/dev/ser1";
+        char path[CMDLINE_LEN], stdio[NAME_LEN] = "/dev/ser1";      /* the path, and arguments if any */
         if (copy_in_str(current, path, (const char *)a0, sizeof(path)) < 0)
             return -EFAULT;
         if (a4) {
@@ -1952,7 +1952,7 @@ static long kernel_call(struct frame *f)
     }
     case __KER_NSK_RUN_IMAGE: {
         struct nsk_run_image r;
-        char name[64], stdio[NAME_LEN] = "/dev/ser1";
+        char name[CMDLINE_LEN], stdio[NAME_LEN] = "/dev/ser1";
         if (xcopy(0, &r, current, (const void *)a0, sizeof(r)) ||
             copy_in_str(current, name, r.name, sizeof(name)) < 0)
             return -EFAULT;
@@ -2007,6 +2007,13 @@ static long kernel_call(struct frame *f)
             return -EINVAL;
         return xcopy(current, (void *)a0, 0, path, n);
     }
+    case __KER_NSK_CMDLINE: {
+        const char *line = current->proc ? current->proc->cmdline : "";
+        size_t n = strlen(line) + 1;
+        if ((size_t)a1 < n)
+            return -EINVAL;
+        return xcopy(current, (void *)a0, 0, line, n);
+    }
     case __KER_NSK_INFO:
         return k_info(a0, a1, (void *)a2);
     case __KER_MMAP_ANON:
@@ -2022,6 +2029,8 @@ static long kernel_call(struct frame *f)
             xcopy(current, (void *)a1, 0, &phys, sizeof(phys));
         return va;
     }
+    case __KER_NSK_DMA_FREE:
+        return proc_munmap_dma(current->proc, (uint64_t)a0, (size_t)a1);
     case __KER_INTERRUPT_ATTACH_EVENT:
         return k_interrupt_attach_event(a0, (const struct sigevent *)a1, a2);
     case __KER_INTERRUPT_DETACH:

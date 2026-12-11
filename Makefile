@@ -1,4 +1,4 @@
-# nsk -- build with:  make BOARD=virt | virt3 | rpi4 | rpi5 | rock5b   (default: virt)
+# nsk -- build with:  make BOARD=virt | virt3 | rpi4 | rpi5 | rock5b | beagley   (default: virt)
 # Toolchain: clang + ld.lld (any recent LLVM). For GCC set
 #   CC=aarch64-none-elf-gcc LD=aarch64-none-elf-ld OBJCOPY=aarch64-none-elf-objcopy TARGET=
 
@@ -22,15 +22,17 @@ LOAD_ADDR_virt3 := 0x40080000
 LOAD_ADDR_rpi4 := 0x80000
 LOAD_ADDR_rpi5 := 0x200000
 LOAD_ADDR_rock5b := 0x400000
+LOAD_ADDR_beagley := 0x82000000
 IMG_rpi4       := kernel8.img
 IMG_rpi5       := kernel_2712.img
 IMG_virt       := nsk.bin
 IMG_virt3      := nsk.bin
 IMG_rock5b     := nsk.bin
+IMG_beagley    := nsk.bin
 
 LOAD_ADDR := $(LOAD_ADDR_$(BOARD))
 ifeq ($(LOAD_ADDR),)
-$(error unknown BOARD '$(BOARD)', use virt, virt3, rpi4, rpi5 or rock5b)
+$(error unknown BOARD '$(BOARD)', use virt, virt3, rpi4, rpi5, rock5b or beagley)
 endif
 
 O := build/$(BOARD)$(if $(filter 1,$(FP_STRICT)),-strict)
@@ -63,7 +65,11 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect
+# rkboard is the ROCK 5B's board server: /dev/board, the shell's "clock"
+ifeq ($(BOARD),rock5b)
+USER_PROGS  += rkboard
+endif
 USER_BINS   := $(patsubst %,$(O)/user/%,$(USER_PROGS))
 USER_LIB    := $(patsubst user/lib/%.c,$(O)/user/lib/%.o,$(wildcard user/lib/*.c))
 USER_CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \
@@ -165,6 +171,13 @@ endif
 # Image filesystem: packed from the ifs/ directory, or given with IFS=path
 # (for example an image made by QNX's own mkifs).
 IFS ?= $(O)/nsk.ifs
+# The C7x DSP firmware for devthames (j722s-c71_0-fw, j722s-c71_1-fw: built
+# from thames-firmware with TI's compiler) goes into the image as
+# /lib/firmware when a directory holding it is given, or is named firmware/.
+THAMES_FW ?= $(wildcard firmware)
+# Models and input files for net_run go into the image as /lib/models when a
+# directory holding them is given, or is named models/.
+NN_MODELS ?= $(wildcard models)
 # The list of programs is a prerequisite too, so that the image is packed
 # again when a program leaves it (LIBCTEST=1 turned off again).
 IFS_LIST := $(O)/ifs.list
@@ -175,6 +188,10 @@ $(shell mkdir -p $(O); echo "$(USER_BINS)" | cmp -s - $(IFS_LIST) || echo "$(USE
 $(O)/nsk.ifs: tools/mkifs.py tools/usage.py $(shell find ifs) boards/$(BOARD).init.sh $(USER_BINS) $(IFS_LIST)
 	@rm -rf $(O)/ifsroot && cp -a ifs $(O)/ifsroot && mkdir -p $(O)/usage
 	@cp boards/$(BOARD).init.sh $(O)/ifsroot/etc/init.sh
+	@if [ -n "$(NN_MODELS)" ]; then mkdir -p $(O)/ifsroot/lib/models && \
+	    cp $(NN_MODELS)/* $(O)/ifsroot/lib/models/ && echo "  NN   $(NN_MODELS) -> /lib/models"; fi
+	@if [ -n "$(THAMES_FW)" ]; then mkdir -p $(O)/ifsroot/lib/firmware && \
+	    cp $(THAMES_FW)/j722s-c71_*-fw $(O)/ifsroot/lib/firmware/ && echo "  FW   $(THAMES_FW) -> /lib/firmware"; fi
 	@for f in $(USER_BINS); do n=$$(basename $$f); \
 	    if python3 tools/usage.py $$n $(O)/usage/$$n; then \
 	        $(OBJCOPY) --strip-debug --add-section .usage=$(O)/usage/$$n \
@@ -269,6 +286,40 @@ $(O)/user/io-net: $(NET_OBJS) $(WL_OBJS) $(USER_LIB) user/user.ld
 	@echo "  USER io-net (with lwIP and the Wi-Fi driver)"
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(NET_OBJS) $(WL_OBJS) $(USER_LIB)
 
+# net_run runs TensorFlow Lite models with user/nn, which computes scales in
+# floating point: built with the FP registers allowed, as fpbench below.
+NN_CFLAGS := $(filter-out -mgeneral-regs-only,$(USER_CFLAGS)) -Iuser
+# user/nn/rocket: the RK3588's NPU as a delegate (net_run --use_npu), with
+# Mesa's rocket compiler in user/nn/rocket/mesa.
+ROCKET_SRCS := user/nn/rocket/rocket.c $(addprefix user/nn/rocket/mesa/,rkt_ml.c rkt_coefs.c rkt_task.c rkt_regcmd.c)
+ROCKET_OBJS := $(patsubst user/%.c,$(O)/user/%.o,$(ROCKET_SRCS))
+ROCKET_HDRS := $(wildcard user/nn/rocket/*.h user/nn/rocket/mesa/*.h user/nn/rocket/mesa/*/*.h)
+ROCKET_CFLAGS := $(NN_CFLAGS) -Iuser/nn/rocket/mesa -Wno-sign-compare -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-variable
+$(O)/user/nn/rocket/%.o: user/nn/rocket/%.c $(ROCKET_HDRS) user/nn/nn.h $(USER_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  USER $<"
+	@$(CC) $(ROCKET_CFLAGS) -c $< -o $@
+$(O)/user/net_run: user/net_run.c user/nn/nn.c user/nn/nn.h $(ROCKET_OBJS) $(USER_LIB) user/user.ld $(USER_DEPS)
+	@mkdir -p $(O)/user/nn
+	@echo "  USER net_run (with user/nn)"
+	@$(CC) $(NN_CFLAGS) -c user/net_run.c -o $@.o
+	@$(CC) $(NN_CFLAGS) -c user/nn/nn.c -o $(O)/user/nn/nn.o
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(O)/user/nn/nn.o $(ROCKET_OBJS) $(USER_LIB)
+# detect: an SSD model on a USB camera's pictures, with the same libraries
+$(O)/user/detect: user/detect.c user/nn/nn.c user/nn/nn.h $(ROCKET_OBJS) $(USER_LIB) user/user.ld $(USER_DEPS) $(O)/user/net_run
+	@echo "  USER detect (with user/nn)"
+	@$(CC) $(NN_CFLAGS) -c user/detect.c -o $@.o
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(O)/user/nn/nn.o $(ROCKET_OBJS) $(USER_LIB)
+$(O)/user/devrocket: USER_CFLAGS += -Iuser
+$(O)/user/devrocket: user/nn/rocket/rocket_power.h user/nn/rocket/rocket_msg.h
+
+# The same for this PC, to compare with TensorFlow: tools/net_run_check.py.
+# There --use_npu is a dry run: Mesa's compiler runs, the tasks do nothing.
+host-net_run:
+	@mkdir -p build/host
+	cc -O2 -Wall -Wextra -DNN_HOST -Iuser -Iuser/nn/rocket/mesa -Wno-sign-compare -Wno-unused-parameter \
+	   -Wno-unused-but-set-variable -Wno-unused-variable -o build/host/net_run user/net_run.c user/nn/nn.c $(ROCKET_SRCS)
+
 # fpbench measures floating point and SIMD: the one program built to use them
 $(O)/user/fpbench: USER_CFLAGS := $(filter-out -mgeneral-regs-only -ffreestanding,$(USER_CFLAGS)) -ffreestanding
 
@@ -329,4 +380,4 @@ debug: all
 clean:
 	rm -rf build
 
-.PHONY: all run debug clean sdcard
+.PHONY: all run debug clean sdcard host-net_run

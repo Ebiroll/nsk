@@ -21,7 +21,7 @@ The SMP kernel runs on up to four CPUs. QEMU `virt`, `raspi4b` and `raspi5b` pas
 ```sh
 # needs clang, ld.lld, llvm-objcopy (LLVM 14 or newer) and qemu-system-aarch64
 # Ubuntu: sudo apt install clang lld llvm      (optional: gdb-multiarch telnet)
-make BOARD=rpi5                                  # or virt / virt3 / rpi4 / rock5b
+make BOARD=rpi5                                  # or virt / virt3 / rpi4 / rock5b / beagley
 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi5     # also with Ethernet: nc localhost 2323
 # quit QEMU: Ctrl-A x
 ```
@@ -39,7 +39,9 @@ ICOUNT=1 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi4
 
 `-icount` runs every vCPU on one host thread, so the guest is slower in wall-clock time.
 
-`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md).
+`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md). Its NPU runs the convolutions of TensorFlow Lite models (`net_run --use_npu`, MobileNet V1 in 5.5 ms on its three cores; the driver is the server `devrocket`, `/dev/rocket`), and `rkboard` serves `/dev/board` (`clock`, `reboot`). `detect` finds people and things in the pictures of a USB camera (SSD MobileNet V1, 3.6 pictures a second with the NPU) and shows the picture in a terminal that has the kitty graphics protocol. On every board `cat /proc/cpuinfo` lists the running cores in Linux's arm64 form (features decoded from each core's ID registers): see [docs/NN.md](docs/NN.md).
+
+`make BOARD=beagley` builds for the BeagleY-AI (TI AM67A): the basic peripherals (console, GICv3, timers, four CPUs) and `devthames`, which starts the two C7x DSP cores and attaches to their Thames firmware; tested in QEMU with a `beagley-ai` machine added to the QEMU fork (`QEMU=... ./run.sh beagley`), not yet on the board: see [docs/BSP-BEAGLEY.md](docs/BSP-BEAGLEY.md).
 
 ### Debugging
 
@@ -302,7 +304,7 @@ Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sd
 | `ps` | threads, priorities (`*` = inherited), states, stack size, `fp` = owns an FP context, CPU time; registered names; switch counts and free memory |
 | `top` (or `htop`) | a live, htop-style view, redrawn every second: a bar per CPU (what that CPU's idle thread did not use), bars for process memory and kernel heap, then the threads, busiest first, with their CPU share since the last redraw and the CPU each runs on (`ON`, with `=` if the thread is pinned to it). Enter quits. Needs a terminal that understands ANSI escapes (ssh, telnet, any serial terminal) |
 | `free` | memory: the page pool processes draw from (about 890 MiB on the Pi boards) and the kernel heap, each as total, used and free; threads and processes |
-| `clock <MHz>` | Pi 4: the frequency of the cores, e.g. `clock 1500`. Left alone, the firmware runs them at 1500 MHz for about the first minute and at 600 MHz from then on, which keeps the board cool and makes it two and a half times slower; `cat /dev/board` shows the frequency and the temperature |
+| `clock [<MHz>]` | Without a number: the cores' clock now and the range allowed (every board with `/dev/board`; on the ROCK 5B it is fixed). Pi 4/5: set the frequency of the cores, e.g. `clock 1500`. Left alone, the firmware runs them at 1500 MHz for about the first minute and at 600 MHz from then on, which keeps the board cool and makes it two and a half times slower; `cat /dev/board` shows the frequency and the temperature |
 | `send <text>` | `MsgSend` to the echo server, which replies with the text in upper case |
 | `bench` | 1000 message round trips |
 | `spin <prio> <ms>` | busy RR thread. `spin 5 3000` runs under the console (priority 20). `spin 25 3000` starves the console until the thread exits. |
@@ -636,6 +638,8 @@ third_party/fatfs/         FatFs R0.15a (ChaN, BSD-style licence), unchanged; ou
 tools/tunnel-server.py     the public end of the reverse tunnel: run it on a machine anyone can reach
 tools/netupdate.py         host tool: send a new image to a running board, reboot it (`--tryboot`: boot it once)
 tools/tftpd.py             host tool: read-only TFTP server, for U-Boot on the ROCK 5B to load nsk.bin from
+docs/BSP-BEAGLEY.md        BeagleY-AI: what is supported, booting from U-Boot, the QEMU machine
+docs/NN.md                 TensorFlow Lite models without TensorFlow Lite: user/nn and the net_run command
 docs/UBOOT-ROCK5B.md       ROCK 5B: U-Boot in SPI flash, and a boot order that starts NSK by itself
 tools/ext4test.c           host test of the ext2/3/4 reader: `cc -o ext4test tools/ext4test.c`, then `ext4test image.img dir [auto]` compares an image made by `mke2fs -d dir` with `dir`
 tools/mksd.sh              host tool: an SD card image for QEMU

@@ -250,6 +250,20 @@ void *nsk_dma_alloc_cached(size_t len, uint64_t *phys)
     return (void *)r;
 }
 
+/* Give back what nsk_dma_alloc() or nsk_dma_alloc_cached() returned, all of
+ * it: only once the device no longer reads or writes it. (Memory that is
+ * not given back stays lost when the program ends: the kernel cannot know
+ * that the device has stopped.) */
+int nsk_dma_free(void *p, size_t len)
+{
+    long r = __kercall(__KER_NSK_DMA_FREE, (long)p, (long)len, 0, 0, 0);
+    if (r < 0) {
+        errno = (int)-r;
+        return -1;
+    }
+    return 0;
+}
+
 /* Write the cache's copy of [p, p+len) to memory and forget it. */
 void nsk_dma_sync(const void *p, size_t len)
 {

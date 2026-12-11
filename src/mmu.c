@@ -294,17 +294,69 @@ void *page_alloc(void)                  /* zeroed, kernel virtual address */
     return p;
 }
 
+/* Runs of contiguous pages that a driver gave back with nsk_dma_free():
+ * kept as runs, so that the next page_alloc_contig() can have them again
+ * (single freed pages are in no order and are of no use to it). */
+#define NEXTENTS 128
+static struct { uint64_t pa; size_t pages; } extents[NEXTENTS];
+
+void page_free(void *p);
+
+void page_free_contig(void *mem, size_t pages)
+{
+    uint64_t pa = V2P(mem);
+    int slot = -1;
+    pool_nfree += pages;
+    for (int again = 1; again;) {               /* join it with the runs it touches */
+        again = 0;
+        for (int i = 0; i < NEXTENTS; i++) {
+            if (!extents[i].pages)
+                continue;
+            if (extents[i].pa + extents[i].pages * PAGE_SIZE == pa) {
+                pa = extents[i].pa;
+            } else if (pa + pages * PAGE_SIZE != extents[i].pa) {
+                continue;
+            }
+            pages += extents[i].pages;
+            extents[i].pages = 0;
+            again = 1;
+        }
+    }
+    for (int i = 0; i < NEXTENTS && slot < 0; i++)
+        if (!extents[i].pages)
+            slot = i;
+    if (slot < 0) {                             /* no room to remember it: single pages then */
+        pool_nfree -= pages;
+        for (size_t i = 0; i < pages; i++)
+            page_free((uint8_t *)P2V(pa) + i * PAGE_SIZE);
+        return;
+    }
+    extents[slot].pa = pa;
+    extents[slot].pages = pages;
+}
+
 /* `pages` physically contiguous pages, zeroed and flushed out of the data
- * cache. Only never-used memory is contiguous, so this can fail while
- * single pages are still available. */
+ * cache: a run given back before, or never-used memory. So this can fail
+ * while single pages are still available. */
 void *page_alloc_contig(size_t pages)
 {
     uint64_t bytes = pages * PAGE_SIZE;
-    skip_hole(bytes);                   /* (the pages before the hole are then not used) */
-    if (!pages || pool_next >= pool_end || pool_end - pool_next < bytes)
+    uint8_t *p = 0;
+    if (!pages)
         return 0;
-    uint8_t *p = P2V(pool_next);
-    pool_next += bytes;
+    for (int i = 0; i < NEXTENTS && !p; i++)
+        if (extents[i].pages >= pages) {
+            p = P2V(extents[i].pa);
+            extents[i].pa += bytes;
+            extents[i].pages -= pages;
+        }
+    if (!p) {
+        skip_hole(bytes);               /* (the pages before the hole are then not used) */
+        if (pool_next >= pool_end || pool_end - pool_next < bytes)
+            return 0;
+        p = P2V(pool_next);
+        pool_next += bytes;
+    }
     pool_nfree -= pages;
     memset(p, 0, bytes);
     for (uint64_t off = 0; off < bytes; off += 64)
@@ -371,6 +423,21 @@ int mmu_user_map_device(struct process *p, uint64_t va, uint64_t pa)
     return 0;
 }
 
+/* Map one page of the RAM set aside for the board's other processors (the
+ * board header's SHARED_MEM range) at va: ordinary memory, uncached, never
+ * a page from the pool, so it is not freed with the process. */
+int mmu_user_map_shared(struct process *p, uint64_t va, uint64_t pa)
+{
+    uint64_t *e = user_pte(p, va, 1);
+    if (!e)
+        return -ENOMEM;
+    if (*e & 1)
+        return -EINVAL;
+    *e = pa | ATTR_IDX(2) | AF | SH_INNER | NG | AP_USER | PXN | UXN | SW_DEVICE | DESC_PAGE;
+    __asm__ volatile("dsb ishst" ::: "memory");
+    return 0;
+}
+
 /* Map one page of DMA memory at va: ordinary RAM, but uncached, so that
  * the device and the driver always see the same bytes. The kernel never
  * touches it through its own (cached) mapping while it is mapped here. */
@@ -414,6 +481,30 @@ void mmu_user_unmap(struct process *p, uint64_t va, size_t pages)
     }
 }
 
+/* Take DMA memory out of a process again: `pages` pages at va that were
+ * mapped by one mmu_user_map_dma() run, so they are contiguous. Returns the
+ * first page (kernel address), or NULL if that is not what is there, and
+ * then nothing is changed. */
+void *mmu_user_unmap_dma(struct process *p, uint64_t va, size_t pages)
+{
+    uint64_t first = 0;
+    for (size_t i = 0; i < pages; i++) {
+        uint64_t *e = user_pte(p, va + i * PAGE_SIZE, 0);
+        if (!e || !(*e & 1) || !(*e & SW_DMA))
+            return 0;
+        if (i == 0)
+            first = *e & ADDR_MASK;
+        else if ((*e & ADDR_MASK) != first + i * PAGE_SIZE)
+            return 0;
+    }
+    for (size_t i = 0; i < pages; i++) {
+        uint64_t a = va + i * PAGE_SIZE;
+        *user_pte(p, a, 0) = 0;
+        __asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" :: "r"(a >> 12) : "memory");
+    }
+    return P2V(first);
+}
+
 /* The first mapped page of ordinary memory at or after va, or ~0 if there
  * is none: how a dumper finds what a process has. */
 uint64_t mmu_user_next(struct process *p, uint64_t va)
@@ -441,7 +532,8 @@ uint64_t mmu_user_next(struct process *p, uint64_t va)
  * Ethernet controller writing into those pages. Back in the pool they would
  * be handed to another process or to the kernel and be overwritten there
  * (this froze the ROCK 5B when a running camera driver was slain). So they
- * are lost until the next boot: a few MB per driver start. */
+ * are lost until the next boot: a few MB per driver start. A driver that
+ * has stopped its device gives them back itself: nsk_dma_free(). */
 void mmu_user_destroy(struct process *p)
 {
     if (this_cpu()->ttbr0 == V2P(p->l1))

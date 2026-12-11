@@ -291,11 +291,18 @@ long proc_mmap_device(struct process *p, uint64_t pa, size_t len)
 #else
     uint64_t ours_end = RAM_BASE + RAM_SIZE;
 #endif
-    if (first < ours_end && end > RAM_BASE)
+    int shared = 0;
+#ifdef SHARED_MEM_BASE
+    /* RAM the board keeps out of the pool for its other processors (their
+     * firmware and the memory they share with us): mapped as memory. */
+    shared = first >= SHARED_MEM_BASE && end <= SHARED_MEM_END;
+#endif
+    if (!shared && first < ours_end && end > RAM_BASE)
         return -EINVAL;
     uint64_t va = p->dev_next;
     for (uint64_t off = 0; off < end - first; off += PAGE_SIZE) {
-        int r = mmu_user_map_device(p, va + off, first + off);
+        int r = shared ? mmu_user_map_shared(p, va + off, first + off)
+                       : mmu_user_map_device(p, va + off, first + off);
         if (r)
             return r;
     }
@@ -364,20 +371,55 @@ long proc_mmap_dma(struct process *p, size_t len, uint64_t *phys, int cached)
     return (long)va;
 }
 
-/* Start the program at `path` in a new process. Returns its pid. */
-int proc_spawn(const char *path, long arg0, long arg1, int io, const char *stdio)
+/* Give DMA memory back: the whole of one proc_mmap_dma() allocation, which
+ * the driver's device must no longer be using. */
+long proc_munmap_dma(struct process *p, uint64_t va, size_t len)
+{
+    size_t pages = ALIGN_UP(len, PAGE_SIZE) / PAGE_SIZE;
+    if (!p || !p->io)
+        return -EPERM;
+    if (!len || pages > 1024 || (va & (PAGE_SIZE - 1)) || va < USER_DEV_BASE || va + pages * PAGE_SIZE > p->dev_next)
+        return -EINVAL;
+    void *mem = mmu_user_unmap_dma(p, va, pages);
+    if (!mem)
+        return -EINVAL;
+    page_free_contig(mem, pages);
+    return 0;
+}
+
+/* The program's path: a command line up to its first space. */
+static int cmdline_path(const char *cmdline, char *path, size_t size)
+{
+    size_t n = 0;
+    while (cmdline[n] && cmdline[n] != ' ' && n < size - 1) {
+        path[n] = cmdline[n];
+        n++;
+    }
+    path[n] = 0;
+    return cmdline[n] && cmdline[n] != ' ' ? -1 : 0;        /* -1: longer than a path may be */
+}
+
+/* Start a program in a new process. `cmdline` is the program's path in the
+ * image filesystem and, after a space, arguments if any: the process can
+ * ask for the whole line (nsk_cmdline). Returns its pid. */
+int proc_spawn(const char *cmdline, long arg0, long arg1, int io, const char *stdio)
 {
     struct ifs_entry f;
+    char path[64];
+    if (cmdline_path(cmdline, path, sizeof(path)))
+        return -ENOENT;
     if (ifs_lookup(path, &f) || !S_ISREG(f.mode))
         return -ENOENT;
-    return proc_spawn_image(f.data, f.size, path, arg0, arg1, io, stdio);
+    return proc_spawn_image(f.data, f.size, cmdline, arg0, arg1, io, stdio);
 }
 
 /* The same from an ELF image anywhere in kernel memory: the image
  * filesystem, or a copy of a file a program read from the SD card. */
-int proc_spawn_image(const uint8_t *image, size_t image_size, const char *path, long arg0, long arg1,
+int proc_spawn_image(const uint8_t *image, size_t image_size, const char *cmdline, long arg0, long arg1,
                      int io, const char *stdio)
 {
+    char path[64];
+    cmdline_path(cmdline, path, sizeof(path));      /* too long: the name is cut, no more */
     struct { const uint8_t *data; size_t size; } f = { image, image_size };
     struct elf64_ehdr eh;
 
@@ -404,6 +446,8 @@ int proc_spawn_image(const uint8_t *image, size_t image_size, const char *path, 
     p->io = io;
     for (size_t i = 0; i < NAME_LEN - 1 && stdio[i]; i++)
         p->stdio[i] = stdio[i];
+    for (size_t i = 0; i < CMDLINE_LEN - 1 && cmdline[i]; i++)
+        p->cmdline[i] = cmdline[i];
     p->dev_next = USER_DEV_BASE;
     p->mmap_next = USER_MMAP_BASE;
 

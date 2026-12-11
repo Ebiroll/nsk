@@ -41,9 +41,11 @@ void kmain(uint64_t dtb_pa, int firmware_el)
 
     uint64_t midr;
     __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
+    cpu_ident_note(0);
     kprintf("cpu     : MIDR %lx (%s), entered at EL%d, running at EL%d\n", midr,
             ((midr >> 4) & 0xfff) == 0xd0b ? "Cortex-A76" :
             ((midr >> 4) & 0xfff) == 0xd08 ? "Cortex-A72" :
+            ((midr >> 4) & 0xfff) == 0xd03 ? "Cortex-A53" :
             ((midr >> 4) & 0xfff) == 0xd05 ? "Cortex-A55" : "?", firmware_el, current_el());
     kprintf("image   : %p - %p (physical %lx)\n", __image_start, __image_end,
             V2P(__image_start));
