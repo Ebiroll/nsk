@@ -316,12 +316,12 @@ void *mmap_device_memory(void *addr, size_t len, int prot, int flags, uint64_t p
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset)
 {
-    (void)prot; (void)offset;
+    (void)offset;
     if (addr || !(flags & MAP_ANON) || fd != NOFD) {    /* no files, no fixed addresses */
         errno = EINVAL;
         return MAP_FAILED;
     }
-    long r = __kercall(__KER_MMAP_ANON, (long)len, 0, 0, 0, 0);
+    long r = __kercall(__KER_MMAP_ANON, (long)len, (prot & PROT_EXEC) ? 1 : 0, 0, 0, 0);
     if (r < 0) {
         errno = (int)-r;
         return MAP_FAILED;

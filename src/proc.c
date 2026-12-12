@@ -313,8 +313,10 @@ long proc_mmap_device(struct process *p, uint64_t pa, size_t len)
 
 /* mmap(MAP_ANON): `len` bytes of zeroed, private memory for a process.
  * Pages are allocated at once, not on first touch. Addresses are handed
- * out upwards and not reused; with 39-bit addresses that lasts. */
-long proc_mmap_anon(struct process *p, size_t len)
+ * out upwards and not reused; with 39-bit addresses that lasts. With `exec`
+ * (PROT_EXEC) EL0 may also run code there: a program that loads code at run
+ * time (user/solib) writes it and then cleans the caches itself. */
+long proc_mmap_anon(struct process *p, size_t len, int exec)
 {
     size_t pages = ALIGN_UP(len, PAGE_SIZE) / PAGE_SIZE;
     if (!p || !len || pages > (256UL << 20) / PAGE_SIZE)
@@ -324,7 +326,7 @@ long proc_mmap_anon(struct process *p, size_t len)
     uint64_t va = p->mmap_next;
     for (size_t i = 0; i < pages; i++) {
         void *page = page_alloc();
-        if (!page || mmu_user_map(p, va + i * PAGE_SIZE, page, 1, 0)) {
+        if (!page || mmu_user_map(p, va + i * PAGE_SIZE, page, 1, exec)) {
             if (page) page_free(page);
             mmu_user_unmap(p, va, i);
             return -ENOMEM;
@@ -348,12 +350,13 @@ long proc_munmap(struct process *p, uint64_t va, size_t len)
 /* DMA memory for a driver: physically contiguous, uncached, with its
  * physical address reported so it can be given to the device. (QNX:
  * mmap() with MAP_PHYS | MAP_ANON, then mem_offset().) */
+#define DMA_MAX_PAGES 16384                 /* one allocation: 64 MiB (a model's weights for the NPU) */
 long proc_mmap_dma(struct process *p, size_t len, uint64_t *phys, int cached)
 {
     if (!p || !p->io)
         return -EPERM;
     size_t pages = ALIGN_UP(len, PAGE_SIZE) / PAGE_SIZE;
-    if (!len || pages > 1024)
+    if (!len || pages > DMA_MAX_PAGES)
         return -EINVAL;
     uint8_t *mem = page_alloc_contig(pages);
     if (!mem)
@@ -379,7 +382,7 @@ long proc_munmap_dma(struct process *p, uint64_t va, size_t len)
     size_t pages = ALIGN_UP(len, PAGE_SIZE) / PAGE_SIZE;
     if (!p || !p->io)
         return -EPERM;
-    if (!len || pages > 1024 || (va & (PAGE_SIZE - 1)) || va < USER_DEV_BASE || va + pages * PAGE_SIZE > p->dev_next)
+    if (!len || pages > DMA_MAX_PAGES || (va & (PAGE_SIZE - 1)) || va < USER_DEV_BASE || va + pages * PAGE_SIZE > p->dev_next)
         return -EINVAL;
     void *mem = mmu_user_unmap_dma(p, va, pages);
     if (!mem)

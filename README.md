@@ -464,6 +464,9 @@ The kernel lives in the upper half of the address space and each process gets it
 | `devtest` | exercises the driver calls, then exits holding a name, a channel and an interrupt |
 | `mathtest` | the math library: 566 checks of `<math.h>`, `strtod` and `printf("%f")`. See "C++ and the math library" |
 | `cxxtest` | C++17 with libc++: constructors, `new`, `thread_local`, containers, `std::thread`. Only in the image when libc++ has been fetched |
+| `rknn_load [--lib <dir>] [--model <file.rknn>] [--input <file>] [--run]` | loads Rockchip's closed RKNN runtime (`librknnrt.so`, a Linux library for the RK3588's NPU) from files into itself and calls it; with `devrknpu` running it runs the model on the NPU (`runio rknn_load ...`). The runtime is not part of NSK. See [docs/RKNN.md](docs/RKNN.md) |
+| `runio rknn_demo [<model.rknn> [<picture>]]`, `rknn_demo_cxx` | examples of inference with the RKNN API in a C and a C++ program of one's own (built when `tools/get-rknn.sh` has fetched Rockchip's header); see "In a program of your own" in [docs/RKNN.md](docs/RKNN.md) |
+| `runio devrknpu` | the NPU's driver for the RKNN runtime (ROCK 5B), serves `/dev/rknpu`; takes the place of `devrocket` (`slay devrocket` first, `runio devrocket` to go back) |
 | `kitty` | draws a 320x240 test pattern in the terminal with the kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole). Instant under QEMU; about half a minute at 115200 baud |
 
 `user/lib` is a small C library, and `user/include` its headers, so programs are ordinary C with `int main(void)`:
@@ -511,6 +514,8 @@ nsk# run cxxtest
 ```
 
 [docs/CXX.md](docs/CXX.md) has the checklist of what works and what is next, how to build your own program, how the runtime pieces work, and sizes.
+
+**Linux shared libraries.** A program can also load aarch64 Linux shared objects from files and call them: `user/solib` is a loader with the part of glibc such a library expects, made for Rockchip's RKNN runtime (`rknn_load`). See [docs/RKNN.md](docs/RKNN.md).
 
 ### Synchronisation objects
 
@@ -659,6 +664,7 @@ tools/tftpd.py             host tool: read-only TFTP server, for U-Boot on the R
 docs/BSP-BEAGLEY.md        BeagleY-AI: what is supported, booting from U-Boot, the QEMU machine
 docs/TRACE.md              the event trace: `trace live`, snapshots around a trigger, files for Perfetto
 docs/NN.md                 TensorFlow Lite models without TensorFlow Lite: user/nn and the net_run command
+docs/RKNN.md               Rockchip's RKNN runtime (librknnrt.so) loaded into an NSK program: user/solib, rknn_load
 docs/UBOOT-ROCK5B.md       ROCK 5B: U-Boot in SPI flash, and a boot order that starts NSK by itself
 tools/ext4test.c           host test of the ext2/3/4 reader: `cc -o ext4test tools/ext4test.c`, then `ext4test image.img dir [auto]` compares an image made by `mke2fs -d dir` with `dir`
 tools/mksd.sh              host tool: an SD card image for QEMU

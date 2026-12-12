@@ -2049,7 +2049,7 @@ static long kernel_call(struct frame *f)
     case __KER_NSK_INFO:
         return k_info(a0, a1, (void *)a2);
     case __KER_MMAP_ANON:
-        return proc_mmap_anon(current->proc, (size_t)a0);
+        return proc_mmap_anon(current->proc, (size_t)a0, a1 == 1);
     case __KER_MUNMAP:
         return proc_munmap(current->proc, (uint64_t)a0, (size_t)a1);
     case __KER_MMAP_DMA: {

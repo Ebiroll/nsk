@@ -8,6 +8,7 @@ extern "C" {
 #define MAP_FAILED      ((void *)-1)
 #define PROT_READ       1
 #define PROT_WRITE      2
+#define PROT_EXEC       4       /* code may run there (anonymous memory): see user/solib */
 #define PROT_NOCACHE    0x800
 #define MAP_PRIVATE     0x02
 #define MAP_ANON        0x80000

@@ -119,3 +119,5 @@ A C program that wants it is listed in `FP_PROGS` in `cxx.mk` (C++ programs get 
 Other programs are built as before; in them `%f` is not available.
 
 `user/mathtest.c` is the test (`run mathtest`, and at every boot): exact cases, constants, 25 functions against a table of 515 values computed with glibc, and `strtod` and `printf` round trips. The worst error it sees is 2 ulp, in `cbrt`, and there musl is the one that is right.
+
+A program can also load C++ libraries built for Linux (GNU libstdc++ with exceptions, as shared objects) at run time: see [RKNN.md](RKNN.md).

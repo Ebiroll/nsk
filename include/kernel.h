@@ -247,7 +247,7 @@ int   proc_spawn_image(const uint8_t *image, size_t size, const char *cmdline, l
                        int io, const char *stdio);
 long  proc_mmap_dma(struct process *p, size_t len, uint64_t *phys, int cached);
 long  proc_munmap_dma(struct process *p, uint64_t va, size_t len);
-long  proc_mmap_anon(struct process *p, size_t len);
+long  proc_mmap_anon(struct process *p, size_t len, int exec);
 long  proc_munmap(struct process *p, uint64_t va, size_t len);
 long  proc_mmap_device(struct process *p, uint64_t pa, size_t len);
 int   user_ok(struct thread *t, const void *p, size_t n, int write);

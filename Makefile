@@ -173,6 +173,8 @@ endif
 
 # floating-point programs, the math library and C++: mathtest, cxxtest
 include cxx.mk
+# Rockchip's RKNN runtime loaded into an NSK program: user/solib, rknn_load
+include rknn.mk
 
 # Image filesystem: packed from the ifs/ directory, or given with IFS=path
 # (for example an image made by QNX's own mkifs).
@@ -198,6 +200,7 @@ $(O)/nsk.ifs: tools/mkifs.py tools/usage.py $(shell find ifs) boards/$(BOARD).in
 	    cp $(NN_MODELS)/* $(O)/ifsroot/lib/models/ && echo "  NN   $(NN_MODELS) -> /lib/models"; fi
 	@if [ -n "$(THAMES_FW)" ]; then mkdir -p $(O)/ifsroot/lib/firmware && \
 	    cp $(THAMES_FW)/j722s-c71_*-fw $(O)/ifsroot/lib/firmware/ && echo "  FW   $(THAMES_FW) -> /lib/firmware"; fi
+	@$(RKNN_IFS_CMD)
 	@for f in $(USER_BINS); do n=$$(basename $$f); \
 	    if python3 tools/usage.py $$n $(O)/usage/$$n; then \
 	        $(OBJCOPY) --strip-debug --add-section .usage=$(O)/usage/$$n \
