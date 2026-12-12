@@ -1646,6 +1646,22 @@ static void run_line(char *line)
         int pid = launch_args("detect", 0, 0, NSK_RUN_IO, arg);
         if (pid <= 0)
             printf("detect: cannot start /proc/boot/detect (%d)\n", pid);
+    } else if (!strcmp(line, "trace")) {
+        /* trace start | live | trigger ... | snap | serve: the kernel's event trace (use trace) */
+        /* "trace run <program>" starts the program itself, so it gets the privilege we would give */
+        int pid = launch_args("trace", 0, 0, !strncmp(arg, "run ", 4) ? NSK_RUN_IO : 0, arg);
+        if (pid <= 0)
+            printf("trace: cannot start /proc/boot/trace (%d)\n", pid);
+    } else if (!strcmp(line, "skeleton")) {
+        /* skeleton [--frames n] ...: people and their skeletons in a USB camera's pictures (use skeleton) */
+        int pid = launch_args("skeleton", 0, 0, 0, arg);
+        if (pid <= 0)
+            printf("skeleton: cannot start /proc/boot/skeleton (%d)\n", pid);
+    } else if (!strcmp(line, "santa")) {
+        /* santa [--frames n] ...: a red hat on everybody in a USB camera's pictures (use santa) */
+        int pid = launch_args("santa", 0, 0, 0, arg);
+        if (pid <= 0)
+            printf("santa: cannot start /proc/boot/santa (%d)\n", pid);
     } else if (!strcmp(line, "fb")) {
         fb_command(arg);
     } else if (!strcmp(line, "use") && *arg) {

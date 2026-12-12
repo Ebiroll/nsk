@@ -1,0 +1,27 @@
+musl's math library, as used by NSK
+===================================
+
+Origin:   musl 1.2.5, https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          sha256 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+Licence:  MIT, see COPYRIGHT (musl's file, unchanged). Parts of src/math come
+          from FreeBSD's msun and from ARM's optimized routines; COPYRIGHT
+          names them.
+
+Taken, unchanged:
+  src/math/*.c, *.h     the double and float functions, and the aarch64
+                        versions (src/math/aarch64/*.c) in place of the generic
+                        file of the same name where musl has one
+  src/fenv/             the generic C files and aarch64's fenv.s
+
+Left out:
+  the long double functions (*l.c), nexttoward: long double is 128 bits on
+  aarch64 and NSK has no soft-float support for it
+
+Added for NSK:
+  nsk/features.h        the few macros musl's sources expect from its
+  nsk/endian.h          internal headers
+
+The public headers are user/include/math.h and fenv.h, made from musl's.
+The build is in cxx.mk (LIBM_CFLAGS): -std=c99 -frounding-math
+-fno-strict-aliasing -ffp-contract=off, into $(O)/user/libm.a.
+The functions do not set errno. The test is user/mathtest.c.

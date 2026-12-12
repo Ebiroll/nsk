@@ -19,6 +19,8 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include "nn.h"
 
 /* ---- the model file ---- */
@@ -28,6 +30,9 @@ enum {                              /* BuiltinOperator */
     OP_DEQUANTIZE = 6, OP_FULLY_CONNECTED = 9, OP_LOGISTIC = 14, OP_MAX_POOL_2D = 17, OP_MUL = 18,
     OP_RELU = 19, OP_RELU6 = 21, OP_RESHAPE = 22, OP_RESIZE_BILINEAR = 23, OP_SOFTMAX = 25, OP_PAD = 34,
     OP_MEAN = 40, OP_SQUEEZE = 43, OP_QUANTIZE = 114, OP_HARD_SWISH = 117, OP_CUSTOM = 32,
+    OP_GATHER = 36, OP_TRANSPOSE = 39, OP_SUB = 41, OP_STRIDED_SLICE = 45, OP_TOPK_V2 = 48, OP_CAST = 53,
+    OP_LESS = 58, OP_TILE = 69, OP_REDUCE_MAX = 82, OP_FLOOR_MOD = 95, OP_RESIZE_NEAREST_NEIGHBOR = 97,
+    OP_GATHER_ND = 107, OP_BATCH_MATMUL = 126,
 };
 static const struct { int code; const char *name; } op_names[] = {
     { OP_ADD, "ADD" }, { OP_AVERAGE_POOL_2D, "AVERAGE_POOL_2D" }, { OP_CONCATENATION, "CONCATENATION" },
@@ -36,6 +41,11 @@ static const struct { int code; const char *name; } op_names[] = {
     { OP_MUL, "MUL" }, { OP_RELU, "RELU" }, { OP_RELU6, "RELU6" }, { OP_RESHAPE, "RESHAPE" },
     { OP_RESIZE_BILINEAR, "RESIZE_BILINEAR" }, { OP_SOFTMAX, "SOFTMAX" }, { OP_PAD, "PAD" }, { OP_MEAN, "MEAN" },
     { OP_SQUEEZE, "SQUEEZE" }, { OP_QUANTIZE, "QUANTIZE" }, { OP_HARD_SWISH, "HARD_SWISH" }, { OP_CUSTOM, "CUSTOM" },
+    { OP_GATHER, "GATHER" }, { OP_TRANSPOSE, "TRANSPOSE" }, { OP_SUB, "SUB" }, { OP_STRIDED_SLICE, "STRIDED_SLICE" },
+    { OP_TOPK_V2, "TOPK_V2" }, { OP_CAST, "CAST" }, { OP_LESS, "LESS" }, { OP_TILE, "TILE" },
+    { OP_REDUCE_MAX, "REDUCE_MAX" }, { OP_FLOOR_MOD, "FLOOR_MOD" },
+    { OP_RESIZE_NEAREST_NEIGHBOR, "RESIZE_NEAREST_NEIGHBOR" }, { OP_GATHER_ND, "GATHER_ND" },
+    { OP_BATCH_MATMUL, "BATCH_MATMUL" },
 };
 enum { PAD_SAME = 0, PAD_VALID = 1 };
 enum { ACT_NONE = 0, ACT_RELU = 1, ACT_RELU_N1_TO_1 = 2, ACT_RELU6 = 3 };
@@ -69,11 +79,14 @@ struct op {
     int         activation, pad_h_after, pad_w_after;
     int         delegated;          /* 1: starts a delegate's run, 2: inside one */
     void       *delegate_run;
-    int        *ins;                /* CONCATENATION: all its inputs (in[] holds the first three) */
+    int        *ins;                /* all its inputs (in[] holds the first three) */
     unsigned    nins;
     int         axis;
     uint8_t    *lut;                /* LOGISTIC: the output for every input value */
-    int         outs[4];            /* detection post-processing: boxes, classes, scores, how many */
+    int         outs[4];            /* all its outputs: detection post-processing has four, TOPK_V2 two */
+    float      *fw;                 /* float kernels (nn_float.h): the weights in the kernel's order */
+    int         p[12];              /*   and what else the kernel needs, see there */
+    float       beta;
     struct detect_options {
         int   max_detections, num_classes;
         float score_threshold, iou_threshold, y_scale, x_scale, h_scale, w_scale;
@@ -93,7 +106,12 @@ struct nn_model {
     char        error[160];
     uint64_t  (*now_us)(void);
     const struct nn_delegate *delegate;
+    int         lean;               /* nn_load_lean(): tensors between operations share memory */
+    void      **pool;               /*   that memory */
+    unsigned    npool;
 };
+
+static uint8_t pending;             /* lean: stands for an output's memory until all operations are read */
 
 static uint32_t rd(nn_model *m, uint64_t at, unsigned bytes)
 {
@@ -738,7 +756,7 @@ static const char *prepare_softmax(nn_model *m, struct op *o, uint32_t options)
 
 static size_t element_size(int type)
 {
-    return type == NN_UINT8 || type == NN_INT8 ? 1 : type == NN_INT32 || type == NN_FLOAT32 ? 4 :
+    return type == NN_UINT8 || type == NN_INT8 || type == NN_BOOL ? 1 : type == NN_INT32 || type == NN_FLOAT32 ? 4 :
            type == NN_INT64 ? 8 : 0;
 }
 #define element_size_of(t) element_size((t)->info.type)
@@ -895,6 +913,8 @@ static const char *prepare_detection(nn_model *m, struct op *o, uint32_t table)
     return 0;
 }
 
+#include "nn_float.h"
+
 static const char *op_name(int code)
 {
     for (unsigned i = 0; i < sizeof(op_names) / sizeof(op_names[0]); i++)
@@ -1001,26 +1021,23 @@ static const char *read_operations(nn_model *m, uint32_t model, uint32_t graph)
         uint32_t nin = vector(m, table, 1, &at);
         if (nin > 64)
             return fail(m, "operation", "more than 64 inputs", (int)i);
-        if (o->code == OP_CONCATENATION) {
-            o->ins = malloc(sizeof(int) * (nin ? nin : 1));
-            if (!o->ins)
-                return "out of memory";
-            o->nins = nin;
-        }
+        o->ins = malloc(sizeof(int) * (nin ? nin : 1));
+        if (!o->ins)
+            return "out of memory";
+        o->nins = nin;
         for (uint32_t k = 0; k < nin; k++) {
             int t = (int)rd(m, at + 4 * k, 4);
-            if (t >= (int)m->ntensors || (o->ins && (t < 0 || !T(m, t)->data)))
+            if (t >= (int)m->ntensors || t < -1 || (o->code == OP_CONCATENATION && (t < 0 || !T(m, t)->data)))
                 return fail(m, "operation", "names a tensor the file does not have, or that nothing has written",
                             (int)i);
             if (k < 3)
                 o->in[k] = t;
-            if (o->ins)
-                o->ins[k] = t;
+            o->ins[k] = t;
         }
         uint32_t nout = vector(m, table, 2, &at);
         if (nout)
             o->out = (int)rd(m, at, 4);
-        if (o->in[0] < 0 || o->out < 0 || o->out >= (int)m->ntensors || nout != (detection ? 4u : 1u))
+        if (o->in[0] < 0 || o->out < 0 || o->out >= (int)m->ntensors || nout != (detection ? 4u : o->code == OP_TOPK_V2 ? 2u : 1u))
             return fail(m, "operation", "not one output and at least one input", (int)i);
         for (uint32_t k = 0; k < nout; k++) {
             int t = (int)rd(m, at + 4 * k, 4);
@@ -1032,7 +1049,7 @@ static const char *read_operations(nn_model *m, uint32_t model, uint32_t graph)
                 return fail(m, "operation", "writes to a constant", (int)i);
             if (!out->info.bytes)
                 return fail(m, "operation", "an output of a data type not provided", (int)i);
-            out->data = calloc(1, out->info.bytes);
+            out->data = m->lean ? &pending : calloc(1, out->info.bytes);
             out->owned = 1;
             if (!out->data)
                 return "out of memory";
@@ -1042,15 +1059,43 @@ static const char *read_operations(nn_model *m, uint32_t model, uint32_t graph)
             return fail(m, "operation", "reads a tensor nothing has written", (int)i);
 
         uint32_t options = follow(m, field(m, table, 4));
+        const int floats = T(m, o->in[0])->info.type == NN_FLOAT32;
         const char *bad;
         switch (o->code) {
-        case OP_CONV_2D:            bad = prepare_conv(m, o, options, 0); break;
-        case OP_DEPTHWISE_CONV_2D:  bad = prepare_conv(m, o, options, 1); break;
+        case OP_CONV_2D:
+        case OP_DEPTHWISE_CONV_2D:
+            bad = floats ? prepare_conv_f(m, o, options, o->code == OP_DEPTHWISE_CONV_2D)
+                         : prepare_conv(m, o, options, o->code == OP_DEPTHWISE_CONV_2D);
+            break;
         case OP_AVERAGE_POOL_2D:    bad = prepare_pool(m, o, options); break;
-        case OP_ADD:                bad = prepare_add(m, o, options); break;
-        case OP_SOFTMAX:            bad = prepare_softmax(m, o, options); break;
-        case OP_CONCATENATION:      bad = prepare_concat(m, o, options); break;
-        case OP_LOGISTIC:           bad = prepare_logistic(m, o); break;
+        case OP_ADD:
+            bad = quantised(T(m, o->in[0])) ? prepare_add(m, o, options) : prepare_binary(m, o, options);
+            break;
+        case OP_SUB: case OP_MUL: case OP_FLOOR_MOD: case OP_LESS:
+            bad = prepare_binary(m, o, options);
+            break;
+        case OP_SOFTMAX:
+            bad = floats ? prepare_softmax_f(m, o, options) : prepare_softmax(m, o, options);
+            break;
+        case OP_CONCATENATION:
+            bad = out->info.type == NN_UINT8 ? prepare_concat(m, o, options) : prepare_concat_any(m, o, options);
+            break;
+        case OP_LOGISTIC:
+            bad = floats ? prepare_same_f(m, o, logistic_f, "logistic with a float32 input needs a float32 output")
+                         : prepare_logistic(m, o);
+            break;
+        case OP_MAX_POOL_2D:        bad = prepare_max_pool_f(m, o, options); break;
+        case OP_RESIZE_NEAREST_NEIGHBOR: bad = prepare_resize_nearest(m, o, options); break;
+        case OP_STRIDED_SLICE:      bad = prepare_strided_slice(m, o, options); break;
+        case OP_TRANSPOSE:          bad = prepare_transpose(m, o); break;
+        case OP_PAD:                bad = prepare_pad(m, o); break;
+        case OP_TILE:               bad = prepare_tile(m, o); break;
+        case OP_GATHER:             bad = prepare_gather(m, o, options); break;
+        case OP_GATHER_ND:          bad = prepare_gather_nd(m, o); break;
+        case OP_BATCH_MATMUL:       bad = prepare_batch_matmul(m, o, options); break;
+        case OP_REDUCE_MAX:         bad = prepare_reduce_max(m, o); break;
+        case OP_TOPK_V2:            bad = prepare_topk(m, o); break;
+        case OP_CAST:               bad = prepare_cast(m, o); break;
         case OP_CUSTOM:
             bad = detection ? prepare_detection(m, o, table) : "this custom operation is not provided";
             break;
@@ -1104,10 +1149,74 @@ static const char *read_ends(nn_model *m, uint32_t graph, unsigned index, int **
     return 0;
 }
 
-nn_model *nn_load(const void *data, size_t size, char *error, size_t error_size)
+/* Lean: memory for what the operations write. A tensor's memory goes back
+ * to a pool after the last operation that reads it, and a later tensor
+ * takes the smallest piece of the pool that holds it. The model's outputs
+ * keep theirs. */
+static const char *share_memory(nn_model *m)
+{
+    struct piece { size_t size; int free; } *pieces = calloc(m->ntensors, sizeof(*pieces));
+    int *last = malloc(sizeof(int) * m->ntensors), *piece_of = malloc(sizeof(int) * m->ntensors);
+    m->pool = calloc(m->ntensors, sizeof(void *));
+    const char *bad = !pieces || !last || !piece_of || !m->pool ? "out of memory" : 0;
+    for (unsigned t = 0; !bad && t < m->ntensors; t++)
+        last[t] = -1, piece_of[t] = -1;
+    for (unsigned i = 0; !bad && i < m->nops; i++)
+        for (unsigned k = 0; k < m->ops[i].nins; k++)
+            if (m->ops[i].ins[k] >= 0)
+                last[m->ops[i].ins[k]] = (int)i;
+    for (unsigned i = 0; !bad && i < m->noutputs; i++)
+        last[m->outputs[i]] = 0x7fffffff;
+    for (unsigned i = 0; !bad && i < m->nops; i++) {
+        struct op *o = &m->ops[i];
+        for (int k = 0; k < 4 && !bad; k++) {
+            const int t = o->outs[k];
+            struct tensor *out = t < 0 ? 0 : T(m, t);
+            if (!out || out->data != &pending)
+                continue;
+            if (last[t] == 0x7fffffff) {
+                out->data = calloc(1, out->info.bytes);
+                bad = out->data ? 0 : "out of memory";
+                continue;
+            }
+            int best = -1;
+            for (unsigned j = 0; j < m->npool; j++)
+                if (pieces[j].free && pieces[j].size >= out->info.bytes && (best < 0 || pieces[j].size < pieces[best].size))
+                    best = (int)j;
+            if (best < 0) {
+                best = (int)m->npool;
+                m->pool[best] = malloc(out->info.bytes);
+                if (!m->pool[best]) {
+                    bad = "out of memory";
+                    break;
+                }
+                pieces[best].size = out->info.bytes;
+                m->npool++;
+            }
+            pieces[best].free = 0;
+            piece_of[t] = best;
+            out->data = m->pool[best];
+            out->owned = 0;
+        }
+        for (int k = 0; k < 4 && !bad; k++)                      /* written and never read */
+            if (o->outs[k] >= 0 && last[o->outs[k]] < 0 && piece_of[o->outs[k]] >= 0)
+                pieces[piece_of[o->outs[k]]].free = 1;
+        for (unsigned k = 0; k < o->nins && !bad; k++) {
+            const int t = o->ins[k];
+            if (t >= 0 && last[t] == (int)i && piece_of[t] >= 0)
+                pieces[piece_of[t]].free = 1;
+        }
+    }
+    free(pieces), free(last), free(piece_of);
+    return bad;
+}
+
+static nn_model *load(const void *data, size_t size, char *error, size_t error_size, int lean)
 {
     const char *bad = 0;
     nn_model *m = calloc(1, sizeof(*m));
+    if (m)
+        m->lean = lean;
     if (error && error_size)
         error[0] = 0;
     if (!m)
@@ -1131,6 +1240,7 @@ nn_model *nn_load(const void *data, size_t size, char *error, size_t error_size)
         if (!bad) bad = read_ends(m, graph, 2, &m->outputs, &m->noutputs);
         if (!bad && m->bad)
             bad = "the file is cut short or damaged";
+        if (!bad && lean) bad = share_memory(m);
         for (unsigned i = 0; !bad && i < m->noutputs; i++)
             if (!T(m, m->outputs[i])->data)
                 bad = "an output that no operation writes";
@@ -1147,6 +1257,16 @@ nn_model *nn_load(const void *data, size_t size, char *error, size_t error_size)
     return m;
 }
 
+nn_model *nn_load(const void *data, size_t size, char *error, size_t error_size)
+{
+    return load(data, size, error, error_size, 0);
+}
+
+nn_model *nn_load_lean(const void *data, size_t size, char *error, size_t error_size)
+{
+    return load(data, size, error, error_size, 1);
+}
+
 void nn_free(nn_model *m)
 {
     if (!m)
@@ -1160,10 +1280,14 @@ void nn_free(nn_model *m)
         free(m->ops[i].table);
         free(m->ops[i].ins);
         free(m->ops[i].lut);
+        free(m->ops[i].fw);
     }
     for (unsigned i = 0; i < m->ntensors; i++)
-        if (m->tensors[i].owned)
+        if (m->tensors[i].owned && m->tensors[i].data != &pending)
             free(m->tensors[i].data);
+    for (unsigned i = 0; i < m->npool; i++)
+        free(m->pool[i]);
+    free(m->pool);
     free(m->ops);
     free(m->tensors);
     free(m->inputs);
@@ -1211,9 +1335,19 @@ void nn_set_clock(nn_model *m, uint64_t (*now_us)(void)) { m->now_us = now_us; }
 int nn_tensor_count(const nn_model *m) { return (int)m->ntensors; }
 const struct nn_tensor_info *nn_tensor(const nn_model *m, int i)
 { return i >= 0 && i < (int)m->ntensors ? &m->tensors[i].info : 0; }
-void *nn_tensor_data(const nn_model *m, int i) { return i >= 0 && i < (int)m->ntensors ? m->tensors[i].data : 0; }
+void *nn_tensor_data(const nn_model *m, int i)
+{
+    if (i < 0 || i >= (int)m->ntensors || (m->lean && !m->tensors[i].owned && !nn_tensor_is_constant(m, i)))
+        return 0;                               /* lean: what is between operations is not kept */
+    return m->tensors[i].data;
+}
 int nn_tensor_is_constant(const nn_model *m, int i)
-{ return i >= 0 && i < (int)m->ntensors && m->tensors[i].data && !m->tensors[i].owned; }
+{
+    if (i < 0 || i >= (int)m->ntensors || !m->tensors[i].data || m->tensors[i].owned)
+        return 0;
+    const uint8_t *p = m->tensors[i].data;      /* lean: memory from the pool is not owned either */
+    return p >= m->file && p < m->file + m->size;
+}
 int nn_tensor_scale_count(const nn_model *m, int i)
 { return i >= 0 && i < (int)m->ntensors ? (int)m->tensors[i].nscales : 0; }
 int nn_operation_input(const nn_model *m, int i) { return i >= 0 && i < (int)m->nops ? m->ops[i].in[0] : -1; }
@@ -1256,8 +1390,8 @@ static int listed(const int *list, int n, int value)
 
 int nn_set_delegate(nn_model *m, const struct nn_delegate *d, void *context)
 {
-    if (m->delegate) {
-        fail(m, "delegate", "the model has one already", 0);
+    if (m->delegate || m->lean) {
+        fail(m, "delegate", m->lean ? "not for a model loaded lean" : "the model has one already", 0);
         return -1;
     }
     m->delegate = d;

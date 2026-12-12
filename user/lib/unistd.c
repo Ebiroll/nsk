@@ -340,15 +340,28 @@ int getpid(void)
     return __tls()->__pid;
 }
 
+long sysconf(int name)
+{
+    struct nsk_sys_info si;
+    switch (name) {
+    case _SC_PAGESIZE:
+        return 4096;
+    case _SC_NPROCESSORS_CONF:
+    case _SC_NPROCESSORS_ONLN:
+        if (nsk_info(NSK_INFO_SYS, 0, &si) < 0)
+            return 1;
+        return __builtin_popcount(si.online_cpus);
+    }
+    errno = EINVAL;
+    return -1;
+}
+
 int usleep(unsigned long usec)
 {
     return nanosleep_ns(usec * 1000UL);
 }
 
-void exit(int status)
-{
-    ThreadDestroy(-1, -1, (void *)(long)status);
-}
+/* exit() is in atexit.c. */
 
 /* devctl(): one _IO_DEVCTL message; the data travels with the header. */
 #include <stdlib.h>

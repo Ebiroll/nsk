@@ -5,6 +5,9 @@
  * firmware does the WPA2 handshake), and the commands travel as NSK
  * messages to the name /var/run/wpa_supplicant/wlan0. user/lib/wpa_ctrl.c. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -57,3 +60,6 @@ struct wpa_event_head {
     uint32_t    len;        /* 0: no message */
 };
 #define WPA_REPLY_MAX       4096
+#ifdef __cplusplus
+}
+#endif

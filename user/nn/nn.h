@@ -30,7 +30,7 @@ extern "C" {
 typedef struct nn_model nn_model;
 
 /* Element types, numbered as in the model file. */
-enum nn_type { NN_FLOAT32 = 0, NN_INT32 = 2, NN_UINT8 = 3, NN_INT64 = 4, NN_INT8 = 9 };
+enum nn_type { NN_FLOAT32 = 0, NN_INT32 = 2, NN_UINT8 = 3, NN_INT64 = 4, NN_BOOL = 6, NN_INT8 = 9 };
 
 struct nn_tensor_info {
     const char *name;           /* as in the model file */
@@ -47,12 +47,23 @@ struct nn_tensor_info {
 nn_model *nn_load(const void *data, size_t size, char *error, size_t error_size);
 void nn_free(nn_model *m);
 
+/* The same, for large models on little memory: what one operation writes
+ * for the next shares memory with other such tensors, instead of each
+ * keeping its own. Only inputs and outputs hold their values after
+ * nn_invoke(); delegates and nn_invoke_operation() are not for such a model. */
+nn_model *nn_load_lean(const void *data, size_t size, char *error, size_t error_size);
+
 int nn_input_count(const nn_model *m);
 int nn_output_count(const nn_model *m);
 const struct nn_tensor_info *nn_input(const nn_model *m, int i);
 const struct nn_tensor_info *nn_output(const nn_model *m, int i);
 void       *nn_input_data(nn_model *m, int i);          /* fill before nn_invoke() */
 const void *nn_output_data(const nn_model *m, int i);   /* valid after nn_invoke() */
+
+/* Compute the large loops of float models in n threads (1 to 8; at first
+ * one). Returns how many are used. For the whole program; only one thread
+ * may be in nn_invoke() at a time. */
+int nn_set_threads(int n);
 
 /* Run the model once. 0, or -1 (nn_error() says why). */
 int nn_invoke(nn_model *m);

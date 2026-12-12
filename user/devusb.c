@@ -44,7 +44,7 @@ runio %C [base] 2        xHCI: one L515 depth frame to /sd/l515.z16
 runio %C [base] 3        xHCI: L515 depth on TCP port 5150 (tools/l515view.py)
 runio %C [base] 4        EHCI: a UVC webcam on TCP port 5151 (tools/uvcview.py)
 runio %C [base] 5        xHCI: a UVC camera with a bulk stream, on TCP port 5151
-runio %C [base] 6        EHCI: a UVC camera with a bulk stream (8 bit grey or YUY2), on TCP port 5151
+runio %C [base] 6        EHCI: a UVC camera, bulk or isochronous stream (8 bit grey or YUY2), on TCP port 5151
 Bases: ROCK 5B xHCI 0xfc400000 (default 0xfcd00000), EHCI 0xfc800000;
        Raspberry Pi 5 xHCI 0x1c00200000 and 0x1c00300000 (in RP1)
 #endif
@@ -688,8 +688,10 @@ static void enumerate(int speed, uint32_t route, int root_port, int parent_slot,
         l515_capture(d);
     if (webcam == 1)
         uvc_iso_capture(d);
-    if (webcam == 2 && dd[4] == 0xef && dd[5] == 2)
+    if (webcam == 2 && dd[4] == 0xef && dd[5] == 2)             /* bulk, or isochronous when it has no bulk stream */
         uvc_ehci_bulk_capture(d);
+    else if (webcam == 2 && dd[4] != 9)
+        uvc_iso_capture(d);
     if (bulkcam && dd[4] == 0xef && dd[5] == 2)                 /* a composite device: is it a camera? */
         uvc_bulk_capture(d);
 }
@@ -1942,9 +1944,12 @@ static void uvc_ehci_bulk_capture(struct dev *d)
             bpp = cur_bpp;
         }
     }
-    if (!ep || !format) {
-        printf("uvc: not a camera this driver can use (8 bit grey or YUY2, %u x %u, over a bulk endpoint)\n",
-               CAM_W, CAM_H);
+    if (!ep) {                                  /* no bulk stream: a webcam with isochronous endpoints */
+        uvc_iso_capture(d);
+        return;
+    }
+    if (!format) {
+        printf("uvc: not a camera this driver can use (8 bit grey or YUY2, %u x %u)\n", CAM_W, CAM_H);
         return;
     }
     unsigned want = CAM_W * CAM_H * bpp / 8;

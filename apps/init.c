@@ -525,6 +525,13 @@ static void test_process(void)
     seen = run_until_result("/proc/boot/smptest", 4000, &pid);
     result("SMP at EL0", pid > 0 && seen == good, "affinity, parallel workers, migration, process stop and exit");
 
+    seen = run_until_result("/proc/boot/mathtest", 5000, &pid);
+    result("math library (mathtest)", pid > 0 && seen == good, "libm.a against known values, strtod, printf %f");
+    seen = run_until_result("/proc/boot/cxxtest", 10000, &pid);
+    if (pid != -ENOENT)                             /* built only with libc++'s sources there: cxx.mk */
+        result("C++17 (cxxtest)", pid > 0 && seen == good,
+               "constructors, new, thread_local, libc++, std::thread, no exceptions");
+
     result("network process (io-net)", name_exists("/dev/socket") && name_exists("/dev/ttyp0"),
            "lwIP up, /dev/socket registered, telnetd listening");
     seen = run_until_result("/proc/boot/nettest", 5000, &pid);

@@ -4,6 +4,9 @@
  * a year before 2000 means "not set". There are no time zones: localtime()
  * is gmtime(). user/lib/time.c. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <sys/types.h>
 #include "neutrino.h"          /* struct sigevent, for timer_create() */
@@ -55,3 +58,6 @@ int timer_delete(timer_t id);
 int timer_settime(timer_t id, int flags, const struct itimerspec *value, struct itimerspec *old);
 int timer_gettime(timer_t id, struct itimerspec *value);    /* it_value: how long until it expires */
 int timer_getoverrun(timer_t id);
+#ifdef __cplusplus
+}
+#endif

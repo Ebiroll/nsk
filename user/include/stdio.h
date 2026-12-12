@@ -1,5 +1,8 @@
 /* NSK C library: a small stdio. Output goes to the console server by message. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdarg.h>
 #include <stddef.h>
 
@@ -49,3 +52,6 @@ int    fileno(FILE *f);
 void   perror(const char *what);
 int    remove(const char *path);
 int    rename(const char *from, const char *to);
+#ifdef __cplusplus
+}
+#endif

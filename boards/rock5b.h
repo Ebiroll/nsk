@@ -23,3 +23,9 @@
                                            (about 0xecb83000) unless fdt_high says otherwise */
 #define POOL_END          0x08400000UL  /* below where OP-TEE goes (0x08400000) if the boot
                                            loader has one, and U-Boot's fdt_addr_r (0x0a100000) */
+/* With U-Boot's device tree the pool is larger: to the end of the RAM the
+ * tree tells of, as far as the kernel maps it, less the tree itself, what
+ * the tree reserves, and where OP-TEE would be (the tree need not say). */
+#define POOL_MAX          (RAM_BASE + RAM_SIZE)
+#define POOL_KEEP_START   0x08400000UL
+#define POOL_KEEP_END     0x0a200000UL

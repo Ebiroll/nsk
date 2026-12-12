@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,3 +35,6 @@ void *nsk_dma_alloc_cached(size_t len, uint64_t *phys);
 void  nsk_dma_sync(const void *p, size_t len);
 /* Give a whole allocation back, once the device no longer uses it. */
 int   nsk_dma_free(void *p, size_t len);
+#ifdef __cplusplus
+}
+#endif

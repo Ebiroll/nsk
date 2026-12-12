@@ -15,6 +15,9 @@
  * uses follow it; the numbers behind the DCMD_ names and the layout of
  * spi_xchng_t are this system's own. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <devctl.h>
@@ -124,3 +127,6 @@ int spi_slogf(int severity, const char *fmt, ...) __attribute__((format(printf, 
  * bus->funcs, configure the devices, call spi_create_devs(bus->devlist) and
  * set bus->drvhdl. EOK, or an errno value and the bus is left out. */
 int spi_init(spi_bus_t *bus);
+#ifdef __cplusplus
+}
+#endif

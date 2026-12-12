@@ -14,6 +14,9 @@
  * attached is refused to every other; it is released when the driver
  * detaches or ends, however it ends. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include "usbmsg.h"
 
@@ -32,3 +35,6 @@ long usbd_bulk(int usb, int dev, uint8_t ep, void *data, unsigned len, unsigned 
 int  usbd_stream_start(int usb, int dev, uint8_t ep);
 long usbd_stream_read(int usb, int dev, uint8_t ep, void *buf, size_t size);
 int  usbd_stream_stop(int usb, int dev, uint8_t ep);
+#ifdef __cplusplus
+}
+#endif

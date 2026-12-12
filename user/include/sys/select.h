@@ -6,6 +6,9 @@
  * server answers _IO_NOTIFY (devc-serusb does): a serial port with a time
  * limit. Sockets and such a device in one call: not possible. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 #include <string.h>
 #include <sys/time.h>
@@ -19,3 +22,6 @@ typedef struct { uint64_t bits[FD_SETSIZE / 64]; } fd_set;
 #define FD_ISSET(fd, s) (((s)->bits[(unsigned)(fd) / 64] >> ((unsigned)(fd) % 64)) & 1)
 
 int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout);
+#ifdef __cplusplus
+}
+#endif

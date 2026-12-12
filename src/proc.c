@@ -255,6 +255,7 @@ struct process *proc_by_pid(int pid)
 
 static void proc_destroy(struct process *p)
 {
+    trace_proc_end((uint32_t)p->pid);
     mmu_user_destroy(p);
     p->used = 0;
 }

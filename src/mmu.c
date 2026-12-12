@@ -129,6 +129,29 @@ static void map_device(uint64_t pa)
         map(kl1, KERNEL_BASE + pa, pa, MB2, MEM_DEVICE, 0);
 }
 
+/* RAM above what mmu_init() mapped, found in the device tree: into the
+ * kernel's half, whole GiB as one block each. Before the other CPUs start. */
+void mmu_map_ram(uint64_t pa, uint64_t size)
+{
+    uint64_t end = pa + size;
+    pa = (pa + MB2 - 1) & ~(MB2 - 1);
+    end &= ~(MB2 - 1);
+    while (pa < end) {
+        uint64_t *e1 = &kl1[((KERNEL_BASE + pa) >> 30) & 511];
+        if (!(pa & (GB - 1)) && end - pa >= GB && !*e1) {
+            *e1 = pa | MEM_RW | DESC_BLOCK;
+            pa += GB;
+        } else {
+            uint64_t step = GB - (pa & (GB - 1));
+            if (step > end - pa)
+                step = end - pa;
+            map(kl1, KERNEL_BASE + pa, pa, step, MEM_RW, 0);
+            pa += step;
+        }
+    }
+    __asm__ volatile("dsb ishst; isb");
+}
+
 int mmu_tables_used(void) { return ntables + 3; }  /* includes the three roots */
 
 /* Called from boot.S with the MMU off. Everything here is physical. */
@@ -236,40 +259,88 @@ void mmu_guard(void *page, int on)
 
 /* ------------------------------------------------------------ page pool */
 
-static uint64_t pool_next, pool_end;    /* physical; never-used pages */
-static uint64_t hole_start, hole_end;   /* inside the pool but not ours: the device tree */
+/* Two runs of physical memory, each handed out upwards once: the low one,
+ * from the end of the kernel image, and (page_init_high) the RAM above the
+ * part mmu_init() mapped, on boards that have it. Single pages come from
+ * the high run first, so that the low one, whose addresses fit 32 bits,
+ * lasts for DMA (page_alloc_contig takes from it only). */
+static struct run { uint64_t start, next, end; } pool, high;
+#define pool_next pool.next
+#define pool_end  pool.end
+#define NHOLES 32
+static struct { uint64_t start, end; } holes[NHOLES];   /* inside a run but not ours: the device tree,
+                                                           what the firmware keeps, gaps between banks */
+static int nholes;
 static void *pool_free;                 /* freed pages, linked through their first word */
 static size_t pool_nfree, pool_total;
 
-void page_init(uint64_t start, uint64_t end)
+static void recount(void)
 {
-    pool_next = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    pool_end = end & ~(PAGE_SIZE - 1);
-    pool_nfree = pool_total = (pool_end - pool_next) / PAGE_SIZE;
-    hole_start = hole_end = 0;
+    uint64_t pages = (pool.end - pool.start) / PAGE_SIZE + (high.end - high.start) / PAGE_SIZE;
+    for (int i = 0; i < nholes; i++)
+        for (int r = 0; r < 2; r++) {
+            const struct run *run = r ? &high : &pool;
+            const uint64_t from = holes[i].start > run->start ? holes[i].start : run->start;
+            const uint64_t to = holes[i].end < run->end ? holes[i].end : run->end;
+            if (from < to)
+                pages -= (to - from) / PAGE_SIZE;
+        }
+    pool_nfree = pool_total = pages;
 }
 
-/* Keep [start, end) out of the pool: something the firmware left in RAM.
- * One such range, and only before the first allocation. */
+void page_init(uint64_t start, uint64_t end)
+{
+    pool.start = pool.next = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    pool.end = end & ~(PAGE_SIZE - 1);
+    high.start = high.next = high.end = 0;
+    nholes = 0;
+    recount();
+}
+
+/* The second run. The caller has mapped it (mmu_map_ram). */
+void page_init_high(uint64_t start, uint64_t end)
+{
+    high.start = high.next = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    high.end = end & ~(PAGE_SIZE - 1);
+    recount();
+}
+
+/* Keep [start, end) out of the pool: something the firmware left in RAM,
+ * or not RAM at all. Only before the first allocation. Ranges that touch
+ * become one; when there are more than NHOLES, the run the range is in
+ * ends at it. */
 void page_reserve(uint64_t start, uint64_t end)
 {
     start &= ~(PAGE_SIZE - 1);
     end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    if (start < pool_next) start = pool_next;
-    if (end > pool_end) end = pool_end;
     if (start >= end)
         return;
-    hole_start = start;
-    hole_end = end;
-    pool_nfree -= (end - start) / PAGE_SIZE;
-    pool_total -= (end - start) / PAGE_SIZE;
+    for (int i = 0; i < nholes; i++)
+        if (start <= holes[i].end && end >= holes[i].start) {
+            start = holes[i].start < start ? holes[i].start : start;
+            end = holes[i].end > end ? holes[i].end : end;
+            holes[i] = holes[--nholes];
+            i = -1;                             /* the larger range may touch others */
+        }
+    if (nholes < NHOLES) {
+        holes[nholes].start = start;
+        holes[nholes].end = end;
+        nholes++;
+    } else {
+        if (start >= pool.start && start < pool.end) pool.end = start;
+        if (start >= high.start && start < high.end) high.end = start;
+    }
+    recount();
 }
 
-/* The never-used part of the pool jumps over the hole. */
-static void skip_hole(uint64_t bytes)
+/* The never-used part of a run jumps over the holes. */
+static void skip_hole(struct run *run, uint64_t bytes)
 {
-    if (pool_next < hole_end && pool_next + bytes > hole_start)
-        pool_next = hole_end;
+    for (int i = 0; i < nholes; i++)
+        if (run->next < holes[i].end && run->next + bytes > holes[i].start) {
+            run->next = holes[i].end;
+            i = -1;
+        }
 }
 
 size_t page_total_count(void)
@@ -283,7 +354,10 @@ void *page_alloc(void)                  /* zeroed, kernel virtual address */
     if (pool_free) {
         p = pool_free;
         pool_free = *(void **)p;
-    } else if (skip_hole(PAGE_SIZE), pool_next < pool_end) {
+    } else if (skip_hole(&high, PAGE_SIZE), high.next < high.end) {
+        p = P2V(high.next);
+        high.next += PAGE_SIZE;
+    } else if (skip_hole(&pool, PAGE_SIZE), pool_next < pool_end) {
         p = P2V(pool_next);
         pool_next += PAGE_SIZE;
     } else {
@@ -351,7 +425,7 @@ void *page_alloc_contig(size_t pages)
             extents[i].pages -= pages;
         }
     if (!p) {
-        skip_hole(bytes);               /* (the pages before the hole are then not used) */
+        skip_hole(&pool, bytes);        /* (the pages before the hole are then not used) */
         if (pool_next >= pool_end || pool_end - pool_next < bytes)
             return 0;
         p = P2V(pool_next);

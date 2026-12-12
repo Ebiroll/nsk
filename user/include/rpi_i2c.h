@@ -3,6 +3,9 @@
  * The bus is opened at the first call and kept until smbus_cleanup().
  * All return I2C_SUCCESS or a negative I2C_ERROR_ value. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 
 #define I2C_SUCCESS                 0
@@ -18,3 +21,6 @@ int smbus_read_block_data(unsigned bus_number, uint8_t i2c_address, uint8_t regi
 int smbus_write_block_data(unsigned bus_number, uint8_t i2c_address, uint8_t register_val,
                            const uint8_t *block_buffer, uint8_t block_size);
 int smbus_cleanup(unsigned bus_number);
+#ifdef __cplusplus
+}
+#endif

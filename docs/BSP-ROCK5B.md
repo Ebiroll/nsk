@@ -25,7 +25,7 @@ U-Boot here has `bootdelay` 0: to reach the prompt, hold a key down from before 
 | Started by | Pi firmware | U-Boot `booti`, at EL2, with TF-A providing PSCI (`smc`) |
 | Load address | RAM base + `TEXT_OFFSET` | 0x400000 (U-Boot's `kernel_addr_r`). The image header has flag bit 3 set, so `booti` leaves the image where it was loaded instead of moving it to the start of RAM, where TF-A is |
 | CPUs | 4 | 4 of 8: the boot CPU and the next three in the device tree (the Cortex-A55s). `MAX_CPUS` is 4 |
-| Memory for processes | 896 MiB | about 120 MiB: from the end of the image to 0x08400000, below where OP-TEE goes if the boot loader includes it |
+| Memory for processes | 896 MiB | all of the board's RAM that is free, 15.7 GiB on a 16 GB board: what the `/memory` node of U-Boot's device tree tells of, less the kernel image, the tree itself, what it reserves (`/reserved-memory`, the memory reservation block), and 0x08400000 to 0x0a200000, where OP-TEE goes if the boot loader includes it. The kernel maps every bank, also those above 4 GiB (1 GiB blocks). Pages come from the banks above 0xf0000000 first; the memory below is kept for what needs it: DMA buffers and contiguous memory. Without a device tree: to 0x08400000, about 120 MiB. The boot log's `ram     :` lines list the banks; `memfill <MiB>` fills and checks memory. |
 
 Memory below the kernel (0 to 0x400000, where TF-A lives) is not mapped at all (`NO_MAP_BELOW_TEXT`), so that no access, not even a speculative one, reaches secure memory.
 

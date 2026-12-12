@@ -230,6 +230,8 @@ struct process *proc_by_pid(int pid);
 uint64_t mmu_user_next(struct process *p, uint64_t va);
 size_t page_total_count(void);
 void  page_reserve(uint64_t start, uint64_t end);
+void  page_init_high(uint64_t start_pa, uint64_t end_pa);
+void  mmu_map_ram(uint64_t pa, uint64_t size);
 void  klog_add(const char *s, size_t n);
 long  klog_read(uint64_t *pos, char *buf, size_t len);
 void  mmu_flush_icache(void);
@@ -316,6 +318,29 @@ void  timer_rearm(void);
 uint64_t timer_ns(void);
 uint64_t timer_ticks(void);
 uint64_t timer_freq(void);
+uint64_t timer_count(void);                     /* the counter itself */
+
+/* The event trace (trace.c, nsktrace.h). TRACE(event, thread, a, b, c) is
+ * one test of a flag while tracing is off, and nothing at all in a kernel
+ * built with TRACE=0. Only with the kernel lock held. */
+#define NSK_KERNEL
+#include "nsktrace.h"
+struct thread;
+long k_trace(struct thread *caller, long op, long a, long b, long c);
+#ifdef NSK_TRACE
+extern int trace_on;
+void trace_log(unsigned event, const struct thread *t, uint32_t a, uint32_t b, uint32_t c);
+#define TRACE(event, t, a, b, c) \
+    do { if (trace_on) trace_log((event), (t), (uint32_t)(a), (uint32_t)(b), (uint32_t)(c)); } while (0)
+#define TRACE_ON trace_on
+void trace_proc_start(uint32_t parent, uint32_t pid);
+void trace_proc_end(uint32_t pid);
+#else
+#define trace_proc_start(parent, pid) do { } while (0)
+#define trace_proc_end(pid) do { } while (0)
+#define TRACE(event, t, a, b, c) do { } while (0)
+#define TRACE_ON 0
+#endif
 
 /* kprintf.c / lib.c */
 int   kprintf(const char *fmt, ...);

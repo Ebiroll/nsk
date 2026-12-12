@@ -1,5 +1,8 @@
 /* devctl(), as QNX's <devctl.h>: device-specific commands on a descriptor. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -20,3 +23,6 @@
 /* Returns EOK or an errno value (it does not set errno), as in QNX.
  * n_bytes is the size of the buffer, for the data in either direction. */
 int devctl(int fd, int dcmd, void *dev_data_ptr, size_t n_bytes, int *dev_info_ptr);
+#ifdef __cplusplus
+}
+#endif

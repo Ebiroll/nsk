@@ -6,6 +6,9 @@
  * the table; see user/i2c/rp1.c. Clients that want less to type use the
  * smbus_ calls of rpi_i2c.h. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <devctl.h>
@@ -70,3 +73,6 @@ int i2c_master_getfuncs(i2c_master_funcs_t *funcs, int tabsize);
 #define I2C_ADD_FUNC(tabletype, table, entry, func, limit) \
     if (((size_t)&(((tabletype *)0)->entry)) + sizeof(void (*)()) <= (size_t)(limit)) \
         (table)->entry = (func);
+#ifdef __cplusplus
+}
+#endif

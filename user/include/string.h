@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 
 void  *memcpy(void *dst, const void *src, size_t n);
@@ -28,3 +31,7 @@ size_t strlcpy(char *dst, const char *src, size_t n);    /* BSD, not POSIX */
 size_t strlcat(char *dst, const char *src, size_t n);
 char  *strdup(const char *s);               /* from malloc() */
 char  *strerror(int err);
+int    strerror_r(int err, char *buf, size_t len);  /* POSIX's: 0, or ERANGE if it did not fit */
+#ifdef __cplusplus
+}
+#endif

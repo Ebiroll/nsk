@@ -43,217 +43,9 @@
 Start the camera driver first: runio /proc/boot/devusb 0xfc880000 6  (see "use devusb").
 The picture needs a terminal with the kitty graphics protocol (kitty, Ghostty, WezTerm).
 #endif
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include "campic.h"
 #include "nn/nn.h"
 #include "nn/rocket/rocket.h"
-
-#define CAM_W   640
-#define CAM_H   480
-#define OUT_W   (CAM_W / 2)             /* the picture for the terminal */
-#define OUT_H   (CAM_H / 2)
-#define LINES   6                       /* of text under the picture */
-
-struct frame_header {                   /* as the camera driver sends it (user/devusb.c) */
-    char        magic[4];               /* "Y8  " or "YUY2" */
-    uint32_t    header_bytes;
-    uint16_t    width, height;
-    uint32_t    number, bytes, damaged;
-    uint64_t    time_us;
-};
-
-static uint8_t raw[CAM_W * CAM_H * 2];
-static uint8_t rgb[CAM_W * CAM_H * 3];
-static uint8_t small[OUT_W * OUT_H * 3];
-
-static uint64_t now_us(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
-}
-
-static void *read_file(const char *path, size_t *size)
-{
-    int fd = open(path, O_RDONLY);
-    size_t room = 1 << 16, n = 0;
-    char *buf = fd < 0 ? 0 : malloc(room);
-    while (buf) {
-        if (n + 1 >= room) {
-            char *bigger = realloc(buf, room *= 2);
-            if (!bigger) {
-                free(buf);
-                buf = 0;
-                break;
-            }
-            buf = bigger;
-        }
-        long r = read(fd, buf + n, room - n - 1);
-        if (r < 0) {
-            free(buf);
-            buf = 0;
-        }
-        if (r <= 0)
-            break;
-        n += (size_t)r;
-    }
-    if (fd >= 0)
-        close(fd);
-    if (buf)
-        buf[n] = 0;
-    *size = n;
-    return buf;
-}
-
-static int read_all(int fd, void *buf, size_t size)
-{
-    size_t done = 0;
-    while (done < size) {
-        long r = recv(fd, (char *)buf + done, size - done, 0);
-        if (r <= 0)
-            return -1;
-        done += (size_t)r;
-    }
-    return 0;
-}
-
-static void write_all(const char *buf, size_t size)
-{
-    while (size) {
-        long r = write(1, buf, size > 4096 ? 4096 : size);
-        if (r <= 0)
-            return;
-        buf += r;
-        size -= (size_t)r;
-    }
-}
-
-static int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
-
-/* The camera's picture as RGB. Grey: stretched so that the darkest and the
- * brightest hundredth of the pixels end at black and white. */
-static void to_rgb(int grey)
-{
-    if (grey) {
-        unsigned hist[256] = { 0 }, sum = 0, lo = 0, hi = 255;
-        for (unsigned i = 0; i < CAM_W * CAM_H; i += 7)
-            hist[raw[i]]++;
-        const unsigned total = (CAM_W * CAM_H + 6) / 7;
-        for (lo = 0, sum = 0; lo < 255 && (sum += hist[lo]) < total / 100; lo++)
-            ;
-        for (hi = 255, sum = 0; hi > lo && (sum += hist[hi]) < total / 100; hi--)
-            ;
-        if (hi < lo + 16)
-            hi = lo + 16;
-        uint8_t map[256];
-        for (unsigned v = 0; v < 256; v++)
-            map[v] = (uint8_t)clamp8(((int)v - (int)lo) * 255 / (int)(hi - lo));
-        for (unsigned i = 0; i < CAM_W * CAM_H; i++)
-            rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = map[raw[i]];
-        return;
-    }
-    for (unsigned i = 0; i < CAM_W * CAM_H / 2; i++) {          /* YUY2: Y0 U Y1 V, BT.601 */
-        const int u = raw[4 * i + 1] - 128, v = raw[4 * i + 3] - 128;
-        for (unsigned k = 0; k < 2; k++) {
-            const int y = raw[4 * i + 2 * k];
-            uint8_t *p = rgb + 3 * (2 * i + k);
-            p[0] = (uint8_t)clamp8(y + (1436 * v >> 10));
-            p[1] = (uint8_t)clamp8(y - ((352 * u + 731 * v) >> 10));
-            p[2] = (uint8_t)clamp8(y + (1815 * u >> 10));
-        }
-    }
-}
-
-/* The picture at the model's size: every pixel the mean of the four camera
- * pixels around its place. The picture is squeezed, not cut: boxes come
- * back as fractions of the picture, so nothing has to be undone. */
-static void to_model(uint8_t *out, int w, int h)
-{
-    for (int y = 0; y < h; y++) {
-        int sy = y * CAM_H / h;
-        if (sy > CAM_H - 2)
-            sy = CAM_H - 2;
-        for (int x = 0; x < w; x++) {
-            int sx = x * CAM_W / w;
-            if (sx > CAM_W - 2)
-                sx = CAM_W - 2;
-            const uint8_t *p = rgb + 3 * (sy * CAM_W + sx);
-            for (int c = 0; c < 3; c++)
-                out[3 * (y * w + x) + c] = (uint8_t)((p[c] + p[3 + c] + p[3 * CAM_W + c] + p[3 * CAM_W + 3 + c] + 2) >> 2);
-        }
-    }
-}
-
-static void to_small(void)
-{
-    for (int y = 0; y < OUT_H; y++)
-        for (int x = 0; x < OUT_W; x++) {
-            const uint8_t *p = rgb + 3 * (2 * y * CAM_W + 2 * x);
-            for (int c = 0; c < 3; c++)
-                small[3 * (y * OUT_W + x) + c] = (uint8_t)((p[c] + p[3 + c] + p[3 * CAM_W + c] + p[3 * CAM_W + 3 + c] + 2) >> 2);
-        }
-}
-
-static void dot(int x, int y, const uint8_t *colour)
-{
-    if (x >= 0 && x < OUT_W && y >= 0 && y < OUT_H)
-        memcpy(small + 3 * (y * OUT_W + x), colour, 3);
-}
-
-/* A frame two pixels thick; the corners are given as fractions of the picture. */
-static void draw_box(const float *b, const uint8_t *colour)
-{
-    int y0 = (int)(b[0] * OUT_H), x0 = (int)(b[1] * OUT_W), y1 = (int)(b[2] * OUT_H), x1 = (int)(b[3] * OUT_W);
-    y0 = y0 < 0 ? 0 : y0, x0 = x0 < 0 ? 0 : x0;
-    y1 = y1 > OUT_H - 1 ? OUT_H - 1 : y1, x1 = x1 > OUT_W - 1 ? OUT_W - 1 : x1;
-    for (int t = 0; t < 2; t++) {
-        for (int x = x0; x <= x1; x++)
-            dot(x, y0 + t, colour), dot(x, y1 - t, colour);
-        for (int y = y0; y <= y1; y++)
-            dot(x0 + t, y, colour), dot(x1 - t, y, colour);
-    }
-}
-
-/* The small picture to the terminal: kitty graphics protocol, raw RGB in
- * base64, in chunks. Image 1, placement 1: it takes the place of the one
- * before. C=1: the cursor stays; q=2: the terminal sends no answer (it
- * would arrive as typing). */
-static void send_picture(int cols, int rows)
-{
-    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    static char out[OUT_W * OUT_H * 4 + OUT_W * OUT_H / 16 + 4096];
-    size_t n = 0;
-    const size_t total = sizeof(small);
-    for (size_t at = 0; at < total; at += 3072) {
-        const size_t len = total - at > 3072 ? 3072 : total - at;
-        const int more = at + len < total;
-        if (!at)
-            n += (size_t)snprintf(out + n, 128, "\033_Ga=T,f=24,s=%d,v=%d,i=1,p=1,c=%d,r=%d,C=1,q=2,m=%d;",
-                                  OUT_W, OUT_H, cols, rows, more);
-        else
-            n += (size_t)snprintf(out + n, 32, "\033_Gm=%d;", more);
-        for (size_t i = 0; i < len; i += 3) {
-            const uint8_t *p = small + at + i;
-            const unsigned v = (unsigned)p[0] << 16 | (unsigned)p[1] << 8 | p[2];      /* the size is a multiple of 3 */
-            out[n++] = b64[v >> 18];
-            out[n++] = b64[(v >> 12) & 63];
-            out[n++] = b64[(v >> 6) & 63];
-            out[n++] = b64[v & 63];
-        }
-        out[n++] = '\033';
-        out[n++] = '\\';
-    }
-    write_all(out, n);
-}
 
 static const char *label(char **labels, int nlabels, int cls)
 {
@@ -335,56 +127,20 @@ static int detect(int argc, char **argv)
            !npu ? ", on the CPU" : planned ? "" : "; the first picture sets up the NPU, some seconds");
 
     int sock = -1;
-    if (!file) {
-        struct sockaddr_in to;
-        memset(&to, 0, sizeof(to));
-        to.sin_family = AF_INET;
-        to.sin_port = htons((uint16_t)port);
-        to.sin_addr.s_addr = inet_addr(camera);
-        sock = socket(AF_INET, SOCK_STREAM, 0);
-        if (sock < 0 || connect(sock, (struct sockaddr *)&to, sizeof(to)) < 0) {
-            printf("detect: no camera driver at %s port %d (error %d). Start it first:\n"
-                   "        runio /proc/boot/devusb 0xfc880000 6\n", camera, port, errno);
-            return 1;
-        }
-    }
+    if (!file && (sock = camera_open("detect", camera, port)) < 0)
+        return 1;
 
     static const uint8_t green[3] = { 0, 255, 0 }, yellow[3] = { 255, 220, 0 };
     uint64_t started = now_us();
     int done = 0;
     for (; !frames || done < frames; done++) {
-        int grey;
         unsigned number = (unsigned)done + 1;
         uint64_t t0 = now_us();
-        if (file) {
-            size_t n;
-            uint8_t *data = read_file(file, &n);
-            if (!data || (n != CAM_W * CAM_H && n != CAM_W * CAM_H * 2)) {
-                printf("detect: %s is not a raw %d x %d picture (8 bit grey or YUY2)\n", file, CAM_W, CAM_H);
-                return 1;
-            }
-            grey = n == CAM_W * CAM_H;
-            memcpy(raw, data, n);
-            free(data);
+        const int grey = camera_read("detect", sock, file, &number);
+        if (grey < 0)
+            break;
+        if (file)
             frames = 1;
-        } else {
-            struct frame_header h;
-            if (read_all(sock, &h, sizeof(h))) {
-                printf("detect: the camera driver closed the connection\n");
-                break;
-            }
-            grey = !memcmp(h.magic, "Y8  ", 4);
-            if ((!grey && memcmp(h.magic, "YUY2", 4)) || h.width != CAM_W || h.height != CAM_H ||
-                h.header_bytes != sizeof(h) || h.bytes != (grey ? 1u : 2u) * CAM_W * CAM_H) {
-                printf("detect: not a %d x %d grey or YUY2 picture from the camera driver\n", CAM_W, CAM_H);
-                break;
-            }
-            if (read_all(sock, raw, h.bytes)) {
-                printf("detect: the camera driver closed the connection\n");
-                break;
-            }
-            number = h.number;
-        }
         uint64_t t1 = now_us();
         to_rgb(grey);
         to_model(nn_input_data(m, 0), in->dims[2], in->dims[1]);
@@ -435,7 +191,9 @@ static int detect(int argc, char **argv)
             const int cls = (int)classes[i], person = cls == 0;
             people += person;
             if (!text)
-                draw_box(boxes + 4 * i, person ? green : yellow);
+                draw_box(boxes + 4 * i, person ? green : yellow),
+                draw_label(boxes + 4 * i, label(labels, nlabels, cls), (int)(scores[i] * 100 + 0.5f),
+                           person ? green : yellow);
             if (shown < LINES - 1)
                 snprintf(lines[1 + shown], sizeof(lines[0]), "  %s%-12s\033[0m %3d %%   left %3d %%, top %3d %%, %3d %% wide, %3d %% high",
                          person ? "\033[32m" : "\033[33m", label(labels, nlabels, cls), (int)(scores[i] * 100 + 0.5f),
@@ -443,31 +201,13 @@ static int detect(int argc, char **argv)
                          (int)((boxes[4 * i + 3] - boxes[4 * i + 1]) * 100), (int)((boxes[4 * i + 2] - boxes[4 * i]) * 100));
             shown++;
         }
-        snprintf(lines[0], sizeof(lines[0]), "picture %u: %d %s, %d thing%s in all; model %lu ms, picture read in %lu ms, prepared in %lu ms",
+        /* under the picture a short line, to fit a narrow window */
+        snprintf(lines[0], sizeof(lines[0]), text ? "picture %u: %d %s, %d thing%s in all; model %lu ms, picture read in %lu ms, prepared in %lu ms"
+                                                  : "picture %u: %d %s, %d thing%s in all; model %lu ms",
                  number, people, people == 1 ? "person" : "people", shown, shown == 1 ? "" : "s",
                  (unsigned long)((t3 - t2) / 1000), (unsigned long)((t1 - t0) / 1000), (unsigned long)((t2 - t1) / 1000));
 
-        /* Room for the picture and the text is made once; after that the
-         * cursor goes back up to it and everything is drawn over. */
-        char move[64];
-        int n = 0;
-        if (!text) {
-            if (!done) {
-                for (int i = 0; i < rows + LINES; i++)
-                    write_all("\n", 1);
-            }
-            n = snprintf(move, sizeof(move), "\033[%dA\r", rows + LINES);
-            write_all(move, (size_t)n);
-            send_picture(cols, rows);
-            n = snprintf(move, sizeof(move), "\033[%dB\r", rows);
-            write_all(move, (size_t)n);
-        }
-        for (int i = 0; i < (text ? 1 + (shown < LINES - 1 ? shown : LINES - 1) : LINES); i++) {
-            if (!text)
-                write_all("\033[2K", 4);
-            write_all(lines[i], strlen(lines[i]));
-            write_all("\n", 1);
-        }
+        show(lines, 1 + (shown < LINES - 1 ? shown : LINES - 1), text, !done, cols, rows);
     }
     if (sock >= 0)
         close(sock);

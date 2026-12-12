@@ -26,7 +26,7 @@ QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi5     # also with Ethern
 # quit QEMU: Ctrl-A x
 ```
 
-On the Pi 4 machine there is also a remote shell: `./run.sh rpi4`, then `nc localhost 2323` or `telnet localhost 2323` in a second terminal (QEMU needs slirp; see [docs/BSP-RPI4.md](docs/BSP-RPI4.md)). `PCAP=genet.pcap ./run.sh rpi4` also writes the network traffic to a capture file for Wireshark.
+On the Pi 4 machine there is also a remote shell: `./run.sh rpi4`, then `nc localhost 2323` or `telnet localhost 2323` in a second terminal (QEMU needs slirp; see [docs/BSP-RPI4.md](docs/BSP-RPI4.md)). `PCAP=genet.pcap ./run.sh rpi4` also writes the network traffic to a capture file for Wireshark. `MEM=4G ./run.sh virt` gives the `virt` machines more than their 512 MiB; the kernel takes its memory from the device tree.
 
 Stock QEMU 8.x runs `virt` with `./run.sh virt` (four CPUs by default). Set `SMP=1`, `2`, `3` or `4` to choose the CPU count on `virt`. The fork also runs the Pi machines. The boot banner reports the online mask. A four-core boot prints `4 CPUs online, runmask 0xf`.
 
@@ -39,7 +39,7 @@ ICOUNT=1 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi4
 
 `-icount` runs every vCPU on one host thread, so the guest is slower in wall-clock time.
 
-`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md). Its NPU runs the convolutions of TensorFlow Lite models (`net_run --use_npu`, MobileNet V1 in 5.5 ms on its three cores; the driver is the server `devrocket`, `/dev/rocket`), and `rkboard` serves `/dev/board` (`clock`, `reboot`). `detect` finds people and things in the pictures of a USB camera (SSD MobileNet V1, 3.6 pictures a second with the NPU) and shows the picture in a terminal that has the kitty graphics protocol. On every board `cat /proc/cpuinfo` lists the running cores in Linux's arm64 form (features decoded from each core's ID registers): see [docs/NN.md](docs/NN.md).
+`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md). Its NPU runs the convolutions of TensorFlow Lite models (`net_run --use_npu`, MobileNet V1 in 5.5 ms on its three cores; the driver is the server `devrocket`, `/dev/rocket`), and `rkboard` serves `/dev/board` (`clock`, `reboot`). `detect` finds people and things in the pictures of a USB camera (SSD MobileNet V1, 3.6 pictures a second with the NPU) and shows the picture in a terminal that has the kitty graphics protocol. `skeleton` does the same with a pose model (PoseNet, TensorFlow's open one, float, on four cores: 0.6 s a picture) and draws each person's skeleton; `santa` puts a red hat on every head instead. On every board `cat /proc/cpuinfo` lists the running cores in Linux's arm64 form (features decoded from each core's ID registers): see [docs/NN.md](docs/NN.md).
 
 `make BOARD=beagley` builds for the BeagleY-AI (TI AM67A): the basic peripherals (console, GICv3, timers, four CPUs) and `devthames`, which starts the two C7x DSP cores and attaches to their Thames firmware; tested in QEMU with a `beagley-ai` machine added to the QEMU fork (`QEMU=... ./run.sh beagley`), not yet on the board: see [docs/BSP-BEAGLEY.md](docs/BSP-BEAGLEY.md).
 
@@ -323,6 +323,7 @@ Under QEMU: `tools/mksd.sh sd.img` makes a card image (after `make BOARD=rpi4 sd
 | `start kbd`, `start kbd se` | A USB keyboard or number pad: `devu-kbd`, a driver process, takes the first HID keyboard from `io-usb` (boot protocol, interrupt endpoint) and types what is pressed on the console, `/dev/ser1`, through `tcinject()`. Shift, Ctrl, Caps Lock, Num Lock, arrows, key repeat; US or Swedish layout (ASCII only). With `start fbdraw` the board is usable with a screen and a keyboard alone. What is typed on the console is now in the system log too (`dmesg`) |
 | `start serusb`, `run gps`, `runio gps 1` | USB serial devices of the CDC ACM class (a u-blox GPS receiver, modems): `devc-serusb`, a driver process as in QNX, registers `/dev/serusb1`. A program opens it, sets the speed with `tcsetattr()`, waits with `select()` and reads, as on QNX (`<termios.h>`, `<glob.h>` for `/dev/serusb*`). Always raw; no FTDI, CP210x, PL2303 or CH340 adapters. `gps` shows the receiver's NMEA sentences; `runio gps 1` sets the clock from them once it has a fix. The Pi 5's boot script starts the driver if such a device is plugged in at boot |
 | `wifi scan`, `wifi join <ssid> [passphrase]`, `wifi status`, `wifi save`, `wifi <COMMAND>` | Pi 5: Wi-Fi (CYW43455) as a second interface of `io-net`, with WPA2 by passphrase and open networks. The control interface is that of QNX SDP 8.0: `wpa_ctrl_open()`, `wpa_ctrl_request()` with `SCAN`, `ADD_NETWORK`, `SET_NETWORK`, `SELECT_NETWORK`, `STATUS`, `SAVE_CONFIG` ... under `/var/run/wpa_supplicant/wlan0`. Needs the chip's firmware in `/sd/firmware`. See [docs/WIFI.md](docs/WIFI.md) |
+| `trace run <program> [arguments]`, `trace view [--from <ms>] [--ms <n>]`, `trace start\|stop\|status`, `trace live [<program>]`, `trace trigger <event> [value]`, `trace snap`, `trace list`, `trace serve` | The kernel's event trace, as QNX's System Profiler: scheduling, messages, interrupts and the kernel lock, recorded in a ring for each CPU. `trace live` draws the CPUs in a kitty terminal; a trigger freezes a snapshot around an event; `tools/nsktrace.py <board> --capture 2000 -o trace.json` on the PC writes a file for ui.perfetto.dev and prints what stands out. To turn it on: nothing is recorded until `trace run <program>` (that program and what works for it, from its start to its end, then a picture with a row for each thread), `trace start` or `trace live`; `trace stop` ends it; a PC fetches the records from `runio /proc/boot/trace serve`. `make TRACE=0` builds a kernel without it. See [docs/TRACE.md](docs/TRACE.md) |
 | `date`, `date <yyyy-mm-dd> <hh:mm[:ss]>` | The real-time clock (UTC): show it, or set it. `CLOCK_REALTIME` counts from boot until it is set: by `date`, by `clock_settime()` from a process with I/O privilege, or at boot on the Pi 5 from the board's own clock (in its power chip, read through the firmware by the `board` server; it keeps time while the board has power or a battery on J5, and `date` writes it) and from a Witty Pi 5 HAT's clock if one is attached (`wittypi`). Without either the board runs as before, with the clock counting from boot. The C library has `gmtime_r`, `timegm`, `mktime`, `strftime`, `ctime` and `settimeofday`; there are no time zones. Files written to a FAT card carry the time |
 | `/etc/init.sh`, `/sd/etc/init.sh`, `source <file>`, `start usb\|i2c\|spi\|wittypi\|serusb\|kbd\|fbdraw`, `ip en\|wl dhcp`, `ip en\|wl <address>[/<bits>] [<gateway>]`, `ip dns <address>` | Boot scripts: after init has started the console, network, board server, SD card and remote shells, a shell runs `/etc/init.sh` from the image, which is the board's own (`boards/<board>.init.sh` in the sources; the Pi 5's starts its USB, I2C and SPI drivers and reads a Witty Pi's clock) and then `/sd/etc/init.sh` from the card, if there is one, for what one board should do besides: a fixed address or DHCP, Wi-Fi, a USB driver, tests. One shell command a line; `#` begins a comment. The card's script is echoed to the console as it runs. `source` runs any such file. Changing an interface's address ends the connections over it |
 | `use <program>` | how to run a program of the image, from the `#ifdef __USAGE` block in its source (as in QNX); `help` ends with the list of programs in `/proc/boot`, which `run` finds by name alone (`run hello`) |
@@ -461,11 +462,13 @@ The kernel lives in the upper half of the address space and each process gets it
 | `board` | Pi 4: the LEDs, the firmware mailbox and the watchdog, as `/dev/board` (privileged) |
 | `devb-sdmmc` | Pi 4: the SD card and its FAT filesystem, as `/sd` (privileged; FatFs + our SDHCI driver) |
 | `devtest` | exercises the driver calls, then exits holding a name, a channel and an interrupt |
+| `mathtest` | the math library: 566 checks of `<math.h>`, `strtod` and `printf("%f")`. See "C++ and the math library" |
+| `cxxtest` | C++17 with libc++: constructors, `new`, `thread_local`, containers, `std::thread`. Only in the image when libc++ has been fetched |
 | `kitty` | draws a 320x240 test pattern in the terminal with the kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole). Instant under QEMU; about half a minute at 115200 baud |
 
 `user/lib` is a small C library, and `user/include` its headers, so programs are ordinary C with `int main(void)`:
 
-- `<stdio.h>`: `printf`, `vprintf`, `snprintf`, `vsnprintf`, `puts`, `putchar`. Conversions `%d %i %u %x %X %o %p %s %c %%` with `-`, `0`, width, `*`, `.precision` for strings, and `l`, `ll`, `z`. No floating point yet. One `printf` is one message, at most 255 characters, so lines from different threads do not interleave.
+- `<stdio.h>`: `printf`, `vprintf`, `snprintf`, `vsnprintf`, `puts`, `putchar`. Conversions `%d %i %u %x %X %o %p %s %c %%` with `-`, `0`, width, `*`, `.precision` for strings, and `l`, `ll`, `z`. Floating point (`%f %e %g %a`) only in programs built with the math library, see below. One `printf` is one message, at most 255 characters, so lines from different threads do not interleave.
 - `<pthread.h>`, `<semaphore.h>`: `pthread_create`, `pthread_join`, `pthread_exit`, `pthread_self`, on top of `ThreadCreate`, `ThreadJoin` and `ThreadDestroy`, plus the mutex, condition variable and semaphore calls. `pthread_attr_t` is `struct _thread_attr`, as in QNX.
 - `<unistd.h>`, `<fcntl.h>`, `<dirent.h>`, `<sys/mman.h>`, `<stdlib.h>`, `<string.h>`, `<errno.h>`: `open` (with `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL` where the server can write), `read`, `write`, `close`, `unlink`, `rename`, `opendir`, `readdir`, `mmap_device_memory`, `nsk_dma_alloc`, `getpid`, `usleep`, `exit`, `strtol`, the usual memory and string routines, per-thread `errno`. Descriptors 0, 1 and 2 are the terminal the program was started on.
 - `malloc`, `calloc`, `realloc`, `free` (`user/lib/malloc.c`): first fit in 64 KiB arenas from `mmap(MAP_ANON)`, one mutex, 16-byte alignment; requests of 128 KiB and more get their own mapping and go back to the kernel on `free`. A double free or a corrupted block stops the program with a message. `mmap` supports anonymous memory only and allocates its pages at once.
@@ -495,6 +498,19 @@ nsk# run /sd/myprog            # or: run /sd/myprog 7 9   (two numbers, in __nsk
 The build stores it in a `.usage` section of the program file, and the shell's `use myprog` prints it with `%C` replaced by the name.
 
 To put a program into the image instead, so that it is in `/proc/boot` at every boot, add its name to `USER_PROGS` in the Makefile. Programs are built with `-mgeneral-regs-only`, like the kernel; a thread that needs floating point asks for it with `NSK_THREAD_FPU` in its attributes (or just uses it, in the default lazy build), and its source file must then be compiled without that option.
+
+### C++ and the math library
+
+**Math.** `<math.h>` and `<fenv.h>` are there, with `libm.a`: the `double` and `float` functions of C99, from musl 1.2.5 (MIT, in `third_party/musl-math`). No `long double`. A C program that wants it is listed in `FP_PROGS` in `cxx.mk`; it is then built with FP registers allowed and also gets `printf("%f")` and `strtod`. Other programs are unchanged. `run mathtest` checks it.
+
+**C++.** Programs can be C++17: `user/myprog.cpp`, built with clang++ and LLVM's libc++ 18.1.8. Global constructors, `new`, `thread_local`, the containers, strings, smart pointers and `std::thread` with its mutexes and condition variables work. Exceptions, RTTI, iostream, filesystem and locales are off: what would throw calls `abort()`. libc++'s sources are fetched, not kept here:
+
+```sh
+make BOARD=virt WITH_CXX=1     # once: fetches libc++ into build/libcxx-18.1.8 and builds it
+nsk# run cxxtest
+```
+
+[docs/CXX.md](docs/CXX.md) has the checklist of what works and what is next, how to build your own program, how the runtime pieces work, and sizes.
 
 ### Synchronisation objects
 
@@ -568,7 +584,7 @@ The kernel starts with the MMU off at its physical address and is linked high, s
 
 ## Tests
 
-A multicore boot prints `init: 46 tests, all passed (0 failures)`. A single-core boot runs 45 tests. The additional multicore test checks remote preemption with the target CPU's timer masked.
+A multicore boot prints `init: 48 tests, all passed (0 failures)`. A single-core boot runs 47 tests. Without libc++ (see "C++ and the math library") `cxxtest` is skipped and both numbers are one lower. The additional multicore test checks remote preemption with the target CPU's timer masked.
 
 | Where | What | Count |
 |---|---|---|
@@ -576,6 +592,8 @@ A multicore boot prints `init: 46 tests, all passed (0 failures)`. A single-core
 | `apps/unit.c` | unit tests as kernel threads: formatting, strings, allocators, IFS lookups, 14 error returns, `MsgError` and truncation, send-queue order, sender info, files by message, thread info, pulse queue, FIFO vs RR, yield, `SchedSet`/`SchedGet`, clock and sleep, join, mutex, mutex errors, priority inheritance, condition variable, semaphore | 21 |
 | `user/utest.c` | unit tests at EL0, 136 checks: printf formats, libc and descriptors, files and directories, malloc and mmap (also from three threads), 26 calls the kernel must refuse (bad pointers, privileged calls), thread attributes, an EL0 message server, sync objects between threads | 1 (136) |
 | `user/smptest.c` | pinned FIFO workers on every CPU, forced FP/TLS migration, remote stop, register inspection, resume and process teardown | 1 |
+| `user/mathtest.c` | the math library against a table of known values, `strtod`, `printf("%f")`: 566 checks | 1 (566) |
+| `user/cxxtest.cpp` | C++17: one line per feature, 116 checks | 1 (116) |
 | `user/nettest.c` | sockets over loopback, 41 checks: TCP with `read`/`write`, 100 kB through an 11 kB window, a refused connection, UDP with `sendto`/`recvfrom`, and the remote shell in line mode and in Telnet mode | 2 (41) |
 
 `run /proc/boot/utest` repeats the EL0 set from the shell. To add a test, see the comment at the top of `apps/unit.c` or `user/utest.c`. Timing checks are loose because QEMU adds jitter.
@@ -639,6 +657,7 @@ tools/tunnel-server.py     the public end of the reverse tunnel: run it on a mac
 tools/netupdate.py         host tool: send a new image to a running board, reboot it (`--tryboot`: boot it once)
 tools/tftpd.py             host tool: read-only TFTP server, for U-Boot on the ROCK 5B to load nsk.bin from
 docs/BSP-BEAGLEY.md        BeagleY-AI: what is supported, booting from U-Boot, the QEMU machine
+docs/TRACE.md              the event trace: `trace live`, snapshots around a trigger, files for Perfetto
 docs/NN.md                 TensorFlow Lite models without TensorFlow Lite: user/nn and the net_run command
 docs/UBOOT-ROCK5B.md       ROCK 5B: U-Boot in SPI flash, and a boot order that starts NSK by itself
 tools/ext4test.c           host test of the ext2/3/4 reader: `cc -o ext4test tools/ext4test.c`, then `ext4test image.img dir [auto]` compares an image made by `mke2fs -d dir` with `dir`

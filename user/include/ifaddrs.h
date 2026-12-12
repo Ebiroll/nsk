@@ -1,5 +1,8 @@
 /* getifaddrs(): the network interfaces io-net has (the ip command's list). */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <sys/socket.h>
 #include <net/if.h>
 
@@ -13,3 +16,6 @@ struct ifaddrs {
 
 int  getifaddrs(struct ifaddrs **ifap);
 void freeifaddrs(struct ifaddrs *ifa);
+#ifdef __cplusplus
+}
+#endif

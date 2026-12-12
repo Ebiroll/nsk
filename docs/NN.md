@@ -49,7 +49,18 @@ Models and inputs reach the board on the SD card (`tools/netupdate.py <ip> model
 | CONCATENATION | uint8 (inputs with other scales are rescaled) |
 | TFLite_Detection_PostProcess (custom) | uint8 boxes and scores in, float out; the "fast" non-maximum suppression |
 
-That is all of MobileNet V1 and V2 and of SSD MobileNet V1 (quantised). A model with another operation, a float model, or one with several graphs is refused when it is loaded, with a message naming the operation.
+Float models (`nn_float.h`) have their own kernels, for float32 tensors and the index arithmetic (int64) an exported detector carries:
+
+| Operation | Notes |
+| --- | --- |
+| CONV_2D, DEPTHWISE_CONV_2D | weights float32, or int8 with a scale per output channel (a "dynamic range" model); grouped convolutions |
+| MAX_POOL_2D, RESIZE_NEAREST_NEIGHBOR, PAD | |
+| LOGISTIC, SOFTMAX, ADD, SUB, MUL | the smaller input repeated (broadcasting) |
+| BATCH_MATMUL, REDUCE_MAX, TOPK_V2 | |
+| CONCATENATION, STRIDED_SLICE, TRANSPOSE, TILE, GATHER, GATHER_ND, CAST, RESHAPE | any element type |
+| ADD, MUL, FLOOR_MOD, LESS | int64 |
+
+That is all of MobileNet V1 and V2 and of SSD MobileNet V1 (quantised), and of Ultralytics' YOLO pose models exported with the selection step inside (float). A model with another operation, a float model, or one with several graphs is refused when it is loaded, with a message naming the operation.
 
 The arithmetic is TensorFlow Lite's own fixed-point arithmetic, so the output is the same bytes. This is checked on the PC:
 
@@ -60,7 +71,14 @@ The script runs three random inputs through TensorFlow's interpreter with its re
 
 The SSD model (`detect.tflite`, COCO, 300 x 300) was compared with TensorFlow 2.21 in the same way, picture and detections: the boxes, classes and scores are the same.
 
-The kernels are plain loops, written to be right, not fast.
+The float kernels were compared on a yolo26n-pose model (256 x 256, int8 weights, 470 operations) and one picture: the person's score is 0.948, TensorFlow's default kernels give 0.948 and its reference kernels 0.956; boxes and points differ by 0.017 at most, as much as TensorFlow's two sets of kernels differ from each other. For int8 weights TensorFlow quantises each convolution's input to 8 bits; here the weights are made float when the model is loaded and the arithmetic is float.
+
+Two things are there for large float models:
+
+- `nn_load_lean()` in place of `nn_load()`: tensors between operations share memory (one's memory is reused after the last operation that reads it). The pose model's tensors are 52 MB when each has its own, which a program on the ROCK 5B does not get. Such a model takes no delegate.
+- `nn_set_threads(n)`: convolution and logistic run in n threads.
+
+The kernels are plain loops, written to be right, not fast; the float convolution is laid out so that the compiler makes its inner loop SIMD.
 
 ## Using it from a program
 
@@ -226,13 +244,13 @@ The shell's `clock` prints the cores' clock and the range `clock <MHz>` may set,
 
 ## detect: a camera, the model and the picture in the terminal
 
-    runio /proc/boot/devusb 0xfc880000 6     the camera driver (once)
+    runio /proc/boot/devusb 0xfc880000 6     the camera driver (the ROCK 5B's /etc/init.sh starts it)
     detect                                   until Ctrl-C; detect --frames 20
 
-`detect` reads pictures from the USB camera driver (TCP port 5151 on the board itself), runs `/sd/detect.tflite` (SSD MobileNet V1, COCO, with `/sd/labelmap.txt`) on each, and prints the picture with a box around what it found, people in green, and under it a line for each thing: class, score, place.
+`detect` reads pictures from the USB camera driver (TCP port 5151 on the board itself), runs `/sd/detect.tflite` (SSD MobileNet V1, COCO, with `/sd/labelmap.txt`) on each, and prints the picture with a box around what it found, people in green, the name and score written on the box, and under the picture a line for each thing: class, score, place.
 
 - **The picture** is sent with the kitty graphics protocol (320 x 240, RGB, redrawn in place), so the terminal must know it: kitty, WezTerm, Ghostty or Konsole, through ssh or telnet. `--text` leaves the picture out and works in any terminal; `--cols <n>` sets its width in character cells (64).
-- **The camera driver** is `devusb` in mode 6: a UVC camera with a bulk endpoint on a USB 2 (EHCI) port, 640 x 480, 8-bit grey (Y8) or YUY2. A whole picture is queued as one chain of transfers; about 15 pictures a second reach a client. Mode 4 is the same for cameras with isochronous endpoints. `tools/uvcview.py <board> --png x.png` fetches a picture to the PC.
+- **The camera driver** is `devusb` in mode 6: a UVC camera with a bulk endpoint on a USB 2 (EHCI) port, 640 x 480, 8-bit grey (Y8) or YUY2. A whole picture is queued as one chain of transfers; about 15 pictures a second reach a client. A camera without a bulk stream (most webcams; tried with a Microsoft LifeCam HD-3000, YUY2) is read over its isochronous endpoint instead, as mode 4 does. `tools/uvcview.py <board> --png x.png` fetches a picture to the PC.
 - **The NPU** is used with the model's plan (above). When `/sd/detect.tflite.npu` is not there, the first picture makes it, which takes about 6 s. `--cpu` computes on the CPU.
 - A grey picture is stretched in contrast (1 % to 99 %) before the model sees it, since the model was trained on colour photographs.
 
@@ -240,10 +258,42 @@ Measured with the e-con See3CAM_20CUG: 277 ms a picture (262 ms the model, 6 ms 
 
 Known problems: about one picture in 40 arrives 640 bytes short and is dropped by the driver. If the camera driver ends, port 5151 stays taken until the next boot.
 
+## skeleton: people and their skeletons
+
+    skeleton                                 until "slay skeleton"; skeleton --frames 20
+
+`skeleton` is `detect`'s sibling for a pose model. The default is PoseNet, TensorFlow's open pose model (Apache 2.0), as `/sd/posenet.tflite`:
+
+    curl -LO https://storage.googleapis.com/download.tensorflow.org/models/tflite/posenet_mobilenet_v1_100_257x257_multi_kpt_stripped.tflite
+    python3 tools/netupdate.py <board> posenet_mobilenet_v1_100_257x257_multi_kpt_stripped.tflite --name posenet.tflite --no-reboot --board rock5b
+
+It is a float MobileNet V1 for 257 x 257 pictures (31 operations, 13 MiB) that gives heat maps, offsets and displacements on a 9 x 9 grid; `user/pose.h` turns them into people as PoseNet's own multi-person decoder does. An Ultralytics pose model with its selection step inside is understood as well (`--model`; tried: yolo26n-pose, 256 x 256, float with int8 weights). For each person `skeleton` draws the box with "person" and the score on it, and the skeleton: the points the model is at least 40 % sure of (`--points`), joined by lines, the person's left side orange, the right blue. The 17 points are COCO's (nose, eyes, ears, shoulders, elbows, wrists, hips, knees, ankles). Camera, terminal and options are as for `detect` (both use `user/campic.h`); `--threshold` is 25 by default.
+
+The camera's 4 : 3 picture goes into the model's square one unsqueezed, with grey bars above and below.
+
+It is a float model, so the NPU cannot take it; it runs on the CPU, in four threads by default (`--threads`). Measured on the ROCK 5B:
+
+| | Model, per picture |
+| --- | --- |
+| 1 thread | 1657 ms |
+| 2 threads | 876 ms |
+| 4 threads | 496 ms |
+
+These are for yolo26n-pose. PoseNet takes 608 ms a picture in four threads (682 ms with camera and terminal).
+
+## santa: a red hat on every head
+
+    santa                                    until "slay santa"; santa --skeleton draws the skeletons too
+
+`santa` is `skeleton` under another name (`user/santa.c` includes `user/skeleton.c`) with `--hats` on: for every person whose two eyes the model sees, it draws a Father Christmas hat into the picture. The white band sits above the eyes, as wide as the head (from the ears if they are seen, else from the eyes) and turned as the line between the eyes is; the red cone falls to one side and ends in a white ball. The text under the picture says where each hat went.
+
+With the camera that is 590 ms a picture, 1.7 pictures a second.
+
 ## What is missing
 
 - The BeagleY-AI's DSP cores: `devthames` starts them and stops there. Mesa's thames compiler would be connected the way rocket's is.
 - On the NPU: ADD, int8 models, an address space per client; the two layers of the SSD model above.
 - More operations: MAX_POOL_2D, PAD, int8 SOFTMAX, the regular (not "fast") non-maximum suppression.
-- Speed: no SIMD, no threads.
+- Speed: the 8-bit kernels have no SIMD and no threads.
+- Float models on the NPU: it computes in 8 bits, so they would have to be quantised models.
 - `net_run` does not wait at the shell: the prompt comes back at once and the output follows.

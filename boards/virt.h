@@ -10,3 +10,4 @@
 #define RAM_BASE          0x40000000UL
 #define RAM_SIZE          0x40000000UL  /* the first GiB is mapped */
 #define POOL_END          (RAM_BASE + 0x1c000000UL)   /* 448 MiB: run.sh gives the machine 512 */
+#define POOL_MAX          (RAM_BASE + RAM_SIZE)       /* with a device tree: the RAM it tells of, as far as mapped */

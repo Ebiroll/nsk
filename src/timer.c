@@ -12,6 +12,8 @@ static inline uint64_t cntpct(void)
     return v;
 }
 
+uint64_t timer_count(void) { return cntpct(); }
+
 void timer_init(void)
 {
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));

@@ -222,6 +222,21 @@ char *strerror(int err)
     return other;
 }
 
+/* The POSIX form: the text goes into the caller's buffer. */
+int strerror_r(int err, char *buf, size_t len)
+{
+    const char *text = strerror(err);
+    if (strlen(text) >= len) {
+        if (len) {
+            memcpy(buf, text, len - 1);
+            buf[len - 1] = 0;
+        }
+        return ERANGE;
+    }
+    strcpy(buf, text);
+    return 0;
+}
+
 /* ---- <stdlib.h> --------------------------------------------------------------- */
 
 /* The digits of a number in `base`, as the strto* functions take them:
@@ -298,6 +313,11 @@ unsigned long strtoumax(const char *s, char **end, int base)  { return (unsigned
 long atol(const char *s)                                   { return strtol(s, 0, 10); }
 int abs(int v)                                             { return v < 0 ? -v : v; }
 long labs(long v)                                          { return v < 0 ? -v : v; }
+long long llabs(long long v)                               { return v < 0 ? -v : v; }
+long long atoll(const char *s)                             { return strtoll(s, 0, 10); }
+div_t div(int num, int den)                                { return (div_t){ num / den, num % den }; }
+ldiv_t ldiv(long num, long den)                            { return (ldiv_t){ num / den, num % den }; }
+lldiv_t lldiv(long long num, long long den)                { return (lldiv_t){ num / den, num % den }; }
 char *getenv(const char *name)                             { (void)name; return 0; }
 
 /* Shell sort: no recursion, no extra memory, fine for what runs here. */
@@ -413,7 +433,15 @@ int nanosleep(const struct timespec *req, struct timespec *rem)
         errno = EINVAL;
         return -1;
     }
-    nanosleep_ns((uint64_t)req->tv_sec * 1000000000UL + (uint64_t)req->tv_nsec);
+    /* The kernel counts a sleep in whole clock ticks (1 ms) from the tick it
+     * is in, so it can end up to a tick early: usleep(), delay(). POSIX
+     * wants at least the time asked for, hence one tick more here. One
+     * kernel call, so that a TimerTimeout() before it applies to the sleep. */
+    int r = nanosleep_ns((uint64_t)req->tv_sec * 1000000000UL + (uint64_t)req->tv_nsec + 1000000UL);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
     if (rem)
         rem->tv_sec = rem->tv_nsec = 0;
     return 0;
@@ -422,15 +450,11 @@ int nanosleep(const struct timespec *req, struct timespec *rem)
 clock_t clock(void)         { return (clock_t)(ClockTime() / 1000); }
 unsigned sleep(unsigned s)  { nanosleep_ns((uint64_t)s * 1000000000UL); return 0; }
 int sched_yield(void)       { return SchedYield(); }
-void _exit(int status)      { exit(status); }
 
 /* ---- pthread odds and ends ---------------------------------------------------------- */
 
 int pthread_equal(pthread_t a, pthread_t b)                     { return a == b; }
-int pthread_mutex_init(pthread_mutex_t *m, const void *attr)    { (void)attr; memset(m, 0, sizeof(*m)); return 0; }
-int pthread_mutex_destroy(pthread_mutex_t *m)                   { (void)m; return 0; }
-int pthread_cond_init(pthread_cond_t *c, const void *attr)      { (void)attr; memset(c, 0, sizeof(*c)); return 0; }
-int pthread_cond_destroy(pthread_cond_t *c)                     { (void)c; return 0; }
+/* pthread_mutex_init() and the rest are in pthread.c. */
 
 /* ---- FILE streams -------------------------------------------------------------------- */
 

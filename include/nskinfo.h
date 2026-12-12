@@ -1,6 +1,9 @@
 /* What `ps` needs: a look at the kernel's threads, names and counters.
  * NSK-specific; QNX offers this through the /proc filesystem and devctl. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "neutrino.h"
 
 struct nsk_thread_info {
@@ -43,3 +46,6 @@ static inline const char *nsk_state_name(int state)
     };
     return state >= 0 && state < (int)(sizeof(names) / sizeof(names[0])) ? names[state] : "?";
 }
+#ifdef __cplusplus
+}
+#endif

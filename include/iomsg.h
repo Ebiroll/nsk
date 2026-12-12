@@ -4,6 +4,9 @@
  * follows the header in the same buffer (QNX sends them as two parts).
  */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 
 #define _IO_CONNECT     0x100
@@ -128,3 +131,6 @@ struct _io_notify {
     uint32_t    zero;
 };
 #define _NOTIFY_COND_INPUT  0x10000000u     /* there is something to read */
+#ifdef __cplusplus
+}
+#endif

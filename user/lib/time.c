@@ -315,11 +315,32 @@ int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abs)
     return -SyncMutexLock(m);
 }
 
-int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+int pthread_mutex_clocklock(pthread_mutex_t *m, clockid_t clock, const struct timespec *abs)
 {
     uint64_t ns = ts_ns(abs);
-    TimerTimeout(CLOCK_REALTIME, _NTO_TIMEOUT_CONDVAR | TIMER_ABSTIME, 0, &ns, 0);
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC)
+        return EINVAL;
+    if (pthread_mutex_trylock(m) == 0)
+        return 0;
+    TimerTimeout(clock, _NTO_TIMEOUT_MUTEX | TIMER_ABSTIME, 0, &ns, 0);
+    return -SyncMutexLock(m);
+}
+
+int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock,
+                           const struct timespec *abs)
+{
+    uint64_t ns = ts_ns(abs);
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC)
+        return EINVAL;
+    TimerTimeout(clock, _NTO_TIMEOUT_CONDVAR | TIMER_ABSTIME, 0, &ns, 0);
     return -SyncCondvarWait(c, m);
+}
+
+/* On the clock the condition variable was made with (pthread_condattr_setclock());
+ * a zeroed one, or PTHREAD_COND_INITIALIZER, means CLOCK_REALTIME. */
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+{
+    return pthread_cond_clockwait(c, m, c->__count == CLOCK_MONOTONIC ? CLOCK_MONOTONIC : CLOCK_REALTIME, abs);
 }
 
 int sem_timedwait(sem_t *s, const struct timespec *abs)

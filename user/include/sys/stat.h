@@ -1,5 +1,8 @@
 /* File status. Only what the servers can tell: type, permissions, size. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <sys/types.h>
 
 #define S_IFMT   0170000
@@ -22,3 +25,6 @@ struct stat {
 int stat(const char *path, struct stat *st);
 int fstat(int fd, struct stat *st);     /* an _IO_STAT message; ENOSYS from servers without it */
 int mkdir(const char *path, int mode);
+#ifdef __cplusplus
+}
+#endif

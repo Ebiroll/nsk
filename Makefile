@@ -35,19 +35,22 @@ ifeq ($(LOAD_ADDR),)
 $(error unknown BOARD '$(BOARD)', use virt, virt3, rpi4, rpi5, rock5b or beagley)
 endif
 
-O := build/$(BOARD)$(if $(filter 1,$(FP_STRICT)),-strict)
+# TRACE=0 builds a kernel without the event trace (nsktrace.h): no rings,
+# no hooks. It goes to a directory of its own.
+TRACE ?= 1
+O := build/$(BOARD)$(if $(filter 1,$(FP_STRICT)),-strict)$(if $(filter 0,$(TRACE)),-notrace)
 
 CFLAGS := $(TARGET) -mcpu=cortex-a72 -ffreestanding -fno-builtin -nostdlib \
           -fno-stack-protector -fno-pic -mgeneral-regs-only -mstrict-align \
           -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer \
           -O2 -g -Wall -Wextra -std=gnu11 \
           -Iinclude -include boards/$(BOARD).h -DBOARD_$(BOARD) -DFP_STRICT=$(FP_STRICT) \
-          -DBUILD_DIR='"$(O)"'
+          -DBUILD_DIR='"$(O)"' $(if $(filter 0,$(TRACE)),,-DNSK_TRACE=1)
 ASFLAGS := $(TARGET) -mcpu=cortex-a72 -g -Iinclude -include boards/$(BOARD).h
 
 SRCS := src/boot.S src/vectors.S src/main.c src/smp.c src/kernel.c src/uart.c src/gic.c \
         src/timer.c src/kprintf.c src/lib.c src/fpu.S src/kmalloc.c \
-        src/ifs.c src/ifs_blob.S src/mmu.c src/proc.c \
+        src/ifs.c src/ifs_blob.S src/mmu.c src/proc.c src/trace.c \
         apps/init.c apps/unit.c apps/ifs_server.c apps/fptest.c
 OBJS := $(patsubst %,$(O)/%.o,$(SRCS))
 
@@ -65,7 +68,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect skeleton santa trace memfill
 # rkboard is the ROCK 5B's board server: /dev/board, the shell's "clock"
 ifeq ($(BOARD),rock5b)
 USER_PROGS  += rkboard
@@ -167,6 +170,9 @@ $(O)/user/libctest: user/libctest.c $(O)/lt/lt_list.h $(LT_OBJS) $(USER_LIB) use
 	@$(CC) $(USER_CFLAGS) -I$(O)/lt -c user/libctest.c -o $@.o
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(LT_OBJS) $(USER_LIB)
 endif
+
+# floating-point programs, the math library and C++: mathtest, cxxtest
+include cxx.mk
 
 # Image filesystem: packed from the ifs/ directory, or given with IFS=path
 # (for example an image made by QNX's own mkifs).
@@ -299,17 +305,29 @@ $(O)/user/nn/rocket/%.o: user/nn/rocket/%.c $(ROCKET_HDRS) user/nn/nn.h $(USER_D
 	@mkdir -p $(dir $@)
 	@echo "  USER $<"
 	@$(CC) $(ROCKET_CFLAGS) -c $< -o $@
-$(O)/user/net_run: user/net_run.c user/nn/nn.c user/nn/nn.h $(ROCKET_OBJS) $(USER_LIB) user/user.ld $(USER_DEPS)
+$(O)/user/net_run: user/net_run.c user/nn/nn.c user/nn/nn.h user/nn/nn_float.h $(ROCKET_OBJS) $(USER_LIB) user/user.ld $(USER_DEPS)
 	@mkdir -p $(O)/user/nn
 	@echo "  USER net_run (with user/nn)"
 	@$(CC) $(NN_CFLAGS) -c user/net_run.c -o $@.o
 	@$(CC) $(NN_CFLAGS) -c user/nn/nn.c -o $(O)/user/nn/nn.o
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(O)/user/nn/nn.o $(ROCKET_OBJS) $(USER_LIB)
 # detect: an SSD model on a USB camera's pictures, with the same libraries
-$(O)/user/detect: user/detect.c user/nn/nn.c user/nn/nn.h $(ROCKET_OBJS) $(USER_LIB) user/user.ld $(USER_DEPS) $(O)/user/net_run
+$(O)/user/detect: user/detect.c user/campic.h user/nn/nn.c user/nn/nn.h user/nn/nn_float.h $(ROCKET_OBJS) $(USER_LIB) user/user.ld $(USER_DEPS) $(O)/user/net_run
 	@echo "  USER detect (with user/nn)"
 	@$(CC) $(NN_CFLAGS) -c user/detect.c -o $@.o
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(O)/user/nn/nn.o $(ROCKET_OBJS) $(USER_LIB)
+# skeleton: a float pose model on the same pictures; the CPU only
+$(O)/user/skeleton: user/skeleton.c user/pose.h user/campic.h user/nn/nn.c user/nn/nn.h user/nn/nn_float.h $(USER_LIB) user/user.ld $(USER_DEPS) $(O)/user/net_run
+	@echo "  USER skeleton (with user/nn)"
+	@$(CC) $(NN_CFLAGS) -c user/skeleton.c -o $@.o
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(O)/user/nn/nn.o $(USER_LIB)
+$(O)/user/devrocket: USER_CFLAGS += -Iuser
+$(O)/user/devrocket: user/nn/rocket/rocket_power.h user/nn/rocket/rocket_msg.h
+# santa: skeleton with hats
+$(O)/user/santa: user/santa.c user/skeleton.c user/pose.h user/campic.h user/nn/nn.c user/nn/nn.h user/nn/nn_float.h $(USER_LIB) user/user.ld $(USER_DEPS) $(O)/user/net_run
+	@echo "  USER santa (with user/nn)"
+	@$(CC) $(NN_CFLAGS) -c user/santa.c -o $@.o
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $@.o $(O)/user/nn/nn.o $(USER_LIB)
 $(O)/user/devrocket: USER_CFLAGS += -Iuser
 $(O)/user/devrocket: user/nn/rocket/rocket_power.h user/nn/rocket/rocket_msg.h
 

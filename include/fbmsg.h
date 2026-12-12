@@ -3,6 +3,9 @@
  * Any number of programs may draw; the server takes their requests one at
  * a time. Programs do not build these themselves: user/include/fbdraw.h. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 
 #define _IO_FB          0x1b0
@@ -43,3 +46,6 @@ struct fb_info {
 };
 
 #define FB_DATA_MAX     (256 * 1024)    /* most bytes after the header in one message */
+#ifdef __cplusplus
+}
+#endif

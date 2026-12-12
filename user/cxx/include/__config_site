@@ -1,0 +1,31 @@
+// libc++'s configuration for NSK: what a CMake build of libc++ would write
+// into this file. See docs/CXX.md and cxx.mk.
+#ifndef _LIBCPP___CONFIG_SITE
+#define _LIBCPP___CONFIG_SITE
+
+#define _LIBCPP_ABI_VERSION 1
+#define _LIBCPP_ABI_NAMESPACE __1
+
+// Threads are NSK's pthreads (user/include/pthread.h).
+#define _LIBCPP_HAS_THREAD_API_PTHREAD
+// pthread_cond_clockwait() is there: a condition variable's wait_until() on
+// the steady clock waits on CLOCK_MONOTONIC and is not moved by the date
+// being set.
+#define _LIBCPP_HAS_COND_CLOCKWAIT
+
+// Programs are static: nothing is exported from or imported into a library.
+#define _LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS
+#define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS
+
+// What NSK's C library cannot carry yet.
+#define _LIBCPP_HAS_NO_LOCALIZATION         // <locale>, and with it the streams: <iostream>, <sstream>, <fstream>, <regex>
+#define _LIBCPP_HAS_NO_WIDE_CHARACTERS      // wchar_t strings, <cwchar>, <cwctype>
+#define _LIBCPP_HAS_NO_FILESYSTEM           // <filesystem>
+#define _LIBCPP_HAS_NO_RANDOM_DEVICE        // std::random_device (the engines are there)
+#define _LIBCPP_HAS_NO_TIME_ZONE_DATABASE   // <chrono>'s time zones
+#define _LIBCPP_HAS_NO_STD_MODULES
+
+#define _LIBCPP_PSTL_CPU_BACKEND_SERIAL
+#define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+
+#endif

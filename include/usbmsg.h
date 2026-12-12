@@ -2,6 +2,9 @@
  * of type _IO_USB to the name /dev/io-usb<n>, one server per host
  * controller. Drivers do not build these themselves: user/include/usbdi.h. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 
 #define _IO_USB         0x190
@@ -52,3 +55,6 @@ struct usb_device_info {
 struct usb_stream_head { uint32_t dropped, zero; };     /* transfers thrown away so far: the reader was too slow */
 struct usb_chunk       { uint32_t len, flags; };        /* flags bit 0: the transfer ended with a short packet */
 #define USB_CHUNK_SHORT 1u
+#ifdef __cplusplus
+}
+#endif

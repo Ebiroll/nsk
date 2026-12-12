@@ -5,6 +5,9 @@
  * Layout and the speeds-are-plain-numbers rule as in QNX; the devctl
  * numbers are NSK's own. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 #include <devctl.h>
 
@@ -105,3 +108,6 @@ int  cfsetispeed(struct termios *t, speed_t speed);
 int  cfsetospeed(struct termios *t, speed_t speed);
 speed_t cfgetispeed(const struct termios *t);
 speed_t cfgetospeed(const struct termios *t);
+#ifdef __cplusplus
+}
+#endif

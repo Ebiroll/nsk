@@ -3,6 +3,9 @@
  * and does nothing. A socket descriptor is a connection to io-net, so
  * read(), write() and close() work on TCP sockets too. IPv4 only. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,3 +33,6 @@ long recv(int fd, void *buf, size_t n, int flags);
 long sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len);
 long recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *len);
 int  getsockname(int fd, struct sockaddr *addr, socklen_t *len);
+#ifdef __cplusplus
+}
+#endif

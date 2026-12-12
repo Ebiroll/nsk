@@ -10,6 +10,9 @@
  * echo off the other end does its own editing and sends finished lines.
  */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define TTY_HISTORY     10          /* lines the up arrow can bring back */
 #define TTY_HIST_LEN    128
@@ -31,3 +34,6 @@ struct tty {
 void     tty_init(struct tty *t, int echo, void (*out)(void *, const char *, unsigned), void *ctx);
 void     tty_input(struct tty *t, char c);              /* one received character */
 unsigned tty_read(struct tty *t, char *buf, unsigned n); /* 0 if no finished line is waiting */
+#ifdef __cplusplus
+}
+#endif

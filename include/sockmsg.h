@@ -8,6 +8,9 @@
  * The reply status is >= 0 (often a byte count) or -errno.
  */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 
 #define _IO_SOCK        0x180
@@ -75,3 +78,6 @@ struct sock_ifconfig {
     uint32_t    fixed;                  /* 0: by DHCP; 1: addr, mask and gw below */
     uint32_t    addr, mask, gw;         /* network byte order; gw 0: none */
 };
+#ifdef __cplusplus
+}
+#endif

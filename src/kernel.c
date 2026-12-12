@@ -135,6 +135,7 @@ static void make_ready(struct thread *t)
     }
     t->state = STATE_READY;
     rq_insert(t, 0);
+    TRACE(TRACE_THREAD_READY, t, current ? current->tid : 0, 0, 0);
 }
 
 static void unlink_from(struct thread **head, struct thread *t)
@@ -158,6 +159,7 @@ static void set_prio(struct thread *t, int prio)
 {
     if (t->prio == prio)
         return;
+    TRACE(TRACE_PRIORITY_CHANGE, t, t->prio, prio, 0);
     struct thread **queue = 0;                  /* a wait queue kept sorted by priority */
     if (t->state == STATE_MUTEX || t->state == STATE_CONDVAR || t->state == STATE_SEM)
         queue = &sync_list;
@@ -201,6 +203,7 @@ static void hand_off(struct thread *t)
         make_ready(t);
         return;
     }
+    TRACE(TRACE_THREAD_READY, t, current->tid, 1, 0);
     t->state = STATE_READY;                     /* ready, but held here, not in the queue */
     t->slice = current->slice;
     cpu->handoff = t;
@@ -229,6 +232,7 @@ static void reschedule(void)
             h = 0;
         } else {
             if (c && c->state == STATE_RUNNING) {   /* a reply: the server steps aside */
+                TRACE(TRACE_THREAD_READY, c, h->tid, 2, 0);
                 c->state = STATE_READY;
                 rq_insert(c, 1);
                 c->yield = 0;
@@ -251,6 +255,7 @@ static void reschedule(void)
                 c->slice = RR_TICKS;
             return;                             /* keep running */
         }
+        TRACE(TRACE_THREAD_READY, c, 0, 2, 0);
         c->state = STATE_READY;
         rq_insert(c, !c->yield);                /* preempted: head; yielded: tail */
         c->yield = 0;
@@ -609,6 +614,22 @@ static long k_thread_join(long tid, void **status)
     current->wnext = t->joiners;
     t->joiners = current;
     current->state = STATE_JOIN;
+    return 0;
+}
+
+/* ThreadDetach: the thread will not be joined. One that has ended already
+ * (a zombie, kept for its exit status) gives its slot back now. */
+static long k_thread_detach(long tid)
+{
+    struct thread *t = tid ? thread_by_id(tid) : current;
+    if (!t || (t->state == STATE_ZOMBIE ? t->zproc : t->proc) != current->proc)
+        return -ESRCH;
+    if (t->detached || t->joiners)
+        return -EINVAL;                         /* detached before, or someone is joining it */
+    if (t->state == STATE_ZOMBIE)
+        t->state = STATE_DEAD;
+    else
+        t->detached = 1;
     return 0;
 }
 
@@ -991,6 +1012,7 @@ static int deliver(struct thread *server, struct thread *client)
             return -EFAULT;
     }
     server->ctx->x[0] = (uint64_t)rcvid_of(client);
+    TRACE(TRACE_MSG_RECEIVE, server, client->tid, client->proc ? client->proc->pid : 0, (client->chan - channels) + 1);
     client->state = STATE_REPLY;
     server->run_prio = client->prio;            /* server inherits client priority */
     update_prio(server);
@@ -1010,6 +1032,7 @@ static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, s
     c->send_coid = (int)coid;
     c->smsg = smsg; c->sbytes = sbytes;
     c->rmsg = rmsg; c->rbytes = rbytes;
+    TRACE(TRACE_MSG_SEND, c, (ch - channels) + 1, sbytes, ch->owner ? ch->owner->pid : 0);
 
     if (ch->recv_q) {
         struct thread *s = ch->recv_q;
@@ -1086,6 +1109,7 @@ static long k_msg_reply(long rcvid, long status, const void *msg, size_t bytes)
     if (msg && n && xcopy(c, c->rmsg, current, msg, n))
         return -EFAULT;
     c->ctx->x[0] = (uint64_t)status;
+    TRACE(TRACE_MSG_REPLY, current, c->tid, c->proc ? c->proc->pid : 0, status);
     current->run_prio = current->base_prio;
     update_prio(current);
     hand_off(c);                            /* back to the client, if it now ranks at least as high */
@@ -1105,6 +1129,7 @@ static long pulse_send(struct channel *ch, int prio, int code, int value)
     p->value.sival_int = value;
     ch->pulse_prio[slot] = (uint8_t)prio;
     ch->p_count++;
+    TRACE(TRACE_MSG_PULSE, current, (ch - channels) + 1, code, value);
 
     if (ch->recv_q) {                           /* someone is waiting: hand it over */
         struct thread *s = ch->recv_q;
@@ -1185,6 +1210,7 @@ static int mutex_take(struct thread *t, uint64_t addr)
     if (!owner) return 1;
     sync_wait(t, STATE_MUTEX, addr);
     struct thread *o = thread_by_id(owner);
+    TRACE(TRACE_MUTEX_LOCK, t, addr, owner, o ? o->prio : 0);
     if (o && o->proc == t->proc && o->state != STATE_ZOMBIE) {
         t->sync_owner = o;
         update_prio(o);
@@ -1833,6 +1859,8 @@ static long kernel_call(struct frame *f)
         return 0;
     case __KER_THREAD_JOIN:
         return k_thread_join(a0, (void **)a1);
+    case __KER_THREAD_DETACH:
+        return k_thread_detach(a0);
     case __KER_THREAD_SELF:
         return current->tid;
     case __KER_THREAD_NAME: {
@@ -1946,6 +1974,8 @@ static long kernel_call(struct frame *f)
         if ((a3 & NSK_RUN_IO) && !io)
             return -EPERM;
         int pid = proc_spawn(path, a1, a2, io, stdio);
+        if (pid > 0)
+            trace_proc_start(current->proc ? (uint32_t)current->proc->pid : 0, (uint32_t)pid);
         if (pid > 0 && (a3 & NSK_RUN_STOPPED))
             proc_stop(proc_by_pid(pid), 0, 5, 0);       /* its thread has not run yet */
         return pid;
@@ -1969,6 +1999,8 @@ static long kernel_call(struct frame *f)
         int pid = xcopy(0, copy, current, r.image, r.size) ? -EFAULT :
                   proc_spawn_image(copy, r.size, name, r.arg0, r.arg1, io, stdio);
         kfree(copy);
+        if (pid > 0)
+            trace_proc_start(current->proc ? (uint32_t)current->proc->pid : 0, (uint32_t)pid);
         if (pid > 0 && (r.flags & NSK_RUN_STOPPED))
             proc_stop(proc_by_pid(pid), 0, 5, 0);
         return pid;
@@ -2050,6 +2082,8 @@ static long kernel_call(struct frame *f)
     case __KER_DEBUG_THREADS:
         dump_threads();
         return 0;
+    case __KER_NSK_TRACE:
+        return k_trace(current, a0, a1, a2, a3);
     default:
         return -ENOSYS;
     }
@@ -2197,13 +2231,15 @@ static void fp_trap(struct frame *f)
 /* Common entry and exit of every exception. */
 static void enter(struct frame *f, int svc)
 {
+    const uint64_t asked = TRACE_ON ? timer_count() : 0;
+    (void)asked;
     unsigned ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_RELAXED);
     struct cpu *cpu = this_cpu();
     while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != ticket) {
         if (__atomic_load_n(&cpu->quiesce, __ATOMIC_ACQUIRE)) {
             /* The lock holder will detach this thread. When a debugger
              * resumes it, retry an SVC that never reached the dispatcher. */
-            if (svc) f->elr -= 4;
+            if (svc == 1) f->elr -= 4;
             save_registers(cpu->running);
             cpu->fp_loaded = 0;
             mmu_user_switch(0);
@@ -2212,6 +2248,8 @@ static void enter(struct frame *f, int svc)
         }
         __asm__ volatile("wfe");
     }
+    TRACE(TRACE_KERNEL_LOCK, cpu->running, asked ? timer_count() - asked : 0,
+          svc == 1 ? 1 + f->x[8] : svc ? 0xffff : 0, 0);
 }
 
 static struct frame *leave(void)
@@ -2225,6 +2263,11 @@ static struct frame *leave(void)
         thread_kill(c);
     }
     reschedule();
+    if (c != current) {
+        if (c && c->state != STATE_READY && c->state != STATE_RUNNING)
+            TRACE(TRACE_THREAD_BLOCKED, c, c->state, 0, 0);
+        TRACE(TRACE_THREAD_RUNNING, current, c ? c->tid : 0, c && c->proc ? c->proc->pid : 0, 0);
+    }
     arch_switch(c);
     if (!this_cpu()->quiet)
         notify_peers();
@@ -2239,6 +2282,7 @@ static struct frame *leave(void)
         __asm__ volatile("msr mdscr_el1, %0; isb" :: "r"(md));
     }
     struct frame *next = current->ctx;
+    TRACE(TRACE_KERNEL_UNLOCK, current, 0, 0, 0);
     kernel_unlock();
     return next;
 }
@@ -2248,7 +2292,7 @@ struct frame *exc_sync(struct frame *f)
     uint64_t esr;
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
     unsigned ec = (unsigned)(esr >> 26);
-    enter(f, ec == 0x15);
+    enter(f, ec == 0x15 ? 1 : 2);
     if (!current) return leave();
     if (ec == 0x15) {
         struct thread *t = current;
@@ -2272,6 +2316,7 @@ struct frame *exc_irq(struct frame *f)
         uint32_t id = iar & 0x3ff;
         if (id >= 1020)
             break;
+        TRACE(TRACE_IRQ_ENTER, current, id, 0, 0);
         if (id == TIMER_IRQ) {
             tick();
         } else if (id == RESCHED_SGI) {
@@ -2287,6 +2332,7 @@ struct frame *exc_irq(struct frame *f)
             gic_disable((int)id);
         }
         gic_eoi(iar);
+        TRACE(TRACE_IRQ_EXIT, current, id, 0, 0);
     }
     return leave();
 }

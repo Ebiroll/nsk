@@ -1,5 +1,8 @@
 /* Character classes, for ASCII (the "C" locale). */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 int isalpha(int c);
 int isdigit(int c);
 int isalnum(int c);
@@ -14,3 +17,6 @@ int iscntrl(int c);
 int isblank(int c);
 int toupper(int c);
 int tolower(int c);
+#ifdef __cplusplus
+}
+#endif

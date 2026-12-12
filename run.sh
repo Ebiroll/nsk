@@ -23,11 +23,11 @@ esac
 make -s BOARD=$BOARD >/dev/null || exit 1
 
 case "$BOARD" in
-  virt) MACHINE="-M virt,gic-version=2 -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
+  virt) MACHINE="-M virt,gic-version=2 -cpu cortex-a72 -m ${MEM:-512M} -smp ${SMP:-4}" ;;
   beagley) # the QEMU fork's beagley-ai machine (hw/arm/beagley_ai.c): QEMU=/path/to/qemu-system-aarch64
          MACHINE="-M beagley-ai -m 1G -smp ${SMP:-4}" ;;
   virt3) V=",virtualization=on"; [ "$EL2" = 0 ] && V=""
-         MACHINE="-M virt,gic-version=3$V -cpu cortex-a72 -m 512M -smp ${SMP:-4}" ;;
+         MACHINE="-M virt,gic-version=3$V -cpu cortex-a72 -m ${MEM:-512M} -smp ${SMP:-4}" ;;
   rpi4) MACHINE="-M raspi4b"
         # Ethernet on QEMU's user network. The terminal on guest port 23 is
         # reachable as localhost:$NET_PORT (NET_PORT=0: no port forwarding).

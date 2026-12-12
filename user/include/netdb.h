@@ -1,6 +1,9 @@
 /* Name lookups: getaddrinfo() asks io-net, which asks the DNS servers DHCP
  * gave it (lwIP's resolver). IPv4 only; the service must be a port number. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <sys/socket.h>
 #include <netinet/in.h>
 
@@ -30,3 +33,6 @@ int  getaddrinfo(const char *node, const char *service, const struct addrinfo *h
                  struct addrinfo **res);
 void freeaddrinfo(struct addrinfo *res);
 const char *gai_strerror(int err);
+#ifdef __cplusplus
+}
+#endif

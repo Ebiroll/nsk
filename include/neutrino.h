@@ -10,6 +10,9 @@
  * your SDP headers before relying on binary layout.
  */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -68,6 +71,8 @@ enum {
     __KER_TIMER_TIMEOUT,
     __KER_NSK_CMDLINE,              /* new calls go at the end: programs on a card keep their numbers */
     __KER_NSK_DMA_FREE,         /* (va, len): give a whole nsk_dma_alloc() allocation back */
+    __KER_NSK_TRACE,            /* (op, a, b, c): the event trace, see nsktrace.h */
+    __KER_THREAD_DETACH,        /* (tid): nobody will join it, see ThreadDetach() */
     __KER_NCALLS
 };
 
@@ -241,6 +246,12 @@ static inline void ThreadDestroy(int tid, int priority, void *status)
 /* Wait for a thread of the same process to end and collect its status. */
 static inline int ThreadJoin(int tid, void **status)
 { return (int)__kercall(__KER_THREAD_JOIN, tid, (long)status, 0, 0, 0); }
+
+/* Nobody will join this thread of the same process (tid 0: the caller):
+ * the kernel forgets it the moment it ends, or now if it has ended already.
+ * As PTHREAD_CREATE_DETACHED, but after the thread was made. */
+static inline int ThreadDetach(int tid)
+{ return (int)__kercall(__KER_THREAD_DETACH, tid, 0, 0, 0, 0); }
 
 static inline int gettid(void)
 { return (int)__kercall(__KER_THREAD_SELF, 0, 0, 0, 0, 0); }
@@ -541,3 +552,6 @@ static inline int nsk_spawn(void *(*fn)(void *), void *arg, int prio, int policy
     /* the name rides along in x3 so the thread is named before it first runs */
     return (int)__kercall(__KER_THREAD_CREATE, (long)fn, (long)arg, (long)&a, (long)name, 0);
 }
+#ifdef __cplusplus
+}
+#endif

@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <sys/types.h>
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -7,6 +10,11 @@
 #define R_OK 4
 #define W_OK 2
 #define X_OK 1
+/* What of POSIX's options is here, for code that asks: clock_gettime() and
+ * the timers, CLOCK_MONOTONIC, threads. */
+#define _POSIX_TIMERS           200809L
+#define _POSIX_MONOTONIC_CLOCK  200809L
+#define _POSIX_THREADS          200809L
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
@@ -27,4 +35,13 @@ long write(int fd, const void *buf, size_t n);      /* an _IO_WRITE message */
 long read(int fd, void *buf, size_t n);             /* an _IO_READ message; may block */
 int  close(int fd);
 int  getpid(void);
+/* sysconf(): the page size and the number of CPUs; -1 and EINVAL for the rest. */
+#define _SC_PAGESIZE          1
+#define _SC_PAGE_SIZE         _SC_PAGESIZE
+#define _SC_NPROCESSORS_CONF  2
+#define _SC_NPROCESSORS_ONLN  3
+long sysconf(int name);
 int  usleep(unsigned long usec);
+#ifdef __cplusplus
+}
+#endif

@@ -1,5 +1,8 @@
 /* Format macros for the fixed-width types. On aarch64, 64 bits is long. */
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stdint.h>
 #define PRId8 "d"
 #define PRId16 "d"
@@ -25,3 +28,6 @@ typedef long intmax_t;
 typedef unsigned long uintmax_t;
 intmax_t strtoimax(const char *s, char **end, int base);
 uintmax_t strtoumax(const char *s, char **end, int base);
+#ifdef __cplusplus
+}
+#endif
