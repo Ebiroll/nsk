@@ -289,6 +289,8 @@ These are for yolo26n-pose. PoseNet takes 608 ms a picture in four threads (682 
 
 With the camera that is 590 ms a picture, 1.7 pictures a second.
 
+`santa_rknn` is the same program with the model computed on the NPU by Rockchip's RKNN runtime, 14 ms a picture in place of 609 ms: see [RKNN.md](RKNN.md).
+
 ## What is missing
 
 - The BeagleY-AI's DSP cores: `devthames` starts them and stops there. Mesa's thames compiler would be connected the way rocket's is.

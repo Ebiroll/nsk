@@ -20,10 +20,22 @@
  *
  * Both name COCO's 17 points: nose, eyes, ears, shoulders, elbows, wrists,
  * hips, knees, ankles, the person's left before the right.
+ *
+ * The model is computed by user/nn on the CPU. With POSE_RKNN defined
+ * (santa_rknn) it is computed on the NPU instead, by Rockchip's RKNN
+ * runtime: the same PoseNet as a .rknn file (/sd/rknn/posenet.rknn, see
+ * docs/RKNN.md), the same decoder. The part between "---- RKNN ----" lines
+ * is all there is to it: the model's picture goes in as float32, the four
+ * outputs come back as float32.
  */
 #pragma once
 #include "campic.h"
+#ifdef POSE_RKNN
+#include "rknn_api.h"
+#include "solib/rknn_nsk.h"
+#else
 #include "nn/nn.h"
+#endif
 
 #define POSE_POINTS 17
 #define POSE_PEOPLE 8
@@ -37,7 +49,9 @@ struct person {
 };
 
 struct pose {
+#ifndef POSE_RKNN
     nn_model *m;
+#endif
     void *file;
     int posenet;                        /* or: an Ultralytics model */
     int w, h;                           /* the model's picture */
@@ -45,7 +59,25 @@ struct pose {
     int heat, offset, forward, backward;        /* PoseNet's outputs */
     int candidates, width;              /* Ultralytics: the output's shape */
     unsigned long model_us;             /* the last picture: time in the model */
+    unsigned long npu_us;               /* RKNN: of that, the run by the runtime's own count */
+#ifdef POSE_RKNN
+    rknn_context ctx;
+    float *in;                          /* the model's picture */
+    rknn_output outs[4];
+    const float *out[4];                /* the outputs as the decoder reads them: rows, columns, channels */
+    float *turned[4];                   /* an output the runtime gives channels first is turned into this */
+    int out_chw[4], out_c[4];
+#endif
 };
+
+/* The model's input and outputs, whoever computes it. */
+#ifdef POSE_RKNN
+#define POSE_IN(p)      ((p)->in)
+#define POSE_OUT(p, i)  ((p)->out[i])
+#else
+#define POSE_IN(p)      ((float *)nn_input_data((p)->m, 0))
+#define POSE_OUT(p, i)  ((const float *)nn_output_data((p)->m, i))
+#endif
 
 /* The camera's picture into the model's: as wide as it, the rows it does
  * not fill grey. Values lo..hi. Returns the first row of the picture;
@@ -82,6 +114,154 @@ static float pose_logistic(float x)
     return 1 / (1 + e);
 }
 
+#ifdef POSE_RKNN
+/* ---- RKNN ---- */
+
+static void pose_close(struct pose *p);
+static int pose_verbose;                /* say what the model's input and outputs are (--verbose) */
+
+/* Open the model: a PoseNet as a .rknn file. cores: 1 to 3 NPU cores.
+ * Returns 0, or -1 after saying why not. */
+static int pose_open(struct pose *p, const char *who, const char *path, int cores)
+{
+    size_t size;
+    memset(p, 0, sizeof(*p));
+    p->file = read_file(path, &size);
+    if (!p->file) {
+        printf("%s: cannot read the model %s\n", who, path);
+        return -1;
+    }
+    const uint64_t t = now_us();
+    int r = rknn_init(&p->ctx, p->file, (uint32_t)size, 0, 0);
+    if (r != RKNN_SUCC) {
+        printf("%s: rknn_init() = %d for %s. Is devrknpu running (\"slay devrocket\", \"runio devrknpu\"),\n"
+               "          and was this started with runio?\n", who, r, path);
+        p->ctx = 0;
+        return -1;
+    }
+    rknn_set_core_mask(p->ctx, cores >= 3 ? RKNN_NPU_CORE_0_1_2 : cores == 2 ? RKNN_NPU_CORE_0_1 : RKNN_NPU_CORE_0);
+
+    rknn_input_output_num io = { 0, 0 };
+    rknn_tensor_attr in;
+    rknn_sdk_version version;
+    memset(&in, 0, sizeof(in));
+    memset(&version, 0, sizeof(version));
+    rknn_query(p->ctx, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io));
+    rknn_query(p->ctx, RKNN_QUERY_INPUT_ATTR, &in, sizeof(in));
+    rknn_query(p->ctx, RKNN_QUERY_SDK_VERSION, &version, sizeof(version));
+    int ok = io.n_input == 1 && io.n_output == 4 && in.n_dims == 4 && in.fmt == RKNN_TENSOR_NHWC && in.dims[3] == 3;
+    if (!ok || pose_verbose)
+        printf("%s: %u input%s, %u outputs; input \"%s\": %u dimensions, %u x %u x %u x %u, %s\n", who, io.n_input,
+               io.n_input == 1 ? "" : "s", io.n_output, in.name, in.n_dims, in.dims[0], in.dims[1], in.dims[2], in.dims[3],
+               get_format_string(in.fmt));
+    p->h = ok ? (int)in.dims[1] : 0, p->w = ok ? (int)in.dims[2] : 0;
+    p->posenet = 1;
+    p->heat = p->offset = p->forward = p->backward = -1;
+    for (int i = 0; i < 4 && ok; i++) {
+        rknn_tensor_attr o;
+        memset(&o, 0, sizeof(o));
+        o.index = (uint32_t)i;
+        if (rknn_query(p->ctx, RKNN_QUERY_OUTPUT_ATTR, &o, sizeof(o)) != RKNN_SUCC || o.n_dims != 4) {
+            ok = 0;
+            break;
+        }
+        if (pose_verbose)
+            printf("%s: output %d \"%s\": %u x %u x %u x %u, %s\n", who, i, o.name, o.dims[0], o.dims[1], o.dims[2],
+                   o.dims[3], get_format_string(o.fmt));
+        /* Channels last, as the decoder wants them, or first: told by the
+         * dimensions (17, 34 or 32 channels on a grid of at most 64 x 64
+         * that is not one of those), not by o.fmt, which says NCHW for
+         * outputs that come channels last. */
+        p->out_chw[i] = (o.dims[1] == 17 || o.dims[1] == 34 || o.dims[1] == 32) &&
+                        !(o.dims[3] == 17 || o.dims[3] == 34 || o.dims[3] == 32);
+        const int c = (int)(p->out_chw[i] ? o.dims[1] : o.dims[3]);
+        const int gh = (int)(p->out_chw[i] ? o.dims[2] : o.dims[1]), gw = (int)(p->out_chw[i] ? o.dims[3] : o.dims[2]);
+        p->out_c[i] = c;
+        if (c == POSE_POINTS)
+            p->heat = i, p->gh = gh, p->gw = gw;
+        else if (c == 2 * POSE_POINTS)
+            p->offset = i;
+        else if (c == 32 && (strstr(o.name, "bwd") || (p->forward >= 0 && !strstr(o.name, "fwd"))))
+            p->backward = i;
+        else if (c == 32)
+            p->forward = i;
+    }
+    ok = ok && p->heat >= 0 && p->offset >= 0 && p->forward >= 0 && p->backward >= 0 && p->gw > 1 && p->gh > 1 &&
+         p->gw <= 64 && p->gh <= 64;
+    if (ok) {
+        p->stride = (p->w - 1) / (p->gw - 1);
+        p->in = malloc((size_t)p->w * (size_t)p->h * 3 * sizeof(float));
+        for (int i = 0; i < 4; i++)
+            if (p->out_chw[i] && !(p->turned[i] = malloc((size_t)p->gw * (size_t)p->gh * (size_t)p->out_c[i] * sizeof(float))))
+                ok = 0;
+        ok = ok && p->in;
+    }
+    if (!ok) {
+        printf("%s: %s is not a PoseNet this program knows (one picture in; four outputs: 17 heat maps,\n"
+               "          offsets, two of displacements)\n", who, path);
+        pose_close(p);
+        return -1;
+    }
+    printf("%s: %s (PoseNet on the NPU, %d core%s), %d x %d; RKNN runtime %s, driver %s; read in %lu ms\n", who, path,
+           cores >= 3 ? 3 : cores == 2 ? 2 : 1, cores >= 2 ? "s" : "", p->w, p->h, version.api_version, version.drv_version,
+           (unsigned long)((now_us() - t) / 1000));
+    return 0;
+}
+
+static void pose_close(struct pose *p)
+{
+    if (p->ctx)
+        rknn_destroy(p->ctx);
+    for (int i = 0; i < 4; i++)
+        free(p->turned[i]);
+    free(p->in);
+    free(p->file);
+    memset(p, 0, sizeof(*p));
+}
+
+/* One inference: POSE_IN() in, POSE_OUT() out. 0, or -1 after saying what
+ * went wrong. */
+static int pose_run(struct pose *p, const char *who)
+{
+    rknn_input in;
+    int r;
+    if (p->outs[0].buf)                         /* the outputs of the picture before */
+        rknn_outputs_release(p->ctx, 4, p->outs);
+    memset(&in, 0, sizeof(in));
+    in.index = 0;
+    in.type = RKNN_TENSOR_FLOAT32;              /* the runtime turns it into what the NPU computes with */
+    in.fmt = RKNN_TENSOR_NHWC;
+    in.buf = p->in;
+    in.size = (uint32_t)((size_t)p->w * (size_t)p->h * 3 * sizeof(float));
+    memset(p->outs, 0, sizeof(p->outs));
+    for (uint32_t i = 0; i < 4; i++) {
+        p->outs[i].index = i;
+        p->outs[i].want_float = 1;
+    }
+    if ((r = rknn_inputs_set(p->ctx, 1, &in)) != RKNN_SUCC || (r = rknn_run(p->ctx, 0)) != RKNN_SUCC ||
+        (r = rknn_outputs_get(p->ctx, 4, p->outs, 0)) != RKNN_SUCC) {
+        printf("%s: the model did not run: RKNN error %d\n", who, r);
+        memset(p->outs, 0, sizeof(p->outs));
+        return -1;
+    }
+    rknn_perf_run perf = { 0 };
+    if (rknn_query(p->ctx, RKNN_QUERY_PERF_RUN, &perf, sizeof(perf)) == RKNN_SUCC)
+        p->npu_us = (unsigned long)perf.run_duration;
+    for (int i = 0; i < 4; i++) {
+        const float *v = p->outs[i].buf;
+        p->out[i] = v;
+        if (!p->out_chw[i])
+            continue;
+        const int cells = p->gw * p->gh, c = p->out_c[i];
+        for (int k = 0; k < c; k++)
+            for (int at = 0; at < cells; at++)
+                p->turned[i][at * c + k] = v[k * cells + at];
+        p->out[i] = p->turned[i];
+    }
+    return 0;
+}
+/* ---- RKNN ---- */
+#else
 /* Open the model. Returns 0, or -1 after saying why not. */
 static int pose_open(struct pose *p, const char *who, const char *path, int threads)
 {
@@ -148,6 +328,18 @@ static void pose_close(struct pose *p)
     free(p->file);
 }
 
+/* One inference: POSE_IN() in, POSE_OUT() out. 0, or -1 after saying what
+ * went wrong. */
+static int pose_run(struct pose *p, const char *who)
+{
+    if (nn_invoke(p->m)) {
+        printf("%s: %s\n", who, nn_error(p->m));
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 /* ---- PoseNet's decoder ---- */
 
 static const uint8_t pose_chain[16][2] = {      /* the bones, as the displacement outputs number them */
@@ -182,8 +374,8 @@ static void pose_follow(const struct pose *p, const float *heat, const float *of
 static int pose_decode(const struct pose *p, struct pose_point found[POSE_PEOPLE][POSE_POINTS], float *scores, int max,
                        float least)
 {
-    const float *heat = nn_output_data(p->m, p->heat), *offset = nn_output_data(p->m, p->offset);
-    const float *forward = nn_output_data(p->m, p->forward), *backward = nn_output_data(p->m, p->backward);
+    const float *heat = POSE_OUT(p, p->heat), *offset = POSE_OUT(p, p->offset);
+    const float *forward = POSE_OUT(p, p->forward), *backward = POSE_OUT(p, p->backward);
     static struct { float score; short y, x, k; } start[64 * 64];
     int nstart = 0, people = 0;
     /* where to start: places where a point is likelier than at the places around */
@@ -255,12 +447,10 @@ static int pose_decode(const struct pose *p, struct pose_point found[POSE_PEOPLE
 static int pose_find(struct pose *p, const char *who, struct person *out, int max, int threshold)
 {
     int used, people = 0;
-    const int top = pose_picture(nn_input_data(p->m, 0), p->w, p->h, p->posenet ? -1 : 0, 1, &used);
+    const int top = pose_picture(POSE_IN(p), p->w, p->h, p->posenet ? -1 : 0, 1, &used);
     const uint64_t t = now_us();
-    if (nn_invoke(p->m)) {
-        printf("%s: %s\n", who, nn_error(p->m));
+    if (pose_run(p, who))
         return -1;
-    }
     p->model_us = (unsigned long)(now_us() - t);
     max = max > POSE_PEOPLE ? POSE_PEOPLE : max;
     if (p->posenet) {
@@ -277,7 +467,7 @@ static int pose_find(struct pose *p, const char *who, struct person *out, int ma
             }
         }
     } else {
-        const float *found = nn_output_data(p->m, 0);
+        const float *found = POSE_OUT(p, 0);
         const float fy = (float)p->h / (float)used, oy = (float)top / (float)used;
         for (int i = 0; i < p->candidates && people < max; i++) {
             const float *c = found + (size_t)i * (size_t)p->width;

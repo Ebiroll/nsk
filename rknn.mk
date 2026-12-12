@@ -45,7 +45,7 @@ $(O)/user/rknn_load: user/rknn_load.c $(SOLIB_OBJS) $(USER_LIB_FP) $(O)/user/lib
 # tools/get-rknn.sh puts it in build/rknn/include. Without it they are not
 # built. user/solib/rknn_nsk.c makes the API's names functions of the program.
 RKNN_DIR       ?= build/rknn
-RKNN_PROGS     := rknn_demo
+RKNN_PROGS     := rknn_demo santa_rknn
 RKNN_CXX_PROGS := rknn_demo_cxx
 ifneq ($(wildcard $(RKNN_DIR)/include/rknn_api.h),)
 RKNN_BINS      := $(patsubst %,$(O)/user/%,$(RKNN_PROGS))
@@ -56,6 +56,7 @@ $(RKNN_BINS): $(O)/user/%: user/%.c $(SOLIB_OBJS) $(USER_LIB_FP) $(O)/user/libm.
 	@$(CC) $(FP_CFLAGS) -Iuser -I$(RKNN_DIR)/include -c $< -o $@.o
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld $(SOLIB_LDFLAGS) -o $@ $@.o $(SOLIB_OBJS) \
 	    $(USER_LIB_FP) $(O)/user/libm.a
+$(O)/user/santa_rknn: user/skeleton.c user/pose.h user/campic.h
 ifeq ($(WITH_CXX),1)
 USER_BINS      += $(RKNN_CXX_BINS)
 $(RKNN_CXX_BINS): $(O)/user/%: user/%.cpp $(SOLIB_OBJS) $(CXX_LIBS) $(USER_LIB_FP) user/user.ld $(CXX_HDRS) user/solib/rknn_nsk.h

@@ -1,8 +1,8 @@
 # NSK: a QNX-style microkernel proof of concept for aarch64
 
-A small, from-scratch microkernel that follows QNX Neutrino's design: priority-based preemptive scheduling, synchronous message passing, pulses, and interrupts delivered as events. It targets QEMU `virt`, Raspberry Pi 4 and Raspberry Pi 5. It contains no QNX code. The kernel-call API in `include/neutrino.h` uses QNX's names and argument order, so the test programs read like QNX code.
+A small, from-scratch microkernel that follows QNX Neutrino's design: priority-based preemptive scheduling, synchronous message passing, pulses, and interrupts delivered as events. It targets QEMU `virt`, Raspberry Pi 4 and 5, the Radxa ROCK 5B and the BeagleY-AI. It contains no QNX code. The kernel-call API in `include/neutrino.h` uses QNX's names and argument order, so the test programs read like QNX code.
 
-The SMP kernel runs on up to four CPUs. QEMU `virt`, `raspi4b` and `raspi5b` pass 46 boot tests with four CPUs. On a physical Raspberry Pi 4 the SMP build (0.14, 0.15) also passes all 46 tests with four CPUs and supports Ethernet, SSH and telnet, SD updates and trial boots (`tryboot`). The Raspberry Pi 5 has been run only under QEMU.
+The SMP kernel runs on up to four CPUs. QEMU `virt` and `virt3` pass 48 boot tests with four CPUs, and so does a physical ROCK 5B; the Pi machines of the QEMU fork (`raspi4b`, `raspi5b`) and a physical Raspberry Pi 4 (SMP builds 0.14, 0.15) passed the 46 there were before the math and C++ tests, and have not been run again since. The Pi 4 supports Ethernet, SSH and telnet, SD updates and trial boots (`tryboot`). The Raspberry Pi 5 runs on the board too (Ethernet, Wi-Fi, USB, I2C and SPI: see the commands below).
 
 ## What it is now, in one picture
 
@@ -30,7 +30,7 @@ On the Pi 4 machine there is also a remote shell: `./run.sh rpi4`, then `nc loca
 
 Stock QEMU 8.x runs `virt` with `./run.sh virt` (four CPUs by default). Set `SMP=1`, `2`, `3` or `4` to choose the CPU count on `virt`. The fork also runs the Pi machines. The boot banner reports the online mask. A four-core boot prints `4 CPUs online, runmask 0xf`.
 
-The self tests measure time (sleep, preemption, priority inheritance, and deadlines for the test processes). QEMU normally runs on the host's clock, so on a host with fewer free cores than the guest has CPUs, the vCPUs get descheduled and these tests fail at random. `ICOUNT=1` gives a deterministic 1 GHz virtual clock (`-icount shift=0,sleep=off`: one instruction per nanosecond, idle time skipped). With it, all 46 tests pass on a 2-core host:
+The self tests measure time (sleep, preemption, priority inheritance, and deadlines for the test processes). QEMU normally runs on the host's clock, so on a host with fewer free cores than the guest has CPUs, the vCPUs get descheduled and these tests fail at random. `ICOUNT=1` gives a deterministic 1 GHz virtual clock (`-icount shift=0,sleep=off`: one instruction per nanosecond, idle time skipped). With it, all tests pass on a 2-core host:
 
 ```sh
 ICOUNT=1 SMP=4 ./run.sh virt
@@ -39,7 +39,7 @@ ICOUNT=1 QEMU=~/qemu-stm32/build/qemu-system-aarch64 ./run.sh rpi4
 
 `-icount` runs every vCPU on one host thread, so the guest is slower in wall-clock time.
 
-`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 46 of 46 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md). Its NPU runs the convolutions of TensorFlow Lite models (`net_run --use_npu`, MobileNet V1 in 5.5 ms on its three cores; the driver is the server `devrocket`, `/dev/rocket`), and `rkboard` serves `/dev/board` (`clock`, `reboot`). `detect` finds people and things in the pictures of a USB camera (SSD MobileNet V1, 3.6 pictures a second with the NPU) and shows the picture in a terminal that has the kitty graphics protocol. `skeleton` does the same with a pose model (PoseNet, TensorFlow's open one, float, on four cores: 0.6 s a picture) and draws each person's skeleton; `santa` puts a red hat on every head instead. On every board `cat /proc/cpuinfo` lists the running cores in Linux's arm64 form (features decoded from each core's ID registers): see [docs/NN.md](docs/NN.md).
+`./run.sh virt3` runs `virt` with a GICv3 instead of a GICv2, entered at EL2 as U-Boot boards are (`EL2=0`: at EL1). It tests the interrupt code the Radxa ROCK 5B (RK3588) needs. `make BOARD=rock5b` builds for that board, which boots on hardware (4 CPUs, 48 of 48 tests, serial console; its SD slot is read as `/sd`, and its Realtek RTL8125 Ethernet is polled; U-Boot must have run `pci enum` first): see [docs/BSP-ROCK5B.md](docs/BSP-ROCK5B.md). Its NPU runs the convolutions of TensorFlow Lite models (`net_run --use_npu`, MobileNet V1 in 5.5 ms on its three cores; the driver is the server `devrocket`, `/dev/rocket`), and `rkboard` serves `/dev/board` (`clock`, `reboot`). `detect` finds people and things in the pictures of a USB camera (SSD MobileNet V1, 3.6 pictures a second with the NPU) and shows the picture in a terminal that has the kitty graphics protocol. `skeleton` does the same with a pose model (PoseNet, TensorFlow's open one, float, on four cores: 0.6 s a picture) and draws each person's skeleton; `santa` puts a red hat on every head instead. Rockchip's own RKNN runtime runs on NSK as well, loaded from files into a program, with a second NPU driver, `devrknpu`: MobileNet V1 in 1.6 ms on three cores, and `santa_rknn` with its pose model in 14 ms where `santa` takes 0.6 s ([docs/RKNN.md](docs/RKNN.md)). On every board `cat /proc/cpuinfo` lists the running cores in Linux's arm64 form (features decoded from each core's ID registers): see [docs/NN.md](docs/NN.md).
 
 `make BOARD=beagley` builds for the BeagleY-AI (TI AM67A): the basic peripherals (console, GICv3, timers, four CPUs) and `devthames`, which starts the two C7x DSP cores and attaches to their Thames firmware; tested in QEMU with a `beagley-ai` machine added to the QEMU fork (`QEMU=... ./run.sh beagley`), not yet on the board: see [docs/BSP-BEAGLEY.md](docs/BSP-BEAGLEY.md).
 
@@ -455,7 +455,7 @@ The kernel lives in the upper half of the address space and each process gets it
 | `utest` | unit tests at EL0: see Tests below |
 | `devc-ser` | the serial driver (started at boot with I/O privilege) |
 | `sshd` | the remote shell over SSH, port 22: see "SSH" |
-| `fpbench` | measures what floating point and SIMD cost: message round trips with and without FP threads, the first-use trap, scalar and NEON arithmetic. The one program built to use FP. Its source is written to build for QNX Neutrino too (`qcc -o fpbench user/fpbench.c`), for a comparison on the same board; that build has not been tried |
+| `fpbench` | measures what floating point and SIMD cost: message round trips with and without FP threads, the first-use trap, scalar and NEON arithmetic. It was the first program built to use FP (now also `mathtest`, `net_run` and the other programs of `user/nn`, the C++ programs and those with the RKNN runtime). Its source is written to build for QNX Neutrino too (`qcc -o fpbench user/fpbench.c`), for a comparison on the same board; that build has not been tried |
 | `relay` | joins two TCP ends (the shell's `relay`); with `/sd/tunnel.conf`, the board's end of the reverse tunnel for SSH |
 | `pdebug` | a gdb server for one process, over TCP (started by the shell's `debug`) |
 | `dumper` | writes `/sd/core/<name>.core` when a process faults, and logs to `/sd/log` (Pi 4) |
@@ -466,6 +466,7 @@ The kernel lives in the upper half of the address space and each process gets it
 | `cxxtest` | C++17 with libc++: constructors, `new`, `thread_local`, containers, `std::thread`. Only in the image when libc++ has been fetched |
 | `rknn_load [--lib <dir>] [--model <file.rknn>] [--input <file>] [--run]` | loads Rockchip's closed RKNN runtime (`librknnrt.so`, a Linux library for the RK3588's NPU) from files into itself and calls it; with `devrknpu` running it runs the model on the NPU (`runio rknn_load ...`). The runtime is not part of NSK. See [docs/RKNN.md](docs/RKNN.md) |
 | `runio rknn_demo [<model.rknn> [<picture>]]`, `rknn_demo_cxx` | examples of inference with the RKNN API in a C and a C++ program of one's own (built when `tools/get-rknn.sh` has fetched Rockchip's header); see "In a program of your own" in [docs/RKNN.md](docs/RKNN.md) |
+| `runio santa_rknn [--cores <n>] [--frames <n>] [--show <n>] [--text]` | `santa` with its pose model on the NPU through the RKNN runtime (`/sd/rknn/posenet.rknn`): 14 ms for the model where `santa` takes 609 ms; draws at most `--show` pictures a second (default 4); needs `devrknpu`. See [docs/RKNN.md](docs/RKNN.md) |
 | `runio devrknpu` | the NPU's driver for the RKNN runtime (ROCK 5B), serves `/dev/rknpu`; takes the place of `devrocket` (`slay devrocket` first, `runio devrocket` to go back) |
 | `kitty` | draws a 320x240 test pattern in the terminal with the kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole). Instant under QEMU; about half a minute at 115200 baud |
 
@@ -581,7 +582,6 @@ What is missing is mostly what does not exist underneath, not library work: proc
 - An ended thread keeps its kernel slot until it is joined or the process exits, unless it was created detached. There are 96 thread slots in total.
 - No ASIDs and a TLB flush per address-space switch make messages between processes slow under QEMU (tens of microseconds).
 - Connection ids are global, not per process. Any process can therefore send on any connection. (`MsgReply` is only accepted from the process that owns the channel.)
-- No ASIDs: the TLB is flushed on every address-space switch.
 
 ### Debugging note
 
@@ -623,7 +623,7 @@ NSK reads an image filesystem in the QNX IFS on-disk layout: an `imagefs` header
 ## Layout
 
 ```
-boards/{virt,rpi4,rpi5}.h  UART/GIC addresses, IRQ numbers, load offsets (the only board-specific code)
+boards/{virt,virt3,rpi4,rpi5,rock5b,beagley}.h  UART/GIC addresses, IRQ numbers, load offsets (the only board-specific code)
 src/boot.S                 arm64 Image header; EL3/EL2 -> EL1; primary and secondary entry, stacks and MMU
 src/vectors.S              exception entry: save frame into the thread, switch to the kernel stack
 src/mmu.c                  kernel and per-process page tables, guard pages, page pool
@@ -638,7 +638,8 @@ src/kmalloc.c              kernel heap (4 MiB after the image): stacks, FP conte
 src/ifs.c, src/ifs_blob.S  read-only image filesystem, and the image itself
 tools/mkifs.py             host tool: build and list IFS images
 ifs/                       the files that go into the default image
-src/{uart,gic,timer}.c     PL011, GICv2/GIC-400, ARM generic timer
+src/{uart,gic,timer}.c     PL011, GICv2/GIC-400 and GICv3, ARM generic timer
+src/trace.c                the event trace (docs/TRACE.md); tools/nsktrace.py reads it on the PC
 include/neutrino.h         kernel-call API (ThreadCreate, MsgSend, ...), svc #0 with number in x8
 apps/init.c                system tests, echo server, console server (kernel threads)
 apps/unit.c                unit tests
@@ -664,7 +665,12 @@ tools/tftpd.py             host tool: read-only TFTP server, for U-Boot on the R
 docs/BSP-BEAGLEY.md        BeagleY-AI: what is supported, booting from U-Boot, the QEMU machine
 docs/TRACE.md              the event trace: `trace live`, snapshots around a trigger, files for Perfetto
 docs/NN.md                 TensorFlow Lite models without TensorFlow Lite: user/nn and the net_run command
-docs/RKNN.md               Rockchip's RKNN runtime (librknnrt.so) loaded into an NSK program: user/solib, rknn_load
+docs/RKNN.md               Rockchip's RKNN runtime (librknnrt.so) loaded into an NSK program, and devrknpu, the NPU driver for it
+user/solib/                a loader for Linux shared libraries, the glibc they expect, the RKNN API for programs (rknn.mk)
+user/devrocket.c           ROCK 5B: the NPU's driver for user/nn (/dev/rocket)
+user/devrknpu.c            ROCK 5B: the NPU's driver for the RKNN runtime (/dev/rknpu)
+user/nn/                   reader and operations for .tflite models; user/nn/rocket: their NPU side
+docs/CXX.md                C++17 programs and the math library (cxx.mk; third_party/musl-math)
 docs/UBOOT-ROCK5B.md       ROCK 5B: U-Boot in SPI flash, and a boot order that starts NSK by itself
 tools/ext4test.c           host test of the ext2/3/4 reader: `cc -o ext4test tools/ext4test.c`, then `ext4test image.img dir [auto]` compares an image made by `mke2fs -d dir` with `dir`
 tools/mksd.sh              host tool: an SD card image for QEMU
@@ -685,17 +691,17 @@ sdcard/rpi{4,5}/config.txt for booting on real boards; `make BOARD=... sdcard` c
 | `MsgSend` / `MsgReceive` / `MsgReply`, SEND/RECEIVE/REPLY-blocked states | same, single-part messages (no IOVs yet) |
 | server runs at the client's priority | same (also for pulses) |
 | pulses, `_pulse` layout, rcvid 0 | same |
-| `sync_t`, `SyncMutexLock`, `SyncCondvarWait`, `SyncSemWait`, priority inheritance | same idea and names; no recursive variant |
+| `sync_t`, `SyncMutexLock`, `SyncCondvarWait`, `SyncSemWait`, priority inheritance | same idea and names; recursive mutexes too |
 | `TimerCreate`, `TimerSettime`, `TimerInfo`, `TimerDestroy`, `TimerAlarm`, `TimerTimeout`; the monotonic and time-of-day queues, 50 events a tick | same calls; pulse events only, the alarm ends the process (no signals), 1 ms tick, no tolerance or high-resolution timers |
 | `InterruptAttachEvent` + `InterruptUnmask` | same, pulse events only, from privileged processes too |
-| drivers as processes, `mmap_device_memory`, names under `/dev` | same shape: `devc-ser` at EL0, `/dev/ser1`; exact-match names only |
+| drivers as processes, `mmap_device_memory`, names under `/dev` | same shape: `devc-ser` at EL0, `/dev/ser1` |
 | FP context per thread | per thread, but opt-in or on first use; see above |
 | IFS served by procnto, `/proc/boot` | read-only IFS in the kernel; programs run from `/proc/boot` |
 | startup-* builds the syspage, then procnto | `kmain` does both, no syspage yet |
 | processes at EL0, one address space each | yes, with threads; built-in services are still kernel threads |
-| `open`/`read`/`write` as messages to a resource manager | `_IO_READ` and `_IO_WRITE` to the server behind the name; no `_IO_CONNECT` yet |
+| `open`/`read`/`write` as messages to a resource manager | `_IO_CONNECT`, `_IO_READ`, `_IO_WRITE`, `_IO_DEVCTL` and `_IO_CLOSE` to the server behind the name |
 | process manager reached by messages (`spawn`) | a kernel call, `nsk_run` |
-| procnto path manager, resource managers | **not yet** |
+| procnto path manager, resource managers | a path manager in the kernel (`nsk_path_attach()`, longest prefix); servers answer the `_IO_` messages themselves, there is no resource manager library |
 
 ## Design notes
 
@@ -707,11 +713,9 @@ sdcard/rpi{4,5}/config.txt for booting on real boards; `make BOARD=... sdcard` c
 
 ## Next steps, roughly in order
 
-1. Sockets for programs: a message interface to io-net (`socket`, `connect`, `send`, `recv`).
-2. Real Pi 4 hardware: boot from SD (see "Booting on real hardware"), check the UART and GENET drivers.
-3. Per-process connection tables and channel ownership checks; ASIDs.
-3. A path manager, so that `open("/dev/ser1")` turns into `MsgSend`; then move the console and UART driver out to EL0 (needs device mapping and `InterruptAttachEvent` for processes).
-4. Multi-part messages (`MsgSendv`, IOVs) and `_msg_info`.
-5. Exercise SMP under sustained load on physical Pi boards.
-6. GICv3 and an 8250 UART for the BeagleY-AI; parse the DTB instead of hard-coding addresses.
-7. picolibc or musl on top of these kernel calls.
+1. Per-process connection tables and channel ownership checks; ASIDs.
+2. Multi-part messages (`MsgSendv`, IOVs).
+3. Exercise SMP under sustained load on physical boards.
+4. Parse the device tree for device addresses instead of the tables in `boards/*.h`.
+5. A way for a server to share DMA memory with a client, and DMA memory taken back when a process ends (today a driver's client allocates it itself and needs I/O privilege: `devrocket`, `devrknpu`).
+6. picolibc or musl on top of these kernel calls (the math library already is musl's).

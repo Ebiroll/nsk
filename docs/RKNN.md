@@ -27,7 +27,7 @@ core 0  npu@fdab0000  interrupt 142  50 tasks
 jobs    1 run, 0 failed; 50 tasks, 2937 us in all; 0 stopped by the IOMMUs
 ```
 
-- The NPU has one driver at a time. `devrocket` is started at boot (it serves `net_run --use_npu`, `detect`, `santa`); `devrknpu` refuses to start while `/dev/rocket` is there. Back again: `slay devrknpu`, then `runio devrocket`. No restart of the board is needed either way.
+- The NPU has one driver at a time. `devrocket` is started at boot (it serves `net_run --use_npu`, `detect`, `santa`); `devrknpu` refuses to start while `/dev/rocket` is there, or a `devrknpu` already. Back again: `slay devrknpu`, then `runio devrocket`. No restart of the board is needed either way.
 - `rknn_load` needs `runio`: the memory objects are DMA memory that the program takes itself.
 - `--input <file>` is the input tensor's bytes as they are; for this model 224x224 RGB, 150528 bytes. From a picture on a PC: `python3 -c "from PIL import Image; open('dog.rgb','wb').write(Image.open('dog_224x224.jpg').convert('RGB').tobytes())"` (the pictures are in `rknpu2/examples/rknn_mobilenet_demo/model` of rknn-toolkit2). Without it `--run` uses a grey picture. `--loops <n>` runs n times.
 - With the server the device log is quiet unless a request fails; `-v` shows every request.
@@ -335,6 +335,31 @@ class 458: 0.007812
 the run took 3075 us
 ```
 
+### santa_rknn: the camera, the model on the NPU, the hat
+
+`santa_rknn` is `santa` (docs/NN.md) with its pose model computed by the runtime on the NPU: the same camera pictures, the same PoseNet (converted to `posenet.rknn` as shown above), the same decoder for several people, the same hat. It is the example of the API in a program that does something, and the two programs side by side show what the NPU is worth:
+
+```
+nsk# runio santa --file /sd/hopper.yuy2 --text
+santa: /sd/posenet.tflite (PoseNet), 257 x 257, 31 operations; read in 167 ms; 4 threads
+picture 1: 1 person, 1 hat; model 609.6 ms   God Jul!
+  person  34 %   left  38 %, top  31 %,  39 % wide,  44 % high; 6 of 17 points; hat at eyes 51 %, 31 %
+nsk# runio santa_rknn --file /sd/hopper.yuy2 --text
+santa_rknn: /sd/rknn/posenet.rknn (PoseNet on the NPU, 3 cores), 257 x 257; RKNN runtime 2.5.0 (74ea630ce8@2026-09-30T09:41:17), driver 0.9.8; read in 47 ms
+picture 1: 1 person, 1 hat; model 15.1 ms   God Jul!
+  person  34 %   left  38 %, top  31 %,  39 % wide,  44 % high; 6 of 17 points; hat at eyes 51 %, 31 %
+```
+
+| | `santa` (CPU, four threads) | `santa_rknn` (NPU, three cores) | `santa_rknn --cores 1` |
+|---|---|---|---|
+| the model, one picture | 609 ms | 14.0 ms, of which the run on the NPU 3.1 ms | 19.2 ms, of which 7.2 ms |
+| the same picture from a file: person, box, eyes | 34 %, hat at 51 %, 31 % | the same line, digit for digit | the same |
+| live from the camera, text only | 641 ms a picture; every ninth or tenth of the camera's pictures | 66 ms a picture: every picture the camera gives, 15 a second | |
+
+The 11 ms of the model's time that is not the NPU's is the runtime on the CPU: turning the picture's 198147 float32 values into the NPU's 16-bit floats, and the four outputs back.
+
+Without `--text` the picture is drawn in the terminal as `santa` draws it. All of the difference between the two programs is in [user/pose.h](../user/pose.h) between the two `---- RKNN ----` lines: `pose_open()` (`rknn_init()`, `rknn_set_core_mask()`, the queries for the input's and outputs' shapes), `pose_run()` (`rknn_inputs_set()` with `RKNN_TENSOR_FLOAT32`, `rknn_run()`, `rknn_outputs_get()` with `want_float`) and `pose_close()`. One thing found on the way: for this model `RKNN_QUERY_OUTPUT_ATTR` says `NCHW` in `fmt` while the dimensions (1 x 9 x 9 x 17) and the data are channels last; the program goes by the dimensions.
+
 For a `.tflite` model without Rockchip's runtime, NSK's own library is `user/nn`: see "Using it from a program" in [NN.md](NN.md).
 
 ## The device server: devrknpu
@@ -398,6 +423,7 @@ user/solib/ehtest.cpp          test library (RKNN_TEST=1)
 user/solib/rknn_nsk.c, rknn_nsk.h  the RKNN API's names as functions of a program
 user/rknn_load.c               the program
 user/rknn_demo.c, rknn_demo_cxx.cpp  examples: inference in a C and in a C++ program
+user/santa_rknn.c              santa with its model on the NPU (user/skeleton.c and user/pose.h with POSE_RKNN)
 rknn.mk                        build rules; RKNN_TEST=1
 tools/get-rknn.sh              fetches the three libraries into build/rknn
 ```

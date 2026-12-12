@@ -36,6 +36,7 @@
     --text        no picture, only the lines of text
     --threads     compute in this many threads (default 4, one for each core)
     --cols        width of the picture in the terminal, in characters (default 64)
+    --show        draw at most this many pictures a second (default 4; 0: all)
     --camera, --port   where the camera driver serves pictures (default 127.0.0.1, 5151)
     --file        one picture from a file instead: 640 x 480 raw, 8 bit grey or YUY2
 Start the camera driver first: runio /proc/boot/devusb 0xfc880000 6  (see "use devusb").
@@ -144,8 +145,16 @@ static int draw_hat(const struct person *p, float least)
 
 static int skeleton(int argc, char **argv)
 {
+#ifdef POSE_RKNN
+    const char *model_path = "/sd/rknn/posenet.rknn", *camera = "127.0.0.1", *file = 0;
+    int frames = 0, threshold = 25, sure = 40, text = 0, cols = 64, port = 5151, threads = 3, hats = HATS, lines_on = !HATS;
+#else
     const char *model_path = "/sd/posenet.tflite", *camera = "127.0.0.1", *file = 0;
     int frames = 0, threshold = 25, sure = 40, text = 0, cols = 64, port = 5151, threads = 4, hats = HATS, lines_on = !HATS;
+#endif
+    unsigned long model_sum = 0, npu_sum = 0;
+    int show_rate = 4, shown = 0;               /* pictures a second to the terminal */
+    uint64_t last_shown = 0;
     for (int i = 1; i < argc; i++) {
         const char *value = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(argv[i], "--model") && value) model_path = value, i++;
@@ -160,6 +169,11 @@ static int skeleton(int argc, char **argv)
         else if (!strcmp(argv[i], "--hats")) hats = 1;
         else if (!strcmp(argv[i], "--skeleton")) lines_on = 1;
         else if (!strcmp(argv[i], "--threads") && value) threads = atoi(value), i++;
+#ifdef POSE_RKNN
+        else if (!strcmp(argv[i], "--verbose")) pose_verbose = 1;
+#endif
+        else if (!strcmp(argv[i], "--show") && value) show_rate = atoi(value), i++;
+        else if (!strcmp(argv[i], "--cores") && value) threads = atoi(value), i++;      /* santa_rknn: NPU cores */
         else {
             printf("usage: " PROGRAM " [--model <file.tflite>] [--frames <n>] [--threshold <percent>] [--points <percent>] [--hats]\n"
                    "                [--skeleton] [--text] [--threads <n>] [--cols <n>] [--camera <address>] [--port <n>] [--file <picture>]\n");
@@ -193,6 +207,13 @@ static int skeleton(int argc, char **argv)
         const int people = pose_find(&pose, PROGRAM, found, POSE_PEOPLE, threshold);
         if (people < 0)
             break;
+        model_sum += pose.model_us, npu_sum += pose.npu_us;
+        /* A picture is 300 KiB of text for the terminal: with a fast model
+         * not every one is drawn, or the terminal falls behind and shows
+         * nothing. People are looked for in all of them. */
+        if (!text && shown && show_rate > 0 && now_us() - last_shown < 1000000u / (unsigned)show_rate)
+            continue;
+        last_shown = now_us();
 
         static char lines[LINES][160];
         memset(lines, 0, sizeof(lines));
@@ -235,20 +256,27 @@ static int skeleton(int argc, char **argv)
             }
         }
         if (hats)
-            snprintf(lines[0], sizeof(lines[0]), "picture %u: %d %s, %d hat%s; model %lu ms%s", number, people,
+            snprintf(lines[0], sizeof(lines[0]), "picture %u: %d %s, %d hat%s; model %lu.%lu ms%s", number, people,
                      people == 1 ? "person" : "people", hatted, hatted == 1 ? "" : "s", pose.model_us / 1000,
-                     hatted ? "   \033[31mGod Jul!\033[0m" : "");
+                     pose.model_us % 1000 / 100, hatted ? "   \033[31mGod Jul!\033[0m" : "");
         else
             snprintf(lines[0], sizeof(lines[0]), "picture %u: %d %s; model %lu ms", number, people,
                      people == 1 ? "person" : "people", pose.model_us / 1000);
-        show(lines, 1 + (people < LINES - 1 ? people : LINES - 1), text, !done, cols, rows);
+        show(lines, 1 + (people < LINES - 1 ? people : LINES - 1), text, !shown, cols, rows);
+        shown++;
     }
     if (sock >= 0)
         close(sock);
     const uint64_t took = now_us() - started;
-    if (done)
-        printf(PROGRAM ": %d picture%s in %lu ms, %lu ms each\n", done, done == 1 ? "" : "s",
-               (unsigned long)(took / 1000), (unsigned long)(took / 1000 / (unsigned)done));
+    if (done) {
+        printf(PROGRAM ": %d picture%s in %lu ms, %lu ms each; of that the model %lu us each", done, done == 1 ? "" : "s",
+               (unsigned long)(took / 1000), (unsigned long)(took / 1000 / (unsigned)done), model_sum / (unsigned)done);
+        if (!text && shown != done)
+            printf("; %d shown", shown);
+        if (npu_sum)
+            printf(" (the run on the NPU, by the runtime's own count: %lu us)", npu_sum / (unsigned)done);
+        printf("\n");
+    }
     pose_close(&pose);
     return 0;
 }
@@ -262,6 +290,16 @@ int main(int argc, char **argv)
 #include <nsk.h>
 #include "neutrino.h"
 
+#ifdef POSE_RKNN
+static int main_argc;
+static char **main_argv;
+static int skeleton_call(void *arg)
+{
+    (void)arg;
+    return skeleton(main_argc, main_argv);
+}
+#endif
+
 int main(void)
 {
     static char line[256];
@@ -273,6 +311,17 @@ int main(void)
         argv[argc++] = word;
     if (!argc)
         argv[argc++] = PROGRAM;
+#ifdef POSE_RKNN
+    /* Load Rockchip's runtime, then go on in a thread with a stack deep
+     * enough for it. */
+    if (rknn_nsk_load(0) != 0) {
+        printf(PROGRAM ": %s\n", rknn_nsk_error());
+        return 1;
+    }
+    main_argc = argc, main_argv = argv;
+    return rknn_nsk_call(skeleton_call, 0);
+#else
     return skeleton(argc, argv);
+#endif
 }
 #endif

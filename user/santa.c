@@ -15,6 +15,7 @@
     --text        no picture, only the lines of text
     --threads     compute in this many threads (default 4, one for each core)
     --cols        width of the picture in the terminal, in characters (default 64)
+    --show        draw at most this many pictures a second (default 4; 0: all of them)
     --camera, --port   where the camera driver serves pictures (default 127.0.0.1, 5151)
     --file        one picture from a file instead: 640 x 480 raw, 8 bit grey or YUY2
 Start the camera driver first: runio /proc/boot/devusb 0xfc880000 6  (see "use devusb").

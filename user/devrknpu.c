@@ -580,9 +580,15 @@ int main(void)
     options.poll = (mode & 1) != 0;
     options.no_iommu = (mode & 2) != 0;
 
-    /* devrocket has the NPU: starting here would reset the cores under it */
-    int other = open("/dev/rocket", O_RDONLY);
+    /* Somebody has the NPU already: starting here would reset the cores
+     * and turn the IOMMUs to another page table under it. */
+    int other = open("/dev/rknpu", O_RDONLY);
     if (other >= 0) {
+        close(other);
+        printf("rknpu: devrknpu is running already\n");
+        return 2;
+    }
+    if ((other = open("/dev/rocket", O_RDONLY)) >= 0) {
         close(other);
         printf("rknpu: devrocket is running and has the NPU: \"slay devrocket\" first\n");
         return 2;

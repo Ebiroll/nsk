@@ -51,8 +51,6 @@ static int have_server(void)
             if (devctl(server, DCMD_ROCKET_INFO, &server_info, sizeof(server_info), 0) != 0) {
                 close(server);
                 server = -1;
-            } else {
-                atexit(server_cleanup);
             }
         }
     }
@@ -422,9 +420,19 @@ static void mem_release(int i)
     mems[i].addr = 0;
 }
 
-/* DMA memory that is not given back stays lost when a program ends. */
+/* DMA memory that is not given back stays lost when a program ends: what
+ * the runtime has not destroyed by then is released here. Registered before
+ * main(), so that it runs after everything else at exit(): the runtime's
+ * own destructors destroy what a program left open, and must find it. */
+__attribute__((constructor)) static void server_cleanup_register(void)
+{
+    atexit(server_cleanup);
+}
+
 static void server_cleanup(void)
 {
+    if (server < 0)
+        return;
     for (int i = 0; i < MAX_MEMS; i++)
         if (mems[i].addr && mems[i].dma)
             mem_release(i);
