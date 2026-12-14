@@ -103,7 +103,8 @@ Each CPU has a ring of 65536 records of 32 bytes (`TRACE_ENTRIES` in [src/trace.
 | `TRACE_MUTEX_LOCK` | `mutex` | a thread has to wait for a mutex | the mutex, its owner, the owner's priority |
 | `TRACE_PRIORITY_CHANGE` | `prio` | a thread's priority changes (also by inheritance) | old, new |
 | `TRACE_KERNEL_LOCK`, `TRACE_KERNEL_UNLOCK` | `klock`, `kunlock` | a CPU enters and leaves the kernel | timer counts it waited for the lock; why (0 interrupt, 1 + n kernel call n, 0xffff fault) |
-| `TRACE_USER` | `user` | a program calls `nsk_trace_user(a, b)` | a, b |
+| `TRACE_USER` | `user` | a program calls `trace_logi(code, d1, d2)` | the code (0-1023), d1, d2 |
+| `TRACE_USER_STRING` | `userstr` | a program calls `trace_logs()` or `trace_logf()` | the code, and 8 bytes of the text a record (up to 96 bytes) |
 
 Records are written under the kernel lock, so the rings need no lock of their own. On the ROCK 5B the tracing costs nothing that can be measured: `skeleton` takes 525 ms a picture with it and 526 ms without.
 
@@ -200,11 +201,28 @@ builds into `build/rock5b-notrace`. The `TRACE()` hooks in [src/kernel.c](../src
 
 ## For programs
 
-```c
-#include "nsktrace.h"
+Marks of your own, at the places you choose, use QNX's calls from `<sys/trace.h>`, so the same code builds on QNX:
 
-nsk_trace_user(a, b);      /* a mark of your own in the trace */
+```c
+#include <sys/trace.h>
+
+trace_logi(2, frame, budget_us);          /* an event code (0-1023) and two values */
+trace_logs(1, "decoder start");           /* a code and a text */
+trace_logf(3, "queue %d full", q);        /* a code and a formatted text */
 ```
+
+`trace_nlogf()`, `trace_vnlogf()`, `trace_logb()` and `TraceEvent()` with `_NTO_TRACE_INSERTSUSEREVENT` or `_NTO_TRACE_INSERTUSRSTREVENT` are there as well. Each call is one kernel call; when tracing is off it records nothing and returns at once. On the Pi 4 two calls in a row are 2 µs apart. A text is kept up to 96 bytes, 8 bytes to a record; `trace list` and `tools/nsktrace.py` join the parts again, and Perfetto shows each event as a mark on the thread's track with its code, values or text.
+
+`trace trigger user <code>` stops the trace at an event with that code, of either kind, which catches a rare moment that the program itself recognises:
+
+```
+nsk# trace start
+nsk# trace trigger user 3 --after 1000
+nsk# trace run tracemark          (or anything that calls trace_logi(3, ...))
+nsk# trace list
+```
+
+[user/hello_tracemark.c](../user/hello_tracemark.c) times reads from a USB disk (or the SD card) and a 1 ms sleep, and [user/tracemark.c](../user/tracemark.c) is a smaller example: `trace run tracemark` and `trace list` show the rounds it times. Differences from QNX: the event class is always `_NTO_TRACE_USER`, and `TraceEvent()` has only the two user insert modes. `nsk_trace_user(code, a, b)` in `nsktrace.h` is the same as `trace_logi()`.
 
 The other operations (`NSK_TRACE_STATUS`, `START`, `STOP`, `READ`, `TRIGGER`) are what [user/trace.c](../user/trace.c) uses; a file from `trace dump` starts with the text `NSKTRACE` and a `struct nsk_trace_status`, then the records of each CPU.
 

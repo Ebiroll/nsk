@@ -68,7 +68,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect skeleton santa trace memfill
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag gpio devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect skeleton santa trace tracemark hello_tracemark diskbench memfill
 # rkboard is the ROCK 5B's board server: /dev/board, the shell's "clock"
 ifeq ($(BOARD),rock5b)
 USER_PROGS  += rkboard
@@ -94,14 +94,20 @@ USER_BINS   += $(O)/user/io-net
 FATFS       := third_party/fatfs
 # the card controller: the Pi's SDHCI (sdhci.c), or the RK3588's DesignWare one (dwmmc.c)
 ifeq ($(BOARD),rock5b)
-FS_BOARD_SRCS := $(filter-out user/fs/sdhci.c,$(wildcard user/fs/*.c))
+FS_BOARD_SRCS := $(filter-out user/fs/sdhci.c user/fs/umass.c,$(wildcard user/fs/*.c))
 else
-FS_BOARD_SRCS := $(filter-out user/fs/dwmmc.c,$(wildcard user/fs/*.c))
+FS_BOARD_SRCS := $(filter-out user/fs/dwmmc.c user/fs/umass.c,$(wildcard user/fs/*.c))
 endif
 FS_SRCS     := $(FS_BOARD_SRCS) $(FATFS)/ff.c $(FATFS)/ffunicode.c
 FS_OBJS     := $(patsubst %.c,$(O)/fs/%.o,$(FS_SRCS))
 FS_CFLAGS   := $(USER_CFLAGS) -Iuser/fs -I$(FATFS)
 USER_BINS   += $(O)/user/devb-sdmmc
+
+# devb-umass: a USB disk as a file server, /usb = the same file server over umass.c (through io-usb)
+UMASS_SRCS  := $(filter-out user/fs/sdhci.c user/fs/dwmmc.c,$(wildcard user/fs/*.c)) $(FATFS)/ff.c $(FATFS)/ffunicode.c
+UMASS_OBJS  := $(patsubst %.c,$(O)/umass/%.o,$(UMASS_SRCS))
+UMASS_CFLAGS := $(FS_CFLAGS) -DMOUNT='"/usb"' -DFS_NAME='"devb-umass"' -DREAD_MAX=65536 -DWRITE_MAX=65536 -DDISK_SYNC
+USER_BINS   += $(O)/user/devb-umass
 
 # sshd: the remote shell over SSH = our protocol code (user/ssh) + TweetNaCl
 NACL        := third_party/tweetnacl
@@ -258,6 +264,20 @@ $(O)/fs/user/fs/%.o: user/fs/%.c $(wildcard user/fs/*.h) $(USER_DEPS)
 	@echo "  USER $<"
 	@$(CC) $(FS_CFLAGS) -c $< -o $@
 
+$(O)/umass/third_party/%.o: third_party/%.c user/fs/ffconf.h
+	@mkdir -p $(dir $@)
+	@$(CC) $(UMASS_CFLAGS) -w -c $< -o $@
+
+$(O)/umass/user/fs/%.o: user/fs/%.c $(wildcard user/fs/*.h) $(USER_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  USER $< (devb-umass)"
+	@$(CC) $(UMASS_CFLAGS) -c $< -o $@
+
+$(O)/user/devb-umass: $(UMASS_OBJS) $(USER_LIB) user/user.ld
+	@mkdir -p $(O)/user
+	@echo "  USER devb-umass (with FatFs)"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(UMASS_OBJS) $(USER_LIB)
+
 $(O)/user/devb-sdmmc: $(FS_OBJS) $(USER_LIB) user/user.ld
 	@mkdir -p $(O)/user
 	@echo "  USER devb-sdmmc (with FatFs)"
@@ -344,9 +364,12 @@ host-net_run:
 # fpbench measures floating point and SIMD: the one program built to use them
 $(O)/user/fpbench: USER_CFLAGS := $(filter-out -mgeneral-regs-only -ffreestanding,$(USER_CFLAGS)) -ffreestanding
 
-# jtag is the one program built per board: it sees the board header
-$(O)/user/jtag: USER_CFLAGS += -include boards/$(BOARD).h -DBOARD_$(BOARD)
-$(O)/user/jtag: boards/$(BOARD).h
+# jtag and gpio are built per board: they see the board header
+$(O)/user/jtag $(O)/user/gpio: USER_CFLAGS += -include boards/$(BOARD).h -DBOARD_$(BOARD)
+$(O)/user/jtag $(O)/user/gpio: boards/$(BOARD).h user/header40.h user/fbfont.h
+
+# io-usb is devusb.c, the controller code, with a server around it
+$(O)/user/io-usb: user/devusb.c
 
 $(O)/user/%: user/%.c $(USER_LIB) user/user.ld $(USER_DEPS)
 	@echo "  USER $<"

@@ -80,7 +80,7 @@ The pictures need a terminal with the kitty graphics protocol.
 
 static const char *const event_names[TRACE_NEVENTS] = {
     "ready", "running", "blocked", "send", "receive", "reply", "irq", "irqexit", "mutex", "prio",
-    "klock", "kunlock", "pulse", "user",
+    "klock", "kunlock", "pulse", "user", "userstr",
 };
 
 static struct nsk_trace_status st;
@@ -272,9 +272,26 @@ static const char *const state_names[] = {
     "STOPPED",
 };
 
+/* The text of a TRACE_USER_STRING event, joined from its parts: a part
+ * adds its 8 bytes to its thread's text, the last one returns all of it. */
+static struct { uint32_t tid, code; char text[NSK_TRACE_STRING_MAX + 1]; } user_texts[8];
+
+static const char *user_text(const struct trace_record *r)
+{
+    unsigned i = r->tid % 8;
+    if (NSK_TRACE_USER_PART(r->a) == 0 || user_texts[i].tid != r->tid || user_texts[i].code != NSK_TRACE_USER_CODE(r->a))
+        memset(&user_texts[i], 0, sizeof(user_texts[i])), user_texts[i].tid = r->tid, user_texts[i].code = NSK_TRACE_USER_CODE(r->a);
+    const unsigned at = 8 * NSK_TRACE_USER_PART(r->a);
+    if (at + 8 <= NSK_TRACE_STRING_MAX) {
+        memcpy(user_texts[i].text + at, &r->b, 4);
+        memcpy(user_texts[i].text + at + 4, &r->c, 4);
+    }
+    return user_texts[i].text;
+}
+
 static void describe(const struct trace_record *r, uint64_t zero, char *out, size_t size)
 {
-    char what[96];
+    char what[NSK_TRACE_STRING_MAX + 40];
     switch (r->event) {
     case TRACE_THREAD_READY:
         snprintf(what, sizeof(what), "ready (%s)", r->b == 1 ? "handed the CPU" : r->b == 2 ? "preempted" : "queued");
@@ -307,7 +324,8 @@ static void describe(const struct trace_record *r, uint64_t zero, char *out, siz
         break;
     case TRACE_KERNEL_UNLOCK:   snprintf(what, sizeof(what), "kernel left"); break;
     case TRACE_MSG_PULSE:       snprintf(what, sizeof(what), "pulse to channel %u, code %d, value %d", r->a, (int)r->b, (int)r->c); break;
-    case TRACE_USER:            snprintf(what, sizeof(what), "user event %u %u", r->a, r->b); break;
+    case TRACE_USER:            snprintf(what, sizeof(what), "user %u: %u %u", r->a, r->b, r->c); break;
+    case TRACE_USER_STRING:     snprintf(what, sizeof(what), "user %u: \"%s\"", NSK_TRACE_USER_CODE(r->a), user_text(r)); break;
     default:                    snprintf(what, sizeof(what), "event %u: %u %u %u", r->event, r->a, r->b, r->c);
     }
     const int64_t us = r->time >= zero ? (int64_t)us_of(r->time - zero) : -(int64_t)us_of(zero - r->time);
@@ -345,8 +363,12 @@ static void list(long count, uint64_t centre)
         const struct trace_record *r = &recs[best][at[best]++];
         if (!zero)
             zero = r->time;
+        if (r->event == TRACE_USER_STRING && !(r->a & NSK_TRACE_STRING_LAST)) {
+            user_text(r);                       /* a part: printed with the last one */
+            continue;
+        }
         if (k >= skip) {
-            char line[200];
+            char line[256];
             describe(r, zero, line, sizeof(line));
             printf("%s%s\n", line, centre && r->time == centre && r->event + 1 == st.trigger_event ? "   <== trigger" : "");
         }
@@ -538,12 +560,19 @@ static void draw(uint64_t w0, uint64_t w1, uint64_t mark, char lines[LINES][200]
             memcpy(pic + 3 * ((size_t)y * PW + (size_t)x), white, 3);
     }
 
-    size_t n = (size_t)snprintf(lines[0], 200, "%lu ms; busy:", (unsigned long)(us_of(span) / 1000));
+    const uint64_t span_us = us_of(span);
+    size_t n = (size_t)snprintf(lines[0], 200, "%lu.%03lu ms; busy:", (unsigned long)(span_us / 1000),
+                                (unsigned long)(span_us % 1000));
     for (unsigned c = 0; c < cpus; c++)
         n += (size_t)snprintf(lines[0] + n, 200 - n, " cpu%u %lu%%", c, (unsigned long)(busy[c] * 100 / span));
-    snprintf(lines[1], 200, "%lu events, %lu switches, %lu interrupts a second; longest wait for the kernel lock %lu us",
-             (unsigned long)(events * st.freq / span), (unsigned long)(switches * st.freq / span),
-             (unsigned long)(interrupts * st.freq / span), (unsigned long)us_of(worst_wait));
+    snprintf(lines[0] + n, 200 - n, "; marks: above interrupts, below the kernel lock (red held, magenta waited for)");
+    if (span < st.freq)                                         /* under a second: counts, a rate would mislead */
+        snprintf(lines[1], 200, "%lu events, %lu switches, %lu interrupts; longest wait for the kernel lock %lu us",
+                 (unsigned long)events, (unsigned long)switches, (unsigned long)interrupts, (unsigned long)us_of(worst_wait));
+    else
+        snprintf(lines[1], 200, "%lu events, %lu switches, %lu interrupts a second; longest wait for the kernel lock %lu us",
+                 (unsigned long)(events * st.freq / span), (unsigned long)(switches * st.freq / span),
+                 (unsigned long)(interrupts * st.freq / span), (unsigned long)us_of(worst_wait));
     for (int line = 2; line < LINES; line++) {                  /* the threads that ran most */
         int best = -1;
         for (int i = 0; i < nusage; i++)

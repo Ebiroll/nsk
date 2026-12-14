@@ -47,7 +47,7 @@ The shell's "usb" lists the devices; "usb camera" and "usb l515" start drivers.
 union srv_msg {
     uint16_t        type;
     struct _pulse   pulse;
-    struct { struct _io_usb h; uint8_t data[IO_USB_DATA_MAX]; } m;
+    struct { struct _io_usb h; uint8_t data[IO_USB_BULK_OUT_MAX]; } m;
 };
 
 /* The controller code says a lot, being a test program: here only when asked to. */
@@ -117,6 +117,16 @@ static struct stream {
     uint64_t reader_since;
     int failed;
 } streams[NSTREAM];
+
+/* Few interrupts while a stream runs, prompt ones otherwise (see IMOD_STREAM). */
+static void stream_pace(void)
+{
+    int running = 0;
+    for (int i = 0; i < NSTREAM; i++)
+        running |= streams[i].d && streams[i].running;
+    if (irq_id >= 0)
+        wr32(rt, IR0 + IMOD, running ? IMOD_STREAM : IMOD_FAST);
+}
 
 static struct stream *stream_of(struct dev *d, unsigned dci)
 {
@@ -228,6 +238,7 @@ static int stream_start(struct dev *d, uint8_t ep, int owner)
         ring_put(sr, st->sb_phys + (uint64_t)i * CHUNK, st->xfer, TRB_NORMAL << 10 | 1u << 2 | 1u << 5);
     }
     st->running = 1;
+    stream_pace();
     wr32(dbell, d->slot * 4, dci);
     return 0;
 }
@@ -240,25 +251,34 @@ static void stream_stop(struct stream *st)
     if (!st->running)
         return;
     st->running = 0;
+    stream_pace();
     command(0, 0, 15u << 10 | st->dci << 16 | (uint32_t)st->d->slot << 24, 0);   /* Stop Endpoint */
     control(st->d, 0x02, 1, 0, st->ep, 0, 0);
     stream_answer(st);
 }
 
 /* ---- clients ---- */
-static struct { int rcvid; struct _msg_info info; union srv_msg msg; } deferred[8];
-static int ndeferred;
+/* A ring, and only what was received of a message is copied: one may be 64 KiB. */
+#define NDEFERRED 8
+static struct { int rcvid; struct _msg_info info; union srv_msg msg; } deferred[NDEFERRED];
+static int ndeferred, deferred_first;
+
+static size_t msg_bytes(const struct _msg_info *info)
+{
+    return info->msglen > 0 && (size_t)info->msglen < sizeof(union srv_msg) ? (size_t)info->msglen : sizeof(union srv_msg);
+}
 static int gone[16], ngone;
 
 static void server_defer(int rcvid)
 {
-    if (ndeferred == (int)(sizeof(deferred) / sizeof(deferred[0]))) {
+    if (ndeferred == NDEFERRED) {
         MsgError(rcvid, EAGAIN);
         return;
     }
-    deferred[ndeferred].rcvid = rcvid;
-    deferred[ndeferred].info = srv_info;
-    deferred[ndeferred].msg = srv_msg;
+    const int at = (deferred_first + ndeferred) % NDEFERRED;
+    deferred[at].rcvid = rcvid;
+    deferred[at].info = srv_info;
+    memcpy(&deferred[at].msg, &srv_msg, msg_bytes(&srv_info));
     ndeferred++;
 }
 
@@ -354,23 +374,40 @@ static void serve(int rcvid, const struct _msg_info *info, union srv_msg *msg)
         r = add_endpoint(d, m->ep, m->arg, m->arg2 ? m->arg2 : 1, m->value);    /* value: an interrupt endpoint's interval */
         break;
     case USB_OP_BULK: {
-        static uint8_t *buf;
+        /* The transfer's buffer is cached DMA memory (uncached memory is
+         * some ten times slower to copy from), 64 KiB that do not cross a
+         * 64 KiB boundary, as a TRB wants. The kernel takes no DMA memory
+         * as a message's data, hence the copy for the reply. */
+        static uint8_t *buf, copy[IO_USB_BULK_IN_MAX];
         static uint64_t buf_phys;
-        if (!buf)
-            buf = dma(IO_USB_DATA_MAX, 4096, &buf_phys);
+        if (!buf) {
+            uint64_t p;
+            uint8_t *v = nsk_dma_alloc_cached(2 * IO_USB_BULK_IN_MAX, &p);
+            if ((void *)v != MAP_FAILED) {
+                size_t skip = (size_t)(-p & (IO_USB_BULK_IN_MAX - 1));
+                buf = v + skip;
+                buf_phys = p + skip + bus_offset;
+            }
+        }
         int in = m->ep & 0x80;
-        if (!buf || m->len > IO_USB_DATA_MAX || !(d->eps & (1u << dci)) || (st && st->running) ||
+        if (!buf || m->len > (in ? IO_USB_BULK_IN_MAX : IO_USB_BULK_OUT_MAX) || !(d->eps & (1u << dci)) || (st && st->running) ||
             (!in && info->msglen < (int)(sizeof(*m) + m->len))) {
             MsgError(rcvid, EINVAL);
             return;
         }
         if (!in)
             memcpy(buf, msg->m.data, m->len);
+        nsk_dma_sync(buf, m->len);                              /* out: into memory; in: nothing of it in the cache */
         r = bulk(d, m->ep, buf_phys, m->len, m->arg ? (int)m->arg : 1000, 0);
-        if (r < 0)
+        if (r < 0) {
             MsgError(rcvid, (int)-r);
-        else
-            MsgReply(rcvid, r, buf, in ? (size_t)r : 0);
+        } else if (in) {
+            nsk_dma_sync(buf, (size_t)r);                       /* forget what the cache may have read meanwhile */
+            memcpy(copy, buf, (size_t)r);
+            MsgReply(rcvid, r, copy, (size_t)r);
+        } else {
+            MsgReply(rcvid, r, 0, 0);
+        }
         return;
     }
     case USB_OP_STREAM_START:
@@ -429,11 +466,11 @@ int main(void)
     for (;;) {
         while (ndeferred) {                                     /* oldest first */
             static union srv_msg msg;
-            int rcvid = deferred[0].rcvid;
-            struct _msg_info info = deferred[0].info;
-            msg = deferred[0].msg;
+            int rcvid = deferred[deferred_first].rcvid;
+            struct _msg_info info = deferred[deferred_first].info;
+            memcpy(&msg, &deferred[deferred_first].msg, msg_bytes(&info));
+            deferred_first = (deferred_first + 1) % NDEFERRED;
             ndeferred--;
-            memmove(&deferred[0], &deferred[1], (size_t)ndeferred * sizeof(deferred[0]));
             serve(rcvid, &info, &msg);
         }
         while (ngone)

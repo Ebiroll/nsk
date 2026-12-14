@@ -1302,7 +1302,8 @@ static void help(void)
         "  top                 the same, live: CPU and memory bars, busiest threads first",
         "  free                memory: total, used, free",
         "  ip                  network interfaces: link, MAC and IP addresses",
-        "  jtag [on|off]       the CPU debug port (SWD/JTAG): state, pins, how to switch it on",
+        "  jtag [on|off|show]  the CPU debug port (SWD/JTAG): state, pins, how to switch it on; show: a picture",
+        "  gpio [show] [what]  the 40-pin header: each pin's function now; show: a picture (kitty), e.g. gpio show uart",
         "  ls [dir]            list a directory, e.g. ls /proc/boot",
         "  cat <file>          print a file",
         "  run <file> [a0 [a1]]  run a program, e.g. run hello (from /proc/boot) or run /sd/myprog",
@@ -1406,6 +1407,23 @@ static void start_rp1(const char *what)
         buf[n] = 0;
         if ((p = strstr(buf, ", rp1 ")))
             rp1 = strtoul(p + 6, 0, 16);
+    }
+    if (!rp1 && n > 0 && !strcmp(what, "usb")) {    /* a Raspberry Pi 4: one controller, behind PCIe */
+        if (usbd_connect(0) >= 0) {
+            printf("start: usb is running already\n");
+            return;
+        }
+        pid = nsk_run_io("/proc/boot/io-usb", 0x600000000L, 0);
+        for (int i = 0; pid > 0 && i < 100 && usbd_connect(0) < 0; i++)
+            usleep(50000);                      /* the PCIe link and the controller's firmware take a while */
+        if (pid > 0) {
+            usleep(1500000);                    /* and so do the devices, to be found */
+            if (nsk_run_io("/proc/boot/devb-umass", 0, 0) > 0 && !scripted)
+                printf("started usb; a USB disk, if one is in, is /usb\n");
+        } else {
+            printf("start: usb failed (%d)\n", pid);
+        }
+        return;
     }
     if (!rp1) {
         if (!scripted)
@@ -1616,7 +1634,7 @@ static void run_line(char *line)
         if (pid > 0)
             printf("started pid %d\n", pid);
         else
-            printf(pid == -EINVAL ? "usage: start usb | i2c | spi | wittypi | serusb | kbd [se] (Pi 5), start fbdraw, start board | sd | tunnel (Pi 4)\n" :
+            printf(pid == -EINVAL ? "usage: start usb (Pi 4, Pi 5), start i2c | spi | wittypi | serusb | kbd [se] (Pi 5), start fbdraw, start board | sd | tunnel (Pi 4)\n" :
                    "start: failed (%d)\n", pid);
     } else if ((!strcmp(line, "run") || !strcmp(line, "runio")) && *arg) {
         /* run <file> [arg0 [arg1]]; runio gives the program I/O privilege */
@@ -1667,10 +1685,16 @@ static void run_line(char *line)
     } else if (!strcmp(line, "use") && *arg) {
         use(arg);
     } else if (!strcmp(line, "jtag")) {
-        long op = !*arg ? 0 : !strcmp(arg, "on") ? 1 : !strcmp(arg, "off") ? 2 : -1;
+        long op = !*arg ? 0 : !strcmp(arg, "on") ? 1 : !strcmp(arg, "off") ? 2 :
+                  !strcmp(arg, "show") || !strcmp(arg, "-show") ? 3 : -1;
         int pid = op < 0 ? -EINVAL : launch("/proc/boot/jtag", op, 0, NSK_RUN_IO);
         if (pid < 0)
-            printf(op < 0 ? "usage: jtag [on|off]\n" : "jtag: cannot start (%d)\n", pid);
+            printf(op < 0 ? "usage: jtag [on|off|show]\n" : "jtag: cannot start (%d)\n", pid);
+    } else if (!strcmp(line, "gpio")) {
+        /* gpio [show] [jtag|uart|i2c|spi|pwm|pcm|<n>...]: the 40-pin header (use gpio) */
+        int pid = launch_args("gpio", 0, 0, NSK_RUN_IO, arg);
+        if (pid <= 0)
+            printf("gpio: cannot start /proc/boot/gpio (%d)\n", pid);
     } else if (!strcmp(line, "ip") || !strcmp(line, "ifconfig")) {
         if (*arg)
             ip_set(arg);

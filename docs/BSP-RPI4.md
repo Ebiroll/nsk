@@ -67,9 +67,41 @@ Two things were dictated by the QEMU model and should be rechecked on hardware:
 
 Expected work on a real Pi 4: the RGMII delay setting and PHY configuration (the driver assumes the PHY's reset defaults and "rgmii-rxid"), and cache handling is already covered by the DMA memory being uncached.
 
+## The debug port (JTAG) and the header's pins
+
+The BCM2711 has JTAG only, no SWD. `jtag on` puts it on the 40-pin header at run time, the same pins the firmware's `enable_jtag_gpio=1` would select at boot: GPIO 22-27 in their ALT4 function, with pull-ups on TRST and TMS so that an adapter that drives neither still finds the TAP out of reset. `jtag off` makes the six pins inputs with their reset pull-downs again. `jtag show` draws the header with them marked (a terminal with the kitty graphics protocol):
+
+| signal | GPIO | header pin | wire |
+|---|---|---|---|
+| TMS | 27 | 13 | needed |
+| TDO | 24 | 18 | needed |
+| TCK | 25 | 22 | needed |
+| TDI | 26 | 37 | needed |
+| GND | | 20 (or 6, 9, 14, 25, 30, 34, 39) | needed |
+| TRST | 22 | 15 | optional: it may stay open when it is pulled up (`jtag on` does that); the TAP is then reset over TMS |
+| RTCK | 23 | 16 | optional: only for adaptive clocking, a fixed JTAG clock needs none |
+| VTref 3.3 V | | 1 (or 17) | optional: only for an adapter that senses the target's voltage (J-Link, buffered FT2232H); not a supply |
+
+Five wires are enough. `jtag show` draws the header with the needed pins ringed in red and the optional ones crossed with an X.
+
+On the PC: `openocd -f interface/<adapter>.cfg -f board/rpi4b.cfg` (no system reset line: `reset_config trst_only` with TRST wired, else `none`), then gdb `target extended-remote :3333`, one port for each core. Tested with a Black Magic Probe (an ESP32-C3 running it, five wires: TMS, TCK, TDI, TDO, GND), which finds the four Cortex-A72 cores. Two things are needed: `enable_jtag_gpio=1` in `config.txt`, because the firmware also enables the debug port at boot, and without it the pins switched by `jtag on` give no TAP; and TRST pulled up, because that line leaves the pins pulled down, which holds the TAP in reset when TRST is not wired. `jtag on` after each boot sets the pull-ups, or `gpio=22,27=pu` in `config.txt` does it from boot. With both, `jtag off` and `jtag on` take the port away and give it back at run time.
+
+`gpio` lists all 40 pins with what each is now (read from GPFSEL, the pull registers and GPLEV); `gpio show uart` (or `jtag`, `i2c`, `spi`, `pwm`, `pcm`, GPIO numbers) draws the header with those pins marked.
+
+## USB and a USB disk
+
+`start usb` starts `io-usb 0x600000000 0`, the USB server, and `devb-umass 0`, which serves a USB disk's FAT file system as `/usb`.
+
+- **The controller** is a VIA VL805 (xHCI, 1106:3483) behind the BCM2711's PCIe bridge at `0xfd500000`. `io-usb` brings the bridge up itself ([user/devusb.c](../user/devusb.c), `pi4_pcie_setup()`): reset, link, the window from CPU `0x600000000` to PCI `0xf8000000`, and the window from PCI `0x4_0000_0000` to RAM, which is why every address the controller is given has `0x400000000` added. The reset loses the VL805's firmware on boards without an EEPROM for it, so the board server asks the VideoCore to load it again (`xhci-reset` written to `/dev/board`, mailbox tag `0x00030058`).
+- **Interrupt and DMA:** the VL805's INTA is GIC interrupt 175; transfers go by DMA into a buffer of `io-usb`'s, 64 KiB at a time, and are copied from there into the reply (the kernel does not pass DMA pages as message data).
+- **The disk** ([user/fs/umass.c](../user/fs/umass.c)): bulk-only transport with SCSI READ(10) and WRITE(10), 512-byte blocks, in transfers of 64 KiB. FatFs reads and writes a cluster at a time (16 KiB on this stick), so the driver reads ahead and writes behind. Reading: it keeps two runs of sectors, 64 KiB at first and twice as much each time a read goes on where a run ended, up to commands of 1 MiB (what Linux uses at super speed). Writing: clusters that follow one another are gathered into one command of 64 KiB, which goes to the disk when it is full, when a write starts elsewhere, and at `fsync()` and `close()`.
+- **Big writes:** `write()` sends a file server up to 64 KiB in one message (`_IO_WRITE_BIG`, an NSK addition in `iomsg.h`); a server that does not know it gets the usual 480-byte messages. `devb-umass` takes it, `devb-sdmmc` does not yet.
+- **Measured, one read** (`trace run hello_tracemark`, a SanDisk Ultra 32 GB at super speed): 64 KiB in one `read()` takes 3.3 to 4.3 ms the first time, 3.1 ms of it the stick delivering the data, and 0.12 ms when it is in the read-ahead. The command and the status phase take 23 µs each. The SD card driver, which polls, needs 4.3 to 5.3 ms for 4 KiB.
+- **Measured, 100 MiB** (`runio diskbench 100`: written in 64 KiB calls, `fsync()`, read back and compared; four runs): writing 15 to 18 MB/s, reading 80 MB/s, and 126 MB/s in the first run after a boot. The same test on the SD card (`runio diskbench 1 1`): 0.4 MB/s and 0.9 MB/s. Before the write-behind and the big writes, writing to the stick was 0.1 MB/s. Writing is the stick's own limit: the trace shows it taking the data of a longer command at 8 MB/s. Figures others report for this stick family, on other systems: 67 to 160 MB/s reading, 10 to 37 MB/s writing.
+
 ## Not done
 
-- USB (xHCI behind PCIe), GPIO and pin multiplexing beyond the one LED pin, the framebuffer, I2C, SPI.
+- USB devices other than a disk on the Pi 4 are untried (cameras, keyboards, the hub's own descriptor is not read); the framebuffer, I2C, SPI.
 - SD card: interrupts, DMA, four data lines, high speed, more than one block per command; card removal.
 - Using the board's own MAC address: `/dev/board` reports it (from the firmware), io-net does not ask yet.
 - Validate four-core startup, interrupts and cache maintenance on a physical Pi 4.

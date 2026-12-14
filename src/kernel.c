@@ -46,6 +46,11 @@ static struct channel channels[MAX_CHANNELS];
 static int connects[MAX_CONNECTS];          /* coid -> chid, 0 = free */
 static struct process *conn_owner[MAX_CONNECTS];    /* who attached it; NULL: a kernel thread */
 static struct sigevent irq_events[MAX_IRQS];
+/* An interrupt whose pulse found the channel's queue full: the line is
+ * masked and only its driver unmasks it, so a pulse that was dropped would
+ * leave it dead for good. tick() sends it again until it goes in. */
+static uint8_t irq_unsent[MAX_IRQS];
+static int irq_unsent_n;
 static struct process *irq_owner[MAX_IRQS];
 static void release_process(struct process *p);
 static void timers_tick(void);
@@ -635,10 +640,14 @@ static long k_thread_detach(long tid)
 
 /* ---------------------------------------------------------------- time */
 
+static void irq_resend(void);
+
 static void tick(void)
 {
     ticks = timer_ticks();
     timer_rearm();
+    if (irq_unsent_n)
+        irq_resend();
     if (current) {
         current->cpu_ticks++;
         if (current->policy == SCHED_RR && --current->slice <= 0) {
@@ -1754,6 +1763,24 @@ static long k_interrupt_unmask(long intr)
     return 0;
 }
 
+/* 0 when the interrupt's pulse is in its driver's queue. */
+static int irq_pulse(int id)
+{
+    struct sigevent *ev = &irq_events[id];
+    struct channel *ch = chan_by_coid(ev->sigev_coid);
+    return ch ? (int)pulse_send(ch, ev->sigev_priority, ev->sigev_code, ev->sigev_value.sival_int) : -ESRCH;
+}
+
+static void irq_resend(void)
+{
+    for (int id = 32; id < MAX_IRQS && irq_unsent_n; id++) {
+        if (!irq_unsent[id])
+            continue;
+        if (irq_events[id].sigev_notify != SIGEV_PULSE || irq_pulse(id) != -EAGAIN)
+            irq_unsent[id] = 0, irq_unsent_n--;         /* sent, or nobody is left to send it to */
+    }
+}
+
 static void irq_detach(int intr)
 {
     gic_disable(intr);
@@ -2322,11 +2349,9 @@ struct frame *exc_irq(struct frame *f)
         } else if (id == RESCHED_SGI) {
             /* leave() rechecks the shared ready queue. */
         } else if (id < MAX_IRQS && irq_events[id].sigev_notify == SIGEV_PULSE) {
-            struct sigevent *ev = &irq_events[id];
             gic_disable((int)id);               /* driver unmasks when done */
-            struct channel *ch = chan_by_coid(ev->sigev_coid);
-            if (ch)
-                pulse_send(ch, ev->sigev_priority, ev->sigev_code, ev->sigev_value.sival_int);
+            if (irq_pulse((int)id) == -EAGAIN && !irq_unsent[id])
+                irq_unsent[id] = 1, irq_unsent_n++;     /* queue full: tick() tries again */
         } else {
             kprintf("spurious irq %u, disabling\n", id);
             gic_disable((int)id);

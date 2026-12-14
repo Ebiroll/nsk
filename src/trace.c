@@ -175,8 +175,12 @@ void trace_log(unsigned event, const struct thread *t, uint32_t a, uint32_t b, u
             state = NSK_TRACE_FROZEN;
             trace_on = 0;
         }
-    } else if (trigger_event == event + 1 && !trigger_time &&
-               (trigger_value == 0xffffffffu || (trigger_least ? a >= trigger_value : a == trigger_value))) {
+    } else if (event == TRACE_USER_STRING && !(a & NSK_TRACE_STRING_LAST)) {
+        /* a trigger on "user" waits for the last part of a text: the text is then complete */
+    } else if (trigger_event == (event == TRACE_USER_STRING ? TRACE_USER : event) + 1 && !trigger_time &&
+               (trigger_value == 0xffffffffu ||
+                (event == TRACE_USER_STRING ? NSK_TRACE_USER_CODE(a) == trigger_value
+                                            : trigger_least ? a >= trigger_value : a == trigger_value))) {
         trigger_time = r->time;
         trigger_cpu = cpu;
         countdown = trigger_after;
@@ -271,8 +275,24 @@ long k_trace(struct thread *caller, long op, long a, long b, long c)
         return xcopy(caller, (void *)a, 0, names, sizeof(names));
     case NSK_TRACE_USER_EVENT:
         if (trace_on)
-            trace_log(TRACE_USER, caller, (uint32_t)a, (uint32_t)b, 0);
+            trace_log(TRACE_USER, caller, (uint32_t)a & 0xffff, (uint32_t)b, (uint32_t)c);
         return 0;
+    case NSK_TRACE_USER_STRING: {               /* 8 bytes a record; under the kernel lock, so one after another */
+        if (!trace_on)
+            return 0;
+        char text[NSK_TRACE_STRING_MAX] = { 0 };
+        size_t n = c < 0 ? 0 : (size_t)c < sizeof(text) ? (size_t)c : sizeof(text);
+        if (n && xcopy(0, text, caller, (const void *)b, n))
+            return -EFAULT;
+        const unsigned parts = n ? (unsigned)(n + 7) / 8 : 1;
+        for (unsigned i = 0; i < parts && trace_on; i++) {
+            uint32_t w[2];
+            memcpy(w, text + 8 * i, 8);
+            trace_log(TRACE_USER_STRING, caller,
+                      ((uint32_t)a & 0xffff) | i << 16 | (i == parts - 1 ? NSK_TRACE_STRING_LAST : 0), w[0], w[1]);
+        }
+        return 0;
+    }
     }
     return -EINVAL;
 }

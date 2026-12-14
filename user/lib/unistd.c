@@ -15,6 +15,8 @@
  * Descriptors 0, 1 and 2 stand for the serial port the start-up code
  * opened.
  */
+static uint64_t big_no, big_yes;                /* _IO_WRITE_BIG, by fd below 64: the server refused it, or took it */
+
 static int fd_coid(int fd)
 {
     return fd >= 0 && fd <= 2 ? __stdio_fd : fd;
@@ -113,6 +115,8 @@ int close(int fd)
     if (fd >= 0 && fd <= 2)
         return 0;                               /* stdio stays open */
     MsgSend(fd, &c, sizeof(c), 0, 0);           /* lets the server forget this open */
+    if (fd < 64)
+        big_no &= ~(1ull << fd), big_yes &= ~(1ull << fd);
     int r = ConnectDetach(fd);
     return r < 0 ? (int)fail(r) : 0;
 }
@@ -273,12 +277,59 @@ void nsk_dma_sync(const void *p, size_t len)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* Big writes: one _IO_WRITE_BIG message of up to 64 KiB where the server
+ * takes it (a file server), tried once for each fd. The buffer for header
+ * and data is made at the first big write; while another thread uses it,
+ * a write goes the small way. */
+static struct { struct _io_write hdr; char data[IO_WRITE_BIG_MAX]; } *big_msg;
+static char big_busy;
+
+static long write_big(int fd, const char *p, size_t n)
+{
+    long done = 0;
+
+    if (__atomic_test_and_set(&big_busy, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!big_msg)
+        big_msg = malloc(sizeof(*big_msg));
+    while (big_msg && n >= 4096 && !(big_no >> fd & 1)) {
+        size_t len = n < IO_WRITE_BIG_MAX ? n : IO_WRITE_BIG_MAX;
+        memset(&big_msg->hdr, 0, sizeof(big_msg->hdr));
+        big_msg->hdr.type = _IO_WRITE_BIG;
+        big_msg->hdr.combine_len = sizeof(big_msg->hdr);
+        big_msg->hdr.nbytes = (uint32_t)len;
+        memcpy(big_msg->data, p, len);
+        long r = MsgSend(fd_coid(fd), big_msg, sizeof(big_msg->hdr) + len, 0, 0);
+        if (r < 0) {
+            if (!(big_yes >> fd & 1))
+                big_no |= 1ull << fd;           /* this server does not know it: the small way from now on */
+            else if (!done)
+                done = r;                       /* a real error */
+            break;
+        }
+        big_yes |= 1ull << fd;
+        p += r; n -= (size_t)r; done += r;
+        if ((size_t)r < len)
+            break;
+    }
+    __atomic_clear(&big_busy, __ATOMIC_RELEASE);
+    return done;
+}
+
 long write(int fd, const void *buf, size_t n)
 {
     struct { struct _io_write hdr; char data[IO_WRITE_MAX]; } msg;
     const char *p = buf;
     long done = 0;
 
+    if (n >= 4096 && fd > 2 && fd < 64 && !(big_no >> fd & 1)) {
+        long r = write_big(fd, p, n);
+        if (r < 0)
+            return fail(r);
+        p += r; n -= (size_t)r; done += r;
+        if (!n || (r && n >= 4096))             /* all of it, or the server took less: the caller sees a short write */
+            return done;
+    }
     do {                                        /* at least one message, even for n == 0 */
         size_t len = n < IO_WRITE_MAX ? n : IO_WRITE_MAX;
         memset(&msg.hdr, 0, sizeof(msg.hdr));

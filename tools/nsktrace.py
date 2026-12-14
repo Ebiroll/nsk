@@ -33,9 +33,10 @@ import sys
 
 EVENTS = ["THREAD_READY", "THREAD_RUNNING", "THREAD_BLOCKED", "MSG_SEND", "MSG_RECEIVE", "MSG_REPLY",
           "IRQ_ENTER", "IRQ_EXIT", "MUTEX_LOCK", "PRIORITY_CHANGE", "KERNEL_LOCK", "KERNEL_UNLOCK",
-          "MSG_PULSE", "USER"]
+          "MSG_PULSE", "USER", "USER_STRING"]
 (READY, RUNNING, BLOCKED, SEND, RECEIVE, REPLY, IRQ_ENTER, IRQ_EXIT, MUTEX, PRIO, KLOCK, KUNLOCK,
- PULSE, USER) = range(len(EVENTS))
+ PULSE, USER, USER_STRING) = range(len(EVENTS))
+STRING_LAST = 0x80000000                # TRACE_USER_STRING: a = code | part << 16 | this on the last part
 UNSEEN = 255                    # "trace run": nothing (more) is recorded of this thread
 STATES = ["DEAD", "RUNNING", "READY", "SEND", "REPLY", "RECEIVE", "NANOSLEEP", "JOIN", "ZOMBIE", "MUTEX",
           "CONDVAR", "SEM", "STOPPED"]
@@ -189,6 +190,7 @@ def convert(trace):
     flow_id = [0]
     sends = {}                          # client tid -> (flow id, time)
     arrive = collections.defaultdict(list)      # tid -> flow ids that end when it next runs
+    texts = {}                          # tid -> (code, time, bytes) of a user text being joined
 
     def close(tid, t):
         if tid in state and not idle(tid):
@@ -241,6 +243,9 @@ def convert(trace):
         elif r.event == RECEIVE:
             if following and tid not in state:          # a server takes a message of the program followed
                 state[tid] = ("Running", r.time, "thread_state_running")
+            if state.get(r.a, ("",))[0] == "Blocked: SEND":   # the kernel makes the client reply-blocked here
+                close(r.a, r.time)
+                state[r.a] = ("Blocked: REPLY", r.time, "thread_state_sleeping")
             if r.a in sends:
                 ident, sent, _server = sends.pop(r.a)
                 stats["ipc"].append(((r.time - sent) / freq, r.a, tid, r.time))
@@ -262,8 +267,19 @@ def convert(trace):
             out.append(dict(ph="i", s="t", pid=r.pid, tid=tid, ts=us(r.time), cat="sched",
                             name="priority %d -> %d" % (r.a, r.b)))
             stats["prio_changes"] += 1
-        elif r.event == USER:
-            out.append(dict(ph="i", s="t", pid=r.pid, tid=tid, ts=us(r.time), cat="user", name="user event %d %d" % (r.a, r.b)))
+        elif r.event == USER:           # trace_logi(code, d1, d2)
+            out.append(dict(ph="i", s="t", pid=r.pid, tid=tid, ts=us(r.time), cat="user",
+                            name="user %d: %d %d" % (r.a, r.b, r.c), args=dict(code=r.a, d1=r.b, d2=r.c)))
+        elif r.event == USER_STRING:    # trace_logs()/trace_logf(): 8 bytes a record, joined here
+            code, part = r.a & 0xffff, (r.a >> 16) & 0x7fff
+            if part == 0 or texts.get(tid, (None,))[0] != code:
+                texts[tid] = (code, r.time, bytearray())
+            texts[tid][2].extend(struct.pack("<II", r.b, r.c))
+            if r.a & STRING_LAST:
+                code, began, raw = texts.pop(tid)
+                text = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+                out.append(dict(ph="i", s="t", pid=r.pid, tid=tid, ts=us(began), cat="user",
+                                name="user %d: %s" % (code, text), args=dict(code=code, text=text)))
     for tid in list(state):
         close(tid, t_end)
     if trace["trigger_time"]:
@@ -307,8 +323,11 @@ def summary(s):
     def at(t):
         return "at %.3f ms" % ((t - s["t0"]) * 1e3 / s["freq"])
 
-    print("%.3f s of trace, %d events (%d a second), %d context switches a second" %
-          (d, s["events"], s["events"] / d, s["switches"] / d))
+    if d < 1:   # under a second: counts, a rate would mislead
+        print("%.3f ms of trace, %d events, %d context switches" % (d * 1e3, s["events"], s["switches"]))
+    else:
+        print("%.3f s of trace, %d events (%d a second), %d context switches a second" %
+              (d, s["events"], s["events"] / d, s["switches"] / d))
     print("CPUs busy: " + ", ".join("cpu%d %.0f %%" % (c, 100 * s["busy"][c] / s["freq"] / d) for c in s["cpus"]))
     busy = [(t, tid) for tid, t in s["cpu_time"].items() if tid not in s["idle"]]
     print("\nThreads by CPU time:")

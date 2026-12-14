@@ -1,4 +1,5 @@
 /* The USB driver interface (usbdi.h): each call is one message to io-usb. */
+#include <stdlib.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -65,11 +66,28 @@ int usbd_open_interrupt_pipe(int usb, int dev, uint8_t ep, unsigned max_packet, 
 
 long usbd_bulk(int usb, int dev, uint8_t ep, void *data, unsigned len, unsigned timeout_ms)
 {
-    struct { struct _io_usb h; uint8_t data[IO_USB_DATA_MAX]; } m;     /* on the stack: 4 KiB */
+    struct { struct _io_usb h; uint8_t data[IO_USB_DATA_MAX]; } m;     /* on the stack: 4 KiB, for data out */
     int in = ep & 0x80;
-    if (len > IO_USB_DATA_MAX)
+    if (len > (in ? IO_USB_BULK_IN_MAX : IO_USB_BULK_OUT_MAX))
         return -EINVAL;
     m.h = (struct _io_usb){ _IO_USB, USB_OP_BULK, dev, ep, 0, 0, 0, 0, 0, len, timeout_ms, 0 };
+    if (!in && len > IO_USB_DATA_MAX) {
+        /* more than fits the stack: header and data in a buffer made once (one thread at a time) */
+        static struct { struct _io_usb h; uint8_t data[IO_USB_BULK_OUT_MAX]; } *big;
+        static char busy;
+        if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE))
+            return -EAGAIN;
+        if (!big)
+            big = malloc(sizeof(*big));
+        long r = -ENOMEM;
+        if (big) {
+            big->h = m.h;
+            memcpy(big->data, data, len);
+            r = MsgSend(usb, big, sizeof(big->h) + len, 0, 0);
+        }
+        __atomic_clear(&busy, __ATOMIC_RELEASE);
+        return r;
+    }
     if (!in)
         memcpy(m.data, data, len);
     return MsgSend(usb, &m, sizeof(m.h) + (in ? 0 : len), in ? data : 0, in ? len : 0);

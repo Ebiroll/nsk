@@ -82,6 +82,8 @@ Reading /dev/board gives a status line; /dev/random gives random bytes.
 #define TAG_GET_CLOCK_MEASURED 0x00030047
 #define TAG_GET_THROTTLED   0x00030046
 #define TAG_SET_CLOCK_RATE  0x00038002
+#define TAG_NOTIFY_XHCI_RESET 0x00030058  /* Pi 4: load the VL805 USB controller's firmware again; value: its PCI
+                                            address, bus << 20 | device << 15 | function << 12 */
 #define TAG_SET_REBOOT_FLAGS 0x00038064   /* bit 0: tryboot (undocumented; see Linux firmware: raspberrypi) */
 #define CLOCK_ARM           3
 #define CLOCK_EMMC2         12          /* the SD card controller's input clock */
@@ -439,6 +441,12 @@ static int command(char *line)
         char *rest = line + 2;
         unsigned long w = strtoul(rest, &rest, 10), h = strtoul(rest, &rest, 10), bits = strtoul(rest, &rest, 10);
         return fb_allocate(w ? (unsigned)w : 1920, h ? (unsigned)h : 1080, bits == 16 ? 16 : 32);
+    }
+    if (!strcmp(line, "xhci-reset")) {          /* Pi 4, after a PCIe reset: the firmware gives the VL805 its code again */
+        uint32_t v[1] = { 1u << 20 };           /* bus 1, device 0, function 0 */
+        if (pi5)
+            return -ENOSYS;
+        return property(TAG_NOTIFY_XHCI_RESET, v, 1) ? -EIO : 0;
     }
     if (!strcmp(line, "rtc"))                   /* system time from the board's clock */
         return pi5 ? rtc_to_system() : -ENOSYS;

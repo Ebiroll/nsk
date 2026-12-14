@@ -49,11 +49,23 @@ DWORD get_fattime(void)
            (DWORD)tm.tm_hour << 11 | (DWORD)tm.tm_min << 5 | (DWORD)(tm.tm_sec / 2);
 }
 
+/* The same code is devb-umass, a USB disk at /usb (umass.c is its block
+ * driver): the Makefile gives it these two. */
+#ifndef MOUNT
 #define MOUNT           "/sd"
+#endif
+#ifndef FS_NAME
+#define FS_NAME         "devb-sdmmc"
+#endif
 #define S_IFDIR         0040000         /* <dirent.h> has its own DIR; FatFs's is used here */
 #define S_IFREG         0100000
 #define MAX_OPEN        8
+#ifndef READ_MAX
 #define READ_MAX        4096            /* bytes per read message */
+#endif
+#ifndef WRITE_MAX
+#define WRITE_MAX       IO_WRITE_MAX    /* bytes per write message; more than that: _IO_WRITE_BIG too */
+#endif
 
 /* ---- FatFs's view of the disk --------------------------------------------- */
 
@@ -78,7 +90,7 @@ DRESULT disk_write(BYTE drive, const BYTE *buf, LBA_t sector, UINT count)
      * whole card unreadable. Drop it; the caller still gets the error. */
     static int said;
     if (!said++)
-        printf("devb-sdmmc: writing to the card failed; the change is lost\n");
+        printf(FS_NAME ": writing to the card failed; the change is lost\n");
     fs.wflag = 0;
     return RES_ERROR;
 }
@@ -87,7 +99,11 @@ DRESULT disk_ioctl(BYTE drive, BYTE cmd, void *buf)
 {
     (void)drive;
     switch (cmd) {
+#ifdef DISK_SYNC
+    case CTRL_SYNC:        return sd_sync() ? RES_ERROR : RES_OK;   /* the driver gathers writes */
+#else
     case CTRL_SYNC:        return RES_OK;       /* every write is on the card when it returns */
+#endif
     case GET_SECTOR_COUNT: *(LBA_t *)buf = (LBA_t)sd_sectors(); return RES_OK;
     case GET_SECTOR_SIZE:  *(WORD *)buf = 512; return RES_OK;
     case GET_BLOCK_SIZE:   *(DWORD *)buf = 1; return RES_OK;
@@ -181,7 +197,7 @@ static int next_entry(struct open_file *o, struct dirent *d)
     FILINFO st;
     FRESULT r = f_readdir(&o->dir, &st);
     if (r != FR_OK) {
-        printf("devb-sdmmc: reading a directory failed (FatFs error %d)\n", (int)r);
+        printf(FS_NAME ": reading a directory failed (FatFs error %d)\n", (int)r);
         return 0;
     }
     if (!st.fname[0])
@@ -392,12 +408,12 @@ int main(void)
         struct _io_write   wr;
         struct _io_lseek   seek;
         char               raw[sizeof(struct _io_connect) + 2 * IO_PATH_MAX + 32];
-        char               wbuf[sizeof(struct _io_write) + IO_WRITE_MAX];
+        char               wbuf[sizeof(struct _io_write) + WRITE_MAX];
     } msg;
     static char data[READ_MAX];
     struct _msg_info info;
 
-    pthread_setname_np(0, "devb-sdmmc");
+    pthread_setname_np(0, FS_NAME);
     /* the controller's clock: from the Pi 4's board server, or arg1 (Pi 5) */
     uint32_t clock = board_clock();
     if (!clock)
@@ -406,13 +422,13 @@ int main(void)
     if (step) {
         if (step == -1)
             return 1;                           /* not privileged, or no controller */
-        printf("devb-sdmmc: no SD card (step %d)\n", -step);
+        printf(FS_NAME ": no disk (step %d)\n", -step);
         return 2;
     }
     FRESULT r = f_mount(&fs, "", 1);
     int ext = 0;
     if (r != FR_OK && !(ext = find_ext4())) {
-        printf("devb-sdmmc: card of %lu MB, but no FAT or ext2/3/4 partition on it (%d)\n",
+        printf(FS_NAME ": card of %lu MB, but no FAT or ext2/3/4 partition on it (%d)\n",
                (unsigned long)(sd_sectors() / 2048), (int)r);
         return 3;
     }
@@ -420,13 +436,13 @@ int main(void)
     if (chid < 0 || nsk_path_attach(MOUNT, chid) < 0)
         return 4;
     if (ext) {
-        printf("devb-sdmmc: ext2/3/4 file system of %lu MiB mounted at " MOUNT ", read-only%s\n",
+        printf(FS_NAME ": ext2/3/4 file system of %lu MiB mounted at " MOUNT ", read-only%s\n",
                (unsigned long)(ext4_total_bytes() >> 20),
                ext4_needs_recovery() ? " (its journal is not replayed: files may be out of date)" : "");
         serve_ext4(chid);
         return 0;
     }
-    printf("devb-sdmmc: card of %lu MB, %s partition of %lu MB mounted at " MOUNT "\n",
+    printf(FS_NAME ": card of %lu MB, %s partition of %lu MB mounted at " MOUNT "\n",
            (unsigned long)(sd_sectors() / 2048), kinds[fs.fs_type <= 4 ? fs.fs_type : 0],
            (unsigned long)((uint64_t)(fs.n_fatent - 2) * fs.csize / 2048));
 
@@ -495,8 +511,11 @@ int main(void)
                     MsgReply(rcvid, got, data, got);
             }
             break;
+#if WRITE_MAX > IO_WRITE_MAX
+        case _IO_WRITE_BIG:
+#endif
         case _IO_WRITE:
-            if (!o || o->is_dir || msg.wr.nbytes > IO_WRITE_MAX) {
+            if (!o || o->is_dir || msg.wr.nbytes > (msg.type == _IO_WRITE ? IO_WRITE_MAX : WRITE_MAX)) {
                 MsgError(rcvid, !o ? EBADF : o->is_dir ? EISDIR : EINVAL);
             } else {
                 UINT put = 0;

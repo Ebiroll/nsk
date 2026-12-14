@@ -16,7 +16,8 @@ enum {
     USB_OP_CONTROL,         /* a control transfer: rt, req, value, index, len; data out after the header, data in as the reply */
     USB_OP_OPEN_PIPE,       /* make bulk endpoint `ep` usable: arg = max packet size, arg2 = burst; or an
                                interrupt in endpoint: value = its bInterval (not 0). It is read as a stream */
-    USB_OP_BULK,            /* one bulk transfer: len bytes (out: after the header), arg = timeout in ms;
+    USB_OP_BULK,            /* one bulk transfer: len bytes (out: after the header, at most IO_USB_DATA_MAX;
+                               in: at most IO_USB_BULK_IN_MAX), arg = timeout in ms;
                                status: bytes moved; an in transfer's data is the reply */
     USB_OP_STREAM_START,    /* keep reading bulk in endpoint `ep` */
     USB_OP_STREAM_READ,     /* waits for data. Reply: struct usb_stream_head, then per transfer a
@@ -37,7 +38,9 @@ struct _io_usb {
     uint32_t    arg, arg2;
 };
 
-#define IO_USB_DATA_MAX     4096        /* most data in one control or bulk message */
+#define IO_USB_DATA_MAX     4096        /* most data in one control message */
+#define IO_USB_BULK_OUT_MAX 65536       /* most data sent in one bulk message: one DMA transfer */
+#define IO_USB_BULK_IN_MAX  65536       /* most data one bulk in transfer returns: one message, one DMA transfer */
 #define USB_STREAM_MAX      (1u << 20)  /* most that one USB_OP_STREAM_READ returns */
 
 struct usb_device_info {

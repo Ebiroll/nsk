@@ -36,6 +36,13 @@ struct _io_write {
 };
 /* The server replies with status = number of bytes written, no data. */
 
+/* _IO_WRITE_BIG (an NSK addition): the same message with up to
+ * IO_WRITE_BIG_MAX bytes of data, for file servers, where 480 bytes at a
+ * time would mean a disk command for each sector. A server that does not
+ * know it answers with an error, and write() then goes back to _IO_WRITE. */
+#define _IO_WRITE_BIG       0x1f2
+#define IO_WRITE_BIG_MAX    65536
+
 struct _io_read {
     uint16_t    type;               /* _IO_READ */
     uint16_t    combine_len;        /* sizeof(struct _io_read) */

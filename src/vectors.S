@@ -41,6 +41,41 @@
     mov     x0, sp                      /* x0 = frame */
 .endm
 
+/*
+ * Unwind information for a debugger (gdb over JTAG), in .debug_frame like
+ * the C code's. After SAVE_FRAME, x19 holds the frame's address (x19 is
+ * callee-saved, and exc_return restores the thread's own x19 from the
+ * frame). The rules say where the interrupted code's state is: its stack
+ * pointer (sp_el0, frame + 248) is the CFA, its pc (elr, frame + 256) is the
+ * return address, and x19-x29 are in the frame at 8 * n. A backtrace from
+ * exc_irq or exc_sync then continues into the code that was interrupted,
+ * instead of repeating thread_irq. 0x83 is DW_OP_breg19; the offsets are
+ * two-byte SLEB128 (all are 128-255 or 256).
+ */
+    .cfi_sections .debug_frame
+
+.macro FRAME_CFI
+    .cfi_signal_frame
+    /* DW_CFA_def_cfa_expression: *(x19 + 248) */
+    .cfi_escape 0x0f, 0x04, 0x83, (248 & 0x7f) | 0x80, 248 >> 7, 0x06
+    /* DW_CFA_expression x30: at x19 + 256 (elr) */
+    .cfi_escape 0x10, 30, 0x03, 0x83, (256 & 0x7f) | 0x80, 256 >> 7
+    .irp n, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
+    .cfi_escape 0x10, \n, 0x03, 0x83, ((\n * 8) & 0x7f) | 0x80, (\n * 8) >> 7
+    .endr
+.endm
+
+.macro THREAD_ENTRY handler
+    .cfi_startproc
+    SAVE_FRAME
+    mov     x19, x0                     /* the frame, for the unwind rules */
+    FRAME_CFI
+    KERNEL_STACK
+    bl      \handler
+    b       exc_return
+    .cfi_endproc
+.endm
+
 .macro KERNEL_STACK
     ldr     x1, =__stack_top
     mrs     x2, tpidr_el1
@@ -79,22 +114,13 @@ vectors:
     VENTRY  thread_bad
 
 thread_sync:
-    SAVE_FRAME
-    KERNEL_STACK
-    bl      exc_sync
-    b       exc_return
+    THREAD_ENTRY exc_sync
 
 thread_irq:
-    SAVE_FRAME
-    KERNEL_STACK
-    bl      exc_irq
-    b       exc_return
+    THREAD_ENTRY exc_irq
 
 thread_bad:
-    SAVE_FRAME
-    KERNEL_STACK
-    bl      exc_bad
-    b       exc_return
+    THREAD_ENTRY exc_bad
 
 kernel_fault:
     SAVE_FRAME

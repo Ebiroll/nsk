@@ -213,7 +213,7 @@ What the numbers in this document were measured with (ROCK 5B, 12 December 2026)
 | Rockchip's own example model | `rknn_mobilenet_demo/model/RK3588/mobilenet_v1.rknn` of rknn-toolkit2 v2.5.0 |
 | GNU libraries the runtime needs | `libstdc++.so.6` and `libgcc_s.so.1` of GCC 12.2.0 (Debian 12, arm64) |
 | C++ for NSK programs (`rknn_demo_cxx`) | clang 18, libc++ and libc++abi 18.1.8 |
-| NSK | 0.17 with the changes of this tree |
+| NSK | 0.17 with the changes of that tree (NSK is 0.21 now) |
 
 `rknn_load` and `rknn_demo` print the first two (`rknn_query(RKNN_QUERY_SDK_VERSION)`); `devrknpu` and `cat /dev/rknpu` print the third.
 

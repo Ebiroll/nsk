@@ -46,6 +46,7 @@ runio %C [base] 4        EHCI: a UVC webcam on TCP port 5151 (tools/uvcview.py)
 runio %C [base] 5        xHCI: a UVC camera with a bulk stream, on TCP port 5151
 runio %C [base] 6        EHCI: a UVC camera, bulk or isochronous stream (8 bit grey or YUY2), on TCP port 5151
 Bases: ROCK 5B xHCI 0xfc400000 (default 0xfcd00000), EHCI 0xfc800000;
+       Raspberry Pi 4 xHCI 0x600000000 (the VL805 behind PCIe; the bridge is set up first)
        Raspberry Pi 5 xHCI 0x1c00200000 and 0x1c00300000 (in RP1)
 #endif
 #include <errno.h>
@@ -73,6 +74,17 @@ Bases: ROCK 5B xHCI 0xfc400000 (default 0xfcd00000), EHCI 0xfc800000;
 #define PCIE2_BASE      0x1000120000UL
 #define RC_BAR2_CONFIG  0x4034          /* the inbound window for RAM: PCI base and size code */
 static uint64_t bus_offset;             /* added to every address the controller is given */
+
+/* Raspberry Pi 4: the USB ports are on a VIA VL805 xHCI controller behind
+ * the BCM2711's PCIe bridge. The bridge is ours to bring up (pi4_pcie_setup):
+ * the controller's registers then sit at PI4_XHCI, and RAM is at bus
+ * address PI4_BUS_OFFSET + its physical address, as in Linux's device tree. */
+#define PI4_XHCI        0x600000000UL   /* the CPU side of the bridge's window to PCI memory */
+#define PI4_PCIE        0xfd500000UL
+#define PI4_PCI_MEM     0xf8000000UL    /* the PCI side of that window: where the VL805's BAR goes */
+#define PI4_WIN_SIZE    0x04000000UL
+#define PI4_BUS_OFFSET  0x400000000UL
+#define PI4_XHCI_IRQ    (32 + 143)      /* the bridge's INTA */
 
 /* ---- registers ---- */
 #define CAPLENGTH       0x00            /* u8 */
@@ -347,6 +359,13 @@ static int events_channel(void)
     return chid;
 }
 
+/* Interrupt moderation, in units of 250 ns between interrupts. A stream of
+ * camera payloads (14000 a second) wants few interrupts, each for many
+ * transfers; a disk's command, data and status each wait for one, so there
+ * any pause is lost time (0.5 ms a phase: a 64 KiB read took 6 ms). */
+#define IMOD_STREAM     2000            /* 500 us */
+#define IMOD_FAST       40              /* 10 us */
+
 /* Turn the controller's interrupt on. irq: the GIC interrupt number, or 0
  * with rp1_line >= 0 for a controller in RP1 (MSI-X: an edge). On failure
  * the driver polls as before. Called when the controller runs. */
@@ -376,7 +395,11 @@ static void xhci_irq_setup(int irq, int rp1_line)
     irq_num = irq;
     irq_rp1_line = rp1_line;
     irq_chid = chid;
-    wr32(rt, IR0 + IMOD, 2000);                                 /* 500 us between interrupts */
+#ifdef IO_USB
+    wr32(rt, IR0 + IMOD, IMOD_FAST);                            /* the server slows it while a stream runs */
+#else
+    wr32(rt, IR0 + IMOD, IMOD_STREAM);
+#endif
     wr32(rt, IR0 + IMAN, 3);                                    /* enabled, nothing pending */
     wr32(op, USBCMD, rd32(op, USBCMD) | CMD_INTE);
     printf("devusb: interrupt %d%s\n", irq, rp1_line >= 0 ? " (RP1, MSI-X)" : "");
@@ -2355,6 +2378,138 @@ static int rp1_usb_setup(uint64_t base)
     return 0;
 }
 
+/* ---- Raspberry Pi 4: the PCIe bridge in front of the xHCI controller ----
+ * Register names and the order of the steps are those of Linux's and
+ * U-Boot's pcie-brcmstb drivers. */
+#define RC_CFG_VENDOR_SPEC1     0x0188
+#define RC_CFG_PRIV1_ID_VAL3    0x043c
+#define MISC_MISC_CTRL          0x4008
+#define MISC_MEM_WIN0_LO        0x400c
+#define MISC_MEM_WIN0_HI        0x4010
+#define MISC_RC_BAR1_LO         0x402c
+#define MISC_RC_BAR2_LO         0x4034
+#define MISC_RC_BAR2_HI         0x4038
+#define MISC_RC_BAR3_LO         0x403c
+#define MISC_PCIE_STATUS        0x4068
+#define MISC_WIN0_BASE_LIMIT    0x4070
+#define MISC_WIN0_BASE_HI       0x4080
+#define MISC_WIN0_LIMIT_HI      0x4084
+#define MISC_HARD_DEBUG         0x4204
+#define MSI_INTR2_CLR           0x4508
+#define MSI_INTR2_MASK_SET      0x4510
+#define EXT_CFG_DATA            0x8000
+#define EXT_CFG_INDEX           0x9000
+#define RGR1_SW_INIT_1          0x9210
+
+static volatile uint8_t *rc4;
+
+/* Configuration space of the one device behind the bridge: bus 1, device 0. */
+static uint32_t pi4_cfg_rd(unsigned reg)
+{
+    wr32(rc4, EXT_CFG_INDEX, 1u << 20);
+    return rd32(rc4, EXT_CFG_DATA + (reg & ~3u));
+}
+
+static void pi4_cfg_wr(unsigned reg, uint32_t v)
+{
+    wr32(rc4, EXT_CFG_INDEX, 1u << 20);
+    wr32(rc4, EXT_CFG_DATA + (reg & ~3u), v);
+}
+
+static int pi4_link_up(void)
+{
+    return (rd32(rc4, MISC_PCIE_STATUS) & 0x30) == 0x30;        /* data link active, PHY link up */
+}
+
+/* Is the bridge set up as we set it, with the VL805 answering at its BAR? */
+static int pi4_ready(void)
+{
+    if (!pi4_link_up() || rd32(rc4, MISC_MEM_WIN0_LO) != (uint32_t)PI4_PCI_MEM ||
+        rd32(rc4, MISC_RC_BAR2_HI) != (uint32_t)(PI4_BUS_OFFSET >> 32) || rd32(rc4, 0x18) != 0x00010100)
+        return 0;
+    return pi4_cfg_rd(0) == 0x34831106 && (pi4_cfg_rd(0x10) & ~0xfu) == (uint32_t)PI4_PCI_MEM && (pi4_cfg_rd(4) & 6) == 6;
+}
+
+static int pi4_pcie_setup(void)
+{
+    rc4 = mmap_device_memory(0, 0x10000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, PI4_PCIE);
+    if ((void *)rc4 == MAP_FAILED) {
+        printf("devusb: cannot map the PCIe bridge\n");
+        return -1;
+    }
+    bus_offset = PI4_BUS_OFFSET;
+    if (pi4_ready()) {                                          /* a second start: leave the link alone */
+        printf("devusb: Pi 4 PCIe bridge is up already, VL805 at %lx\n", (unsigned long)PI4_XHCI);
+        return 0;
+    }
+    printf("devusb: Pi 4 PCIe bridge: status %08x, reset %08x; setting it up\n", rd32(rc4, MISC_PCIE_STATUS),
+           rd32(rc4, RGR1_SW_INIT_1));
+
+    /* the bridge in reset, PERST# to the VL805 asserted; then the bridge out of reset, its SerDes on */
+    wr32(rc4, RGR1_SW_INIT_1, rd32(rc4, RGR1_SW_INIT_1) | 3);
+    usleep(1000);
+    wr32(rc4, RGR1_SW_INIT_1, rd32(rc4, RGR1_SW_INIT_1) & ~2u);
+    wr32(rc4, MISC_HARD_DEBUG, rd32(rc4, MISC_HARD_DEBUG) & ~(1u << 27));
+    usleep(1000);
+
+    /* SCB access on, unsupported requests read as all ones, burst size 128 */
+    wr32(rc4, MISC_MISC_CTRL, (rd32(rc4, MISC_MISC_CTRL) & ~0x00300000u) | 1u << 12 | 1u << 13);
+    /* PCI to RAM (what the VL805 reads and writes): 4 GiB at PI4_BUS_OFFSET. Size code: log2(size) - 15 */
+    wr32(rc4, MISC_RC_BAR2_LO, (uint32_t)PI4_BUS_OFFSET | 17);
+    wr32(rc4, MISC_RC_BAR2_HI, (uint32_t)(PI4_BUS_OFFSET >> 32));
+    wr32(rc4, MISC_MISC_CTRL, (rd32(rc4, MISC_MISC_CTRL) & ~0xf8000000u) | 17u << 27);
+    wr32(rc4, MISC_RC_BAR1_LO, rd32(rc4, MISC_RC_BAR1_LO) & ~0x1fu);    /* the other two inbound windows off */
+    wr32(rc4, MISC_RC_BAR3_LO, rd32(rc4, MISC_RC_BAR3_LO) & ~0x1fu);
+    wr32(rc4, MSI_INTR2_MASK_SET, 0xffffffffu);                 /* no MSIs: the VL805 uses INTA */
+    wr32(rc4, MSI_INTR2_CLR, 0xffffffffu);
+
+    wr32(rc4, RGR1_SW_INIT_1, rd32(rc4, RGR1_SW_INIT_1) & ~1u); /* PERST# released: the link trains */
+    for (int i = 0; i < 200 && !pi4_link_up(); i++)
+        usleep(1000);
+    if (!pi4_link_up()) {
+        printf("devusb: PCIe link did not come up (status %08x)\n", rd32(rc4, MISC_PCIE_STATUS));
+        return -1;
+    }
+
+    /* CPU to PCI memory: PI4_XHCI is PI4_PCI_MEM on the bus. Base and limit in MiB, 12 low bits and 8 high ones */
+    const uint64_t base_mb = PI4_XHCI >> 20, limit_mb = (PI4_XHCI + PI4_WIN_SIZE - 1) >> 20;
+    wr32(rc4, MISC_MEM_WIN0_LO, (uint32_t)PI4_PCI_MEM);
+    wr32(rc4, MISC_MEM_WIN0_HI, 0);
+    wr32(rc4, MISC_WIN0_BASE_LIMIT, (uint32_t)(limit_mb & 0xfff) << 20 | (uint32_t)(base_mb & 0xfff) << 4);
+    wr32(rc4, MISC_WIN0_BASE_HI, (rd32(rc4, MISC_WIN0_BASE_HI) & ~0xffu) | (uint32_t)(base_mb >> 12));
+    wr32(rc4, MISC_WIN0_LIMIT_HI, (rd32(rc4, MISC_WIN0_LIMIT_HI) & ~0xffu) | (uint32_t)(limit_mb >> 12));
+
+    wr32(rc4, RC_CFG_PRIV1_ID_VAL3, (rd32(rc4, RC_CFG_PRIV1_ID_VAL3) & ~0xffffffu) | 0x060400);  /* a PCI-PCI bridge */
+    wr32(rc4, RC_CFG_VENDOR_SPEC1, rd32(rc4, RC_CFG_VENDOR_SPEC1) & ~0xcu);                      /* little endian */
+    wr32(rc4, MISC_HARD_DEBUG, rd32(rc4, MISC_HARD_DEBUG) | 2);                                  /* CLKREQ# */
+
+    /* the bridge's own configuration: bus 1 behind it, the memory window, memory and bus master on */
+    wr32(rc4, 0x18, 0x00010100);
+    wr32(rc4, 0x20, (uint32_t)((PI4_PCI_MEM + PI4_WIN_SIZE - 1) >> 16 & 0xfff0) << 16 | (uint32_t)(PI4_PCI_MEM >> 16 & 0xfff0));
+    wr32(rc4, 0x04, rd32(rc4, 0x04) | 6);
+    usleep(100000);                                             /* a device may take this long after its reset */
+
+    uint32_t id = pi4_cfg_rd(0);
+    if (id != 0x34831106) {
+        printf("devusb: no VL805 behind the bridge (id %08x)\n", id);
+        return -1;
+    }
+    pi4_cfg_wr(0x10, (uint32_t)PI4_PCI_MEM);                    /* BAR0, 64 bits */
+    pi4_cfg_wr(0x14, 0);
+    pi4_cfg_wr(0x04, (pi4_cfg_rd(0x04) & ~(1u << 10)) | 6);     /* memory, bus master, INTx not disabled */
+
+    /* Boards without an EEPROM for the VL805 lost its firmware with the
+     * reset: the VideoCore loads it again when told (as Linux and U-Boot do). */
+    int fd = open("/dev/board", O_WRONLY);
+    long r = fd < 0 ? -1 : write(fd, "xhci-reset", 10);
+    if (fd >= 0)
+        close(fd);
+    usleep(200000);
+    printf("devusb: Pi 4 PCIe link up, VL805 %08x at %lx, firmware %08x%s\n", id, (unsigned long)PI4_XHCI,
+           pi4_cfg_rd(0x50), r < 0 ? " (board: no xhci-reset)" : "");
+    return 0;
+}
+
 static int xhci_start(uint64_t base);
 
 int main(void)
@@ -2381,6 +2536,8 @@ int main(void)
 static int xhci_start(uint64_t base)
 {
     if (base >= RP1_MIN && rp1_usb_setup(base))
+        return 1;
+    if (base == PI4_XHCI && pi4_pcie_setup())
         return 1;
     cap = mmap_device_memory(0, 0x10000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0, base);
     if ((void *)cap == MAP_FAILED) {
@@ -2467,7 +2624,9 @@ static int xhci_start(uint64_t base)
     /* The controller's interrupt: in RP1 by its place there; on the ROCK 5B
      * from Linux's rk3588-base.dtsi (GIC_SPI 220, 221 and 222 for the hosts
      * at fc000000, fc400000 and fcd00000). Any other base: polled. */
-    if (base >= RP1_MIN)
+    if (base == PI4_XHCI)
+        xhci_irq_setup(PI4_XHCI_IRQ, -1);
+    else if (base >= RP1_MIN)
         xhci_irq_setup(0, (base & (RP1_SIZE - 1)) == 0x200000 ? RP1_IRQ_USB0 :
                           (base & (RP1_SIZE - 1)) == 0x300000 ? RP1_IRQ_USB1 : -1);
     else

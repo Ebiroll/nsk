@@ -33,7 +33,9 @@ enum trace_event {
     TRACE_KERNEL_LOCK,          /* this CPU got the kernel lock. a: timer counts it waited, b: why (below) */
     TRACE_KERNEL_UNLOCK,        /* and gives it back; thread: who runs on from here (c: NSK_TRACE_UNSEEN as above) */
     TRACE_MSG_PULSE,            /* a pulse is queued.     a: channel, b: code, c: value; thread: the sender, or the one interrupted */
-    TRACE_USER,                 /* nsk_trace_user(a, b) by thread */
+    TRACE_USER,                 /* trace_logi() by thread. a: the event code, b, c: its two values */
+    TRACE_USER_STRING,          /* trace_logs()/trace_logf() by thread: up to 8 bytes of the text in b and c
+                                   (NUL-padded). a: the code | part << 16 | NSK_TRACE_STRING_LAST on the last part */
     TRACE_NEVENTS
 };
 /* TRACE_KERNEL_LOCK b: 0 an interrupt, 1 + n kernel call n, 0xffff a fault or trap */
@@ -85,9 +87,15 @@ struct nsk_trace_status {
 #define NSK_TRACE_READ      3   /* a: cpu, b: struct trace_record *, c: how many: the newest, oldest first; returns the count */
 #define NSK_TRACE_TRIGGER   4   /* a: event, b: value its `a` must have (0xffffffff: any), c: records to add after it.
                                    a | NSK_TRACE_AT_LEAST: `a` at least the value. Tracing must be running */
-#define NSK_TRACE_USER_EVENT 5  /* a, b: into a TRACE_USER record */
+#define NSK_TRACE_USER_EVENT 5  /* a: event code, b, c: values, into a TRACE_USER record */
 #define NSK_TRACE_GET_NAMES 6   /* a: struct nsk_trace_name[NSK_TRACE_NAMES]: the threads that ran since the start */
+#define NSK_TRACE_USER_STRING 7 /* a: event code, b: text, c: its length (at most NSK_TRACE_STRING_MAX bytes are kept),
+                                   into TRACE_USER_STRING records, one for each 8 bytes, on one CPU one after another */
 #define NSK_TRACE_AT_LEAST  0x100
+#define NSK_TRACE_STRING_MAX  96
+#define NSK_TRACE_STRING_LAST 0x80000000u
+#define NSK_TRACE_USER_CODE(a) ((a) & 0xffffu)
+#define NSK_TRACE_USER_PART(a) (((a) >> 16) & 0x7fffu)
 
 #define NSK_TRACE_UNSEEN    255 /* while following a process: this thread is not recorded (any more) */
 #define NSK_TRACE_NAMES     256
@@ -97,8 +105,9 @@ struct nsk_trace_name { uint32_t tid, pid; char name[16]; };   /* tid 0: an empt
 #include "neutrino.h"
 static inline long nsk_trace(int op, long a, long b, long c)
 { return __kercall(__KER_NSK_TRACE, op, a, b, c, 0); }
-static inline void nsk_trace_user(unsigned a, unsigned b)
-{ nsk_trace(NSK_TRACE_USER_EVENT, (long)a, (long)b, 0); }
+/* A mark of your own: event code (0-1023) and two values. <sys/trace.h> has QNX's names for this. */
+static inline void nsk_trace_user(unsigned code, unsigned a, unsigned b)
+{ nsk_trace(NSK_TRACE_USER_EVENT, (long)code, (long)a, (long)b); }
 #endif
 #ifdef __cplusplus
 }
