@@ -68,7 +68,7 @@ $(O)/%.c.o: %.c include/*.h boards/$(BOARD).h
 
 # Programs that run at EL0, loaded from /proc/boot in the image filesystem.
 # They may use only include/neutrino.h (kernel calls), not kernel functions.
-USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag gpio devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect skeleton santa trace tracemark hello_tracemark diskbench memfill
+USER_PROGS  := sh hello threads crash utest smptest devc-ser devtest kitty telnetd nettest board pdebug dumper fpbench relay probe rp1diag jtag gpio devusb gemstat io-usb devu-uvc wittypi devc-serusb gps nsk_fbdraw devu-kbd devthames devrocket net_run detect skeleton santa trace tracemark hello_tracemark diskbench memfill spiprobe
 # rkboard is the ROCK 5B's board server: /dev/board, the shell's "clock"
 ifeq ($(BOARD),rock5b)
 USER_PROGS  += rkboard
@@ -121,7 +121,8 @@ USER_BINS   += $(O)/user/sshd
 # io-spi of QNX's SPI framework
 I2C_OBJS    := $(O)/user/i2c/master.o $(O)/user/i2c/rp1.o
 SPI_OBJS    := $(O)/user/spi/io-spi.o $(O)/user/spi/rp1.o
-USER_BINS   += $(O)/user/i2c-rp1 $(O)/user/spi-rp1
+SPI4_OBJS   := $(O)/user/spi/io-spi.o $(O)/user/spi/bcm2835.o
+USER_BINS   += $(O)/user/i2c-rp1 $(O)/user/spi-rp1 $(O)/user/spi-bcm2835
 
 # Wi-Fi (Pi 5): the CYW43455's driver (user/wifi), linked into io-net and
 # into wifi-test, which tries the chip on its own
@@ -181,6 +182,7 @@ endif
 include cxx.mk
 # Rockchip's RKNN runtime loaded into an NSK program: user/solib, rknn_load
 include rknn.mk
+include a121.mk
 
 # Image filesystem: packed from the ifs/ directory, or given with IFS=path
 # (for example an image made by QNX's own mkifs).
@@ -240,6 +242,10 @@ $(O)/user/i2c-rp1: $(I2C_OBJS) $(USER_LIB) user/user.ld
 $(O)/user/spi-rp1: $(SPI_OBJS) $(USER_LIB) user/user.ld
 	@echo "  USER spi-rp1 (with io-spi)"
 	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(SPI_OBJS) $(USER_LIB)
+
+$(O)/user/spi-bcm2835: $(SPI4_OBJS) $(USER_LIB) user/user.ld
+	@echo "  USER spi-bcm2835 (with io-spi)"
+	@$(LD) -nostdlib -z max-page-size=4096 -T user/user.ld -o $@ $(SPI4_OBJS) $(USER_LIB)
 
 $(O)/user/lib/%.o: user/lib/%.c $(USER_DEPS)
 	@mkdir -p $(O)/user/lib

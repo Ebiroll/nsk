@@ -253,7 +253,8 @@ static void stream_stop(struct stream *st)
     st->running = 0;
     stream_pace();
     command(0, 0, 15u << 10 | st->dci << 16 | (uint32_t)st->d->slot << 24, 0);   /* Stop Endpoint */
-    control(st->d, 0x02, 1, 0, st->ep, 0, 0);
+    if (!st->d->int_mps[st->dci])                               /* an interrupt endpoint is only left alone */
+        control(st->d, 0x02, 1, 0, st->ep, 0, 0);
     stream_answer(st);
 }
 
@@ -360,6 +361,8 @@ static void serve(int rcvid, const struct _msg_info *info, union srv_msg *msg)
         if (!in)
             memcpy(data, msg->m.data, m->len);
         r = control(d, m->rt, m->req, m->value, m->index, (uint16_t)m->len, m->len ? data : 0);
+        if (r >= 0 && m->rt == 0x00 && m->req == 9)
+            d->reconfigured = ~0u;                              /* SET_CONFIGURATION: see add_endpoint */
         if (r)
             MsgError(rcvid, EIO);
         else

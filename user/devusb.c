@@ -165,6 +165,8 @@ struct dev {
     uint64_t out_phys;
     uint32_t eps;                       /* xHCI: endpoints configured, a bit per context index */
     uint16_t int_mps[32];               /* an interrupt endpoint's packet size, by context index; 0: bulk */
+    uint32_t reconfigured;              /* endpoints, by context index, whose sequence number the device has set
+                                           back since they were configured: SET_CONFIGURATION does that to all */
     int addr;                           /* EHCI: the USB address */
     volatile uint32_t *qh;              /* EHCI: its endpoint 0 queue head */
     uint64_t qh_phys;
@@ -617,7 +619,12 @@ static void walk_hub(struct dev *hub, int depth)
 {
     uint8_t d[16];
     uint16_t type = hub->speed >= 4 ? 0x2a : 0x29;
-    if (get_descriptor(hub, (uint8_t)type, 0, 0, d, hub->speed >= 4 ? 12 : 9) || d[2] == 0) {
+    const uint16_t len = hub->speed >= 4 ? 12 : 9;
+    memset(d, 0, sizeof(d));
+    /* The hub descriptor is a class request (0xa0). Some hubs also answer the
+     * standard one (0x80); the Pi 4's VIA hub does not. */
+    if ((control(hub, 0xa0, 6, (uint16_t)(type << 8), 0, len, d) || d[2] == 0) &&
+        (get_descriptor(hub, (uint8_t)type, 0, 0, d, len) || d[2] == 0)) {
         printf("devusb: hub descriptor unreadable\n");
         return;
     }
@@ -900,6 +907,31 @@ static int add_endpoint(struct dev *d, unsigned address, unsigned mps, unsigned 
         r->trb[NTRB - 1].control = TRB_LINK << 10 | 1u << 1 | 0;
     } else if (ring_init(r))
         return -ENOMEM;
+    if (interval && (d->eps & (1u << dci)) && !(d->reconfigured & (1u << dci))) {
+        /* An interrupt endpoint that is configured already stays configured:
+         * dropping and adding it sets the controller's sequence number back
+         * but not the device's, and every transfer after that is an error
+         * (seen with the L515's motion sensor; its endpoint does not take
+         * CLEAR_FEATURE(halt) as a bulk one does). Stopped, with the ring
+         * from its start, it goes on where it was. A halted one had an
+         * error: there both sides start again. And after the driver's
+         * SET_CONFIGURATION the device starts from zero: then the endpoint
+         * is dropped and added below, as a bulk one. */
+        unsigned state = ctx(d->out, dci)[0] & 7;
+        if (state == 1)
+            command(0, 0, 15u << 10 | dci << 16 | (uint32_t)d->slot << 24, 0);      /* Stop Endpoint */
+        else if (state == 2) {
+            command(0, 0, 14u << 10 | dci << 16 | (uint32_t)d->slot << 24, 0);      /* Reset Endpoint */
+            control(d, 0x02, 1, 0, (uint16_t)address, 0, 0);
+        }
+        int code = command(r->phys | 1, 0, 16u << 10 | dci << 16 | (uint32_t)d->slot << 24, 0);   /* Set TR Dequeue Pointer */
+        if (code != 1) {
+            printf("devusb: endpoint %02x: cannot start its ring again (code %d, state %u)\n", address, code, state);
+            return -EIO;
+        }
+        d->int_mps[dci] = (uint16_t)mps;
+        return 0;
+    }
     static uint64_t in_phys;
     static volatile uint8_t *in;
     if (!in)
@@ -916,6 +948,7 @@ static int add_endpoint(struct dev *d, unsigned address, unsigned mps, unsigned 
     if (d->eps & (1u << dci))
         ctx(in, 0)[0] = 1u << dci;
     d->eps |= 1u << dci;
+    d->reconfigured &= ~(1u << dci);
     ctx(in, 0)[1] = 1u | 1u << dci;                            /* the slot, and this endpoint */
     slot_context(ctx(in, 1), d, entries);
     volatile uint32_t *c = ctx(in, 1 + dci);
@@ -1862,8 +1895,20 @@ static void xhci_ports(void)
             wr32(op, PORTSC(i), (v & PS_KEEP) | PS_PP);        /* power the port */
     }
     usleep(1000000);                                            /* USB 3 receiver detection takes a while */
-    for (unsigned i = 0; i < max_ports; i++) {
+    /* Two rounds: first the ports with a USB 3 link or one being trained,
+     * then the others. A device with both kinds of link (a camera behind
+     * the Pi 4's USB 2 hub, say) must get its USB 3 link before it is
+     * found and addressed on the USB 2 side, or it stays there. */
+    static uint8_t done_port[64];
+    memset(done_port, 0, sizeof(done_port));
+    for (unsigned round = 0, i = 0; round < 2; i = ++i < max_ports ? i : (round++, 0)) {
+        if (i >= max_ports || i >= sizeof(done_port) || done_port[i])
+            continue;
         uint32_t v = rd32(op, PORTSC(i));
+        const int usb3 = ((v & PS_CCS) && PS_SPEED(v) >= 4) || (!(v & PS_CCS) && PS_PLS(v) != 5 && PS_PLS(v) != 4);
+        if (round == 0 && !usb3)
+            continue;
+        done_port[i] = 1;
         printf("devusb: port %u: PORTSC %08x (%s, power %s, link state %u, speed %s)\n", i + 1, v,
                (v & PS_CCS) ? "device connected" : "nothing connected", (v & PS_PP) ? "on" : "off",
                PS_PLS(v), speed_name((int)PS_SPEED(v)));

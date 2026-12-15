@@ -820,7 +820,7 @@ static int spi_dev_open(unsigned devno)
     snprintf(path, sizeof(path), "/dev/io-spi/spi0/dev%u", devno);
     int fd = open(path, O_RDWR);
     if (fd < 0)
-        printf("spi: no %s: not in spi.conf, or the driver is not running (Pi 5: runio spi-rp1 0x1c00050000)\n", path);
+        printf("spi: no %s: not in spi.conf, or the driver is not running (start spi)\n", path);
     return fd;
 }
 
@@ -1038,10 +1038,21 @@ static void spi(char *arg)
 {
     unsigned v[66], n = 0;
     char *op = strtok(arg, " "), *word;
-    while ((word = strtok(0, " ")) && n < 66)
+    int shown_radar = 0;
+    while ((word = strtok(0, " ")) && n < 66) {
+        shown_radar |= !strcmp(word, "radar");
         v[n++] = (unsigned)strtoul(word, 0, 0);
+    }
     spi_devinfo_t info;
     int fd, e;
+    if (op && (!strcmp(op, "show") || !strcmp(op, "pins"))) {
+        /* where to connect: the header's picture in a kitty terminal, a table in any (gpio.c) */
+        char what[32];
+        snprintf(what, sizeof(what), "%s%s", strcmp(op, "show") ? "" : "show ", shown_radar ? "radar" : "spi-pins");
+        if (launch_args("gpio", 0, 0, NSK_RUN_IO, what) <= 0)
+            printf("spi: cannot start /proc/boot/gpio\n");
+        return;
+    }
     if (op && !strcmp(op, "loopback")) {
         /* the controller's output joined to its input inside: every byte must come back, and in the time its speed says */
         static uint8_t out[1000], in[1000];
@@ -1107,7 +1118,9 @@ static void spi(char *arg)
         }
         close(fd);
     } else {
-        printf("spi info                           the devices of spi.conf and their settings\n"
+        printf("spi show [radar]                   a picture of the pins to connect (kitty terminal); spi pins: as text only\n"
+               "                                   radar: an Acconeer A121 board with its ENABLE and INTERRUPT wires\n"
+               "spi info                           the devices of spi.conf and their settings\n"
                "spi loopback [Hz]                  test the controller, no wires needed\n"
                "spi <devno> <byte>...              send the bytes to dev0 (CE0) or dev1 (CE1), print what came back\n"
                "spi speed <devno> <Hz> [mode 0-3]  numbers as in C: 0x9f or 159\n");
@@ -1423,6 +1436,19 @@ static void start_rp1(const char *what)
         } else {
             printf("start: usb failed (%d)\n", pid);
         }
+        return;
+    }
+    if (!rp1 && n > 0 && !strcmp(what, "spi")) {     /* a Raspberry Pi 4: SPI0, the same pins */
+        if ((fd = open("/dev/io-spi/spi0/dev0", O_RDWR)) >= 0) {
+            close(fd);
+            printf("start: spi is running already\n");
+            return;
+        }
+        pid = nsk_run_io("/proc/boot/spi-bcm2835", 0xfe204000L, 0);
+        if (pid <= 0)
+            printf("start: spi failed (%d)\n", pid);
+        else if (!scripted)
+            printf("started spi (pid %d)\n", pid);
         return;
     }
     if (!rp1) {

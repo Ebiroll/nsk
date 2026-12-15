@@ -24,6 +24,7 @@ SOURCES = {
     "i2c-rp1": "user/i2c/rp1.c",
     "wifi-test": "user/wifi/wifi-test.c",
     "spi-rp1": "user/spi/rp1.c",
+    "spi-bcm2835": "user/spi/bcm2835.c",
 }
 
 

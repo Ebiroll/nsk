@@ -116,7 +116,7 @@ static uint32_t request_sense(void)
 
 /* The mass storage interface in a configuration descriptor: its two bulk
  * endpoints, their packet sizes and (USB 3) bursts. */
-struct found_if { uint8_t config, in, out; unsigned in_mps, out_mps, in_burst, out_burst; };
+struct found_if { uint8_t config, in, out, uas; unsigned in_mps, out_mps, in_burst, out_burst; };
 
 static int find_interface(const uint8_t *cfg, unsigned total, struct found_if *f)
 {
@@ -124,6 +124,9 @@ static int find_interface(const uint8_t *cfg, unsigned total, struct found_if *f
     uint8_t last = 0;
     memset(f, 0, sizeof(*f));
     f->config = cfg[5];
+    for (unsigned at = 0; at + 2 <= total && cfg[at]; at += cfg[at])           /* does it offer UAS as well (protocol 0x62)? */
+        if (cfg[at + 1] == 4 && cfg[at] >= 9 && cfg[at + 5] == 8 && cfg[at + 7] == 0x62)
+            f->uas = 1;
     for (unsigned at = 0; at + 2 <= total && cfg[at]; at += cfg[at]) {
         const uint8_t *d = cfg + at;
         if (d[1] == 4) {                        /* interface: class 8, SCSI, bulk-only */
@@ -147,6 +150,7 @@ static int find_interface(const uint8_t *cfg, unsigned total, struct found_if *f
 }
 
 /* Look for a disk on every controller's server and make it ours. */
+static int offers_uas;
 static int find_disk(int controller, struct found_if *f)
 {
     static uint8_t cfg[1024];
@@ -165,6 +169,7 @@ static int find_disk(int controller, struct found_if *f)
             (total = le16(cfg + 2)) <= sizeof(cfg) &&
             usbd_control(usb, list[i].dev, 0x80, 6, 2 << 8, 0, cfg, (uint16_t)total) >= 0 &&
             !find_interface(cfg, total, f)) {
+            offers_uas = f->uas;
             dev = list[i].dev;
             found = list[i];
             return 0;
@@ -236,8 +241,9 @@ int sd_init(uint64_t reg_base, uint32_t clock_hz)
     char vendor[9], product[17];
     memcpy(vendor, inq + 8, 8), vendor[8] = 0;
     memcpy(product, inq + 16, 16), product[16] = 0;
-    printf(ME ": %04x:%04x \"%s\" \"%s\", %lu MB, %s speed, on /dev/io-usb%d\n", found.vendor, found.product, vendor,
-           product, (unsigned long)(sectors / 2048), found.speed == 4 ? "super" : found.speed == 3 ? "high" : "full", c);
+    printf(ME ": %04x:%04x \"%s\" \"%s\", %lu MB, %s speed, bulk-only%s, on /dev/io-usb%d\n", found.vendor, found.product,
+           vendor, product, (unsigned long)(sectors / 2048), found.speed == 4 ? "super" : found.speed == 3 ? "high" : "full",
+           offers_uas ? " (it offers UAS too, which is not used)" : " (it offers no UAS)", c);
     return 0;
 }
 

@@ -25,7 +25,7 @@ What differs from QNX:
 
 ## The drivers
 
-init starts both on the Pi 5; `use i2c-rp1` and `use spi-rp1` say the same in short.
+On the Pi 4, `start spi` starts `spi-bcm2835` (`user/spi/bcm2835.c`): the same framework and pins on the BCM2711's SPI0, polled, with the clock from an assumed 500 MHz core clock and no loopback inside the controller (`spi loopback` needs a wire from pin 19 to pin 21). init starts both on the Pi 5; `use i2c-rp1` and `use spi-rp1` say the same in short.
 
 | name | controller | header pins |
 |---|---|---|
