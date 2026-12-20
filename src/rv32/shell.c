@@ -210,6 +210,9 @@ void shell_command(char *line)
     char *text = split(arg);
     int rc = 0;
     if (!strcmp(line, "threads")) DebugThreads();
+#ifdef NSK_TFLM
+    else if (!strcmp(line, "digits")) rc = accel_digits();
+#endif
     else if (!strcmp(line, "accel")) rc = accel_test();
 #ifdef ESP32SIM_RAW_PSRAM
     else if (!strcmp(line, "wifi")) rc = wifi_join(arg);
@@ -247,6 +250,9 @@ void shell_command(char *line)
 #endif
 #ifdef ESP32SIM_RAW_PSRAM
                  " wifi"
+#endif
+#ifdef NSK_TFLM
+                 " digits"
 #endif
                  "\n");
     if (rc < 0) kprintf("error %d\n", rc);

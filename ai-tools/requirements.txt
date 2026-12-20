@@ -1,0 +1,5 @@
+ai-edge-litert==2.5.0
+flatbuffers==26.12.11
+numpy==2.5.5
+scikit-learn==1.10.0
+tflite==2.18.0

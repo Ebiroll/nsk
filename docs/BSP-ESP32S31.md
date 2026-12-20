@@ -25,6 +25,7 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test` | esp32sim's Mosaico model with a separate simulator image. Defaults to the interpreter. Set `SIM_FLAGS=` to allow JIT. |
 | `test-both` | Both emulator tests, including UART0 command injection and response checks. |
 | `report` | Run esp-emu, report heap availability and calculate the raw NOR space above the image for profiles with a known capacity. |
+| `test-ai` | Run the [optional TFLite Micro digit classifier](../ai-tools/README.md) on esp-emu after `ai-tools/setup.sh`. |
 | `test-panel` | Exercise virtual Wi-Fi and the Mosaico display in esp32sim. Save the captured frame in `build/esp32s31/panel.png`. |
 | `test-sd` | Build the SD host profile, write a file on a fresh 64 MiB FAT32 card, check the FSInfo free count and filesystem, then reboot read-only and read the file. Requires dosfstools. |
 
@@ -82,7 +83,7 @@ The [S31 datasheet, section 4.1.1.1](https://documentation.espressif.com/esp32-s
 
 Run `accel` at the shell to repeat the arithmetic checks. The normal image prints `CPU1 XespV INT8 dense and INT16 DSP OK`. The esp32sim 0.4.0 interpreter traps on `esp.zero.xacc`, so its separate image explicitly selects scalar arithmetic. The normal image requires S31 XespV hardware or Espressif's emulator.
 
-The `accel` worker owns Q0, Q1 and XACC. It runs only on [HP CPU1](https://github.com/espressif/esp-idf/blob/master/components/riscv/vectors.S) and receives synchronous NSK messages from threads on either hart. It can be preempted because no other code, including interrupt handlers, uses PIE registers. Keep direct PIE instructions confined to this worker. The assembly in `src/rv32/xespv.S` uses [Espressif's XespV 2.2 instruction encodings](https://github.com/espressif/binutils-gdb/blob/esp-binutils-2_45/include/opcode/riscv-opc.h) so the normal Clang build still works.
+The `accel` worker owns PIE state and, in the optional AI build, the hardware loop registers. It runs only on [HP CPU1](https://github.com/espressif/esp-idf/blob/master/components/riscv/vectors.S) and receives synchronous NSK messages from threads on either hart. It can be preempted because no other code, including interrupt handlers, uses PIE registers. Keep direct PIE instructions confined to this worker. The assembly in `src/rv32/xespv.S` uses [Espressif's XespV 2.2 instruction encodings](https://github.com/espressif/binutils-gdb/blob/esp-binutils-2_45/include/opcode/riscv-opc.h) so the normal Clang build still works.
 
 Include `s31_accel.h` from an S31 thread after boot. All three functions return zero on success or a negative error. Inputs and outputs are shared pointers. Keep them valid until the call returns, avoid overlapping outputs and leave IPC timeouts disarmed.
 
@@ -95,6 +96,12 @@ Include `s31_accel.h` from an S31 thread after boot. All three functions return 
 Use 16-byte aligned inputs and pad weight rows to a multiple of 16 bytes for vector loads. Other naturally aligned inputs and trailing elements use scalar arithmetic. The worker combines partial sums in 64 bits before the signed 40-bit accumulator can overflow. Results are raw sums. The caller handles bias, scaling and activation.
 
 Boot checks both cores as clients and places one client's data in PSRAM when available. `make BOARD=esp32s31 test-both` exercises both backends, including negative values, a padded dense layer, a scalar tail and a sum exceeding 40 bits. Emulator results establish functional behavior only. Measure performance on the physical board, especially for short requests where IPC may dominate.
+
+## Optional inference and audio
+
+The [INT8 image test](../ai-tools/README.md) uses `AI_DEMO=1` and the `digits` command. It adds TensorFlow Lite Micro and ESP-NN to a separate image in `build/esp32s31-ai/`. All models and inputs stay outside the IFS.
+
+The [Mosaico V1.0 guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide_v1.0.html) lists an onboard LMA2718B331-OE1 microphone connected to the ES8311 codec at I2C address 0x19. Audio capture needs codec configuration and I2S receive support. Neither is implemented yet.
 
 ## Before testing a board
 

@@ -6,6 +6,10 @@ ifneq ($(KIT),$(notdir $(KIT)))
 $(error Expected a kit name from boards/s31)
 endif
 OUT := build/$(BOARD)$(if $(filter-out mosaico,$(KIT)),-$(KIT))
+S31_LINKER := lld
+ifeq ($(AI_DEMO),1)
+OUT := $(OUT)-ai
+endif
 PROFILE := boards/s31/$(KIT).h
 FAT := third_party/fatfs
 IFS ?= $(OUT)/nsk.ifs
@@ -23,6 +27,9 @@ FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-dat
          -include $(PROFILE) -DIFS_FILE='"$(IFS)"'
 .PHONY: all clean run test test-esp-emu test-both test-sizes
 all: $(OUT)/nsk.bin
+ifeq ($(AI_DEMO),1)
+include ai-tools/runtime.mk
+endif
 
 $(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print)
 	mkdir -p $(OUT)
@@ -31,7 +38,7 @@ $(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print)
 $(OUT)/esp32sim.elf: FLAGS += -DESP32SIM_RAW_PSRAM
 $(OUT)/nsk.elf $(OUT)/esp32sim.elf: $(SRC) $(IFS) $(PROFILE) user/fbfont.h user/fs/ffconf.h $(FAT)/ff.h $(FAT)/diskio.h $(wildcard include/*.h) boards/esp32s31.h src/rv32/build.mk src/rv32/link.ld
 	mkdir -p $(OUT)
-	clang -fuse-ld=lld $(FLAGS) -Wl,--gc-sections,--no-relax,-T,src/rv32/link.ld $(SRC) -o $@
+	clang -fuse-ld=$(S31_LINKER) $(FLAGS) -Wl,--gc-sections,--no-relax,-T,src/rv32/link.ld $(SRC) -o $@
 	llvm-size $@
 $(OUT)/%.bin: $(OUT)/%.elf
 	$(ESPTOOL) --chip esp32s31 elf2image -o $@ $<
@@ -117,3 +124,7 @@ report: test-esp-emu
 	@mib=$$(awk '$$2=="FLASH_MIB" {print $$3}' $(PROFILE)); size=$$(wc -c <$(OUT)/nsk.bin); \
 	echo "ROM image $$size bytes"; \
 	if test -n "$$mib"; then echo "NOR bytes beyond image $$((mib * 1048576 - 8192 - size))"; fi
+
+.PHONY: test-ai
+test-ai:
+	$(MAKE) BOARD=esp32s31 AI_DEMO=1 digits-test

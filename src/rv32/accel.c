@@ -66,6 +66,16 @@ static int execute(const struct job *j)
     return 0;
 }
 
+#ifdef NSK_TFLM
+extern int run_digits(void);
+
+int accel_digits(void)
+{
+    struct job j = { .width = 0 };
+    return MsgSend(connection, &j, sizeof(j), 0, 0);
+}
+#endif
+
 static void *worker(void *arg)
 {
     int pinned = nsk_runmask(2) >= 0 && nsk_cpu() == 1;
@@ -74,6 +84,17 @@ static void *worker(void *arg)
         struct _msg_info info;
         int id = MsgReceive((int)arg, &j, sizeof(j), &info);
         if (id <= 0) continue;
+#ifdef NSK_TFLM
+        if (pinned && info.srcmsglen == sizeof(j) && !j.width) {
+            /* ESP-NN uses both XespV and hardware loops. No interrupt
+             * handler or other thread may use either extension. */
+            __asm__ volatile("csrwi 0x7f2,1; csrwi 0x7f1,1" ::: "memory");
+            int status = run_digits();
+            __asm__ volatile("csrwi 0x7f1,0; csrwi 0x7f2,0" ::: "memory");
+            MsgReply(id, status, 0, 0);
+            continue;
+        }
+#endif
         int rc = !pinned ? -ENODEV :
                  info.srcmsglen != sizeof(j) ? -EINVAL : execute(&j);
         MsgReply(id, rc, 0, 0);
@@ -90,6 +111,9 @@ int accel_start(void)
         return connection;
     }
     struct _thread_attr attr = { .__stacksize = MIN_STACK };
+#ifdef NSK_TFLM
+    attr.__stacksize = 8192;
+#endif
     int tid = ThreadCreate(0, worker, (void *)ch, &attr);
     if (tid < 1) {
         ConnectDetach(connection);
