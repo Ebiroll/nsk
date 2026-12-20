@@ -40,6 +40,7 @@ cat /etc/issue
 ls /dev
 write /dev/ser1 hello
 write /dev/null discarded
+accel
 free
 threads
 uptime
@@ -75,7 +76,25 @@ The boot checks include thread migration, 256 shared-memory exchanges, 32 cross-
 
 The RV32IMAC build uses the ILP32 ABI with Zicsr. ECALL uses a7 for the call number, a0 through a4 for arguments and a0 for the result. Clock calls pass 64-bit values through memory. Sleep takes the low and high halves in a0 and a1. Threads run in machine mode in a shared address space. The limit is 96 threads including the idle threads and monitor. Stack sentinels detect some overflows. Protected processes, guard pages and the ELF user loader remain unported.
 
-The [S31 datasheet, section 4.1.1.1](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf#page=41) lists RV32IMAFC, Zb, Zcb, Zcmp, Zcmt, XespLoop and XespV. Espressif describes [128-bit SIMD on one application core](https://developer.espressif.com/workshops/introduction-to-esp32-s31-with-vision/overview-soc/) for quantized neural networks. The scheduler does not save floating-point or custom extension state. Keep those instructions disabled for now.
+The [S31 datasheet, section 4.1.1.1](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf#page=41) lists RV32IMAFC, Zb, Zcb, Zcmp, Zcmt, XespLoop and XespV. Espressif describes [128-bit SIMD on one application core](https://developer.espressif.com/workshops/introduction-to-esp32-s31-with-vision/overview-soc/) for quantized neural networks. NSK reserves XespV for one service. Floating-point and arbitrary per-thread coprocessor contexts remain unsupported.
+
+## AI and DSP acceleration
+
+Run `accel` at the shell to repeat the arithmetic checks. The normal image prints `CPU1 XespV INT8 dense and INT16 DSP OK`. The esp32sim 0.4.0 interpreter traps on `esp.zero.xacc`, so its separate image explicitly selects scalar arithmetic. The normal image requires S31 XespV hardware or Espressif's emulator.
+
+The `accel` worker owns Q0, Q1 and XACC. It runs only on [HP CPU1](https://github.com/espressif/esp-idf/blob/master/components/riscv/vectors.S) and receives synchronous NSK messages from threads on either hart. It can be preempted because no other code, including interrupt handlers, uses PIE registers. Keep direct PIE instructions confined to this worker. The assembly in `src/rv32/xespv.S` uses [Espressif's XespV 2.2 instruction encodings](https://github.com/espressif/binutils-gdb/blob/esp-binutils-2_45/include/opcode/riscv-opc.h) so the normal Clang build still works.
+
+Include `s31_accel.h` from an S31 thread after boot. All three functions return zero on success or a negative error. Inputs and outputs are shared pointers. Keep them valid until the call returns, avoid overlapping outputs and leave IPC timeouts disarmed.
+
+| API | Computation |
+| --- | --- |
+| `s31_dot_i8` | Signed INT8 dot product, 16 samples per vector |
+| `s31_dot_i16` | Signed INT16 dot product, 8 samples per vector |
+| `s31_dense_i8` | Signed INT8 matrix times vector in a single request, with a byte stride between weight rows |
+
+Use 16-byte aligned inputs and pad weight rows to a multiple of 16 bytes for vector loads. Other naturally aligned inputs and trailing elements use scalar arithmetic. The worker combines partial sums in 64 bits before the signed 40-bit accumulator can overflow. Results are raw sums. The caller handles bias, scaling and activation.
+
+Boot checks both cores as clients and places one client's data in PSRAM when available. `make BOARD=esp32s31 test-both` exercises both backends, including negative values, a padded dense layer, a scalar tail and a sum exceeding 40 bits. Emulator results establish functional behavior only. Measure performance on the physical board, especially for short requests where IPC may dominate.
 
 ## Before testing a board
 

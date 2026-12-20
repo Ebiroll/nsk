@@ -22,6 +22,8 @@ int rv_mask_irq(unsigned id);
 int wifi_join(const char *ssid);
 int io_open(const char *path);
 int io_read(int coid, void *data, unsigned len);
+int accel_start(void);
+int accel_test(void);
 int services_start(void);
 void shell_command(char *line);
 int sd_command(const char *op, const char *path, const char *value);

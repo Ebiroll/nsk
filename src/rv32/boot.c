@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "s31_accel.h"
 #define CLOCK_MONOTONIC 2
 
 #define CHECK(expr) do { \
@@ -212,6 +213,24 @@ static void test_smp(void)
     kprintf("2 CPUs online, shared memory OK\n");
 }
 
+/* Submit distinct jobs from each hart to the same worker. When available,
+ * put CPU1's client buffers and reply on its external stack. */
+static void *accel_client(void *arg)
+{
+    unsigned hart = (uintptr_t)arg;
+    CHECK(nsk_runmask(1u << hart) >= 0);
+    _Alignas(16) int8_t samples[256];
+    if (hart && ram_bytes) CHECK((uintptr_t)samples >= PSRAM_BASE);
+    for (int i = 1; i <= 8; ++i) {
+        int value = hart ? -2*i : i;
+        memset(samples, value, sizeof(samples));
+        int64_t result;
+        CHECK(s31_dot_i8(samples, samples, sizeof(samples), &result) == 0);
+        CHECK(result == 256 * value * value);
+    }
+    return 0;
+}
+
 static void *test(void *arg)
 {
     CHECK(nsk_runmask(2) == 3);
@@ -251,6 +270,14 @@ static void *test(void *arg)
     CHECK(ChannelDestroy(channel) == 0);
     CHECK(ifs_init() == 0);
     CHECK(services_start() == 0);
+    CHECK(accel_start() == 0);
+    CHECK(accel_test() == 0);
+    struct _thread_attr attr = { .__stacksize = ram_bytes ? 512 * 1024 : DEFAULT_STACK };
+    int client = ThreadCreate(0, accel_client, (void *)1, &attr);
+    CHECK(client > 0);
+    accel_client(0);
+    CHECK(ThreadJoin(client, 0) == 0);
+    kprintf("Dual-core accelerator clients OK\n");
     kprintf("Mounted IFS (%u bytes) on %s\n", ifs_size(), KIT_NAME);
     char startup[] = "cat /etc/motd";
     shell_command(startup);

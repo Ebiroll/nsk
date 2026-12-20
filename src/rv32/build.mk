@@ -16,7 +16,7 @@ ESP_EMU ?= $(or $(wildcard $(TOOLS)/esp-emu),esp-emu)
 PSRAM_MB ?= 16
 ROM ?= $(wildcard $(TOOLS)/esp32s31_rev0_rom.elf)
 SIM_FLAGS ?= --no-jit
-SRC := src/kernel.c src/ifs.c src/ifs_blob.S $(FAT)/ff.c $(FAT)/ffunicode.c src/lib.c src/kmalloc.c src/kprintf.c $(wildcard src/rv32/*.c) src/rv32/start.S
+SRC := src/kernel.c src/ifs.c src/ifs_blob.S $(FAT)/ff.c $(FAT)/ffunicode.c src/lib.c src/kmalloc.c src/kprintf.c $(wildcard src/rv32/*.c) src/rv32/start.S src/rv32/xespv.S
 FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=0 \
          -ffreestanding -nostdlib -Os -g -Wall -ffunction-sections -fdata-sections \
          -Iinclude -Iuser/fs -I$(FAT) -idirafter user/include -include boards/esp32s31.h \
@@ -52,7 +52,7 @@ test-sizes:
 
 test-esp-emu: $(OUT)/flash.bin
 	$(ESP_EMU) $(EMU_ARGS) --timeout 2s \
-	    --inject-on 'nsk> ' --inject 'cat /etc/issue\nls /dev\nwrite /dev/ser1 serial-ok\nthreads\nuptime\n' --exit-on ' ms' \
+	    --inject-on 'nsk> ' --inject 'cat /etc/issue\nls /dev\nwrite /dev/ser1 serial-ok\naccel\nthreads\nuptime\n' --exit-on ' ms' \
 	    >$(OUT)/esp-emu.log 2>&1 || { cat $(OUT)/esp-emu.log; exit 1; }
 	@cat $(OUT)/esp-emu.log
 	@test "$$(grep -c '^Welcome to NSK' $(OUT)/esp-emu.log)" -eq 2
@@ -62,6 +62,8 @@ test-esp-emu: $(OUT)/flash.bin
 	@grep -q '^2 CPUs online, shared memory OK' $(OUT)/esp-emu.log
 	@grep -q '^NSK ESP32-S31 PASS' $(OUT)/esp-emu.log
 	@grep -q 'monitor .*RUNNING' $(OUT)/esp-emu.log
+	@grep -q '^Dual-core accelerator clients OK' $(OUT)/esp-emu.log
+	@test "$$(grep -c '^CPU1 XespV INT8 dense and INT16 DSP OK' $(OUT)/esp-emu.log)" -eq 2
 	@grep -Eq '^uptime [0-9]+ ms' $(OUT)/esp-emu.log
 	@! grep -Eq 'FAIL|^trap |stack overflow' $(OUT)/esp-emu.log
 
@@ -74,6 +76,8 @@ test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	@grep -q '^2 CPUs online, shared memory OK' $(OUT)/test.log
 	@test "$$(grep -c '^NSK ESP32-S31 PASS' $(OUT)/test.log)" = 1
 	@grep -q 'monitor .*RUNNING' $(OUT)/test.log
+	@grep -q '^Dual-core accelerator clients OK' $(OUT)/test.log
+	@test "$$(grep -c '^CPU1 scalar fallback INT8 dense and INT16 DSP OK' $(OUT)/test.log)" -eq 2
 	@grep -Eq '^uptime (9[0-9]|10[0-9]) ms' $(OUT)/test.log
 	@! grep -Eq 'FAIL|^trap |stack overflow|[1-9][0-9]* (unmodelled peripheral registers|peripheral registers whose model refused)' $(OUT)/test.log
 

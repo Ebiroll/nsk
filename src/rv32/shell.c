@@ -210,6 +210,7 @@ void shell_command(char *line)
     char *text = split(arg);
     int rc = 0;
     if (!strcmp(line, "threads")) DebugThreads();
+    else if (!strcmp(line, "accel")) rc = accel_test();
 #ifdef ESP32SIM_RAW_PSRAM
     else if (!strcmp(line, "wifi")) rc = wifi_join(arg);
 #endif
@@ -240,7 +241,7 @@ void shell_command(char *line)
         }
     }
 #endif
-    else kprintf("commands: ls cat echo write free threads uptime help"
+    else kprintf("commands: ls cat echo write accel free threads uptime help"
 #ifdef LCD_RESET
                  " fill"
 #endif
