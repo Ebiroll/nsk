@@ -7,9 +7,16 @@
 /* The start of PSRAM holds the running program, linked for this address. */
 #define PROGRAM_BASE PSRAM_BASE
 #define PROGRAM_SIZE 0x100000u
+/* After it, if flash holds one, the network process: io-net with the Wi-Fi
+ * driver, linked for NET_BASE, with data in the SRAM below the kernel too. */
+#define NET_BASE (PROGRAM_BASE + PROGRAM_SIZE)
+#define NET_SIZE 0x200000u
+#define NET_SRAM 0x2f000000u
+#define NET_SRAM_SIZE 0x10000u
+#define NET_FLASH 0x100000u
 #ifndef __ASSEMBLER__
 unsigned kheap_internal_free(void);
-void kheap_add_psram(unsigned bytes);
+void kheap_add_psram(unsigned start, unsigned bytes);
 unsigned rv_psram_init(void);
 void rv_psram_access(void);
 void *kmalloc_psram(unsigned n);
@@ -27,7 +34,9 @@ int rv_attach(int irq, int edge);
 int rv_mask_irq(unsigned id);
 #endif
 #ifndef __ASSEMBLER__
-int wifi_join(const char *ssid);
+int wifi_join(const char *ssid);                        /* esp32sim's simulated network */
+int wifi_command(const char *op, char *args);
+int net_present(void);
 int io_open(const char *path);
 int io_read(int coid, void *data, unsigned len);
 int io_close(int coid);
@@ -48,6 +57,7 @@ int rv_thread_create(struct process *p, void *(*fn)(void *), void *arg, const vo
                      int prio, int policy, const char *name);
 /* Programs. All return an errno value below zero on failure. */
 int program_start(const char *cmdline, int stopped);    /* the pid */
+int program_start_net(const void *image, unsigned size);
 int program_running(void);                              /* the pid, or 0 */
 int program_wait(int pid);
 void program_result(int *code, int *signal);

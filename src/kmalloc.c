@@ -39,12 +39,12 @@ size_t kheap_internal_free(void)
 
 /* Add the PSRAM extent before scheduling. Keep internal SRAM first so
  * ordinary thread stacks and synchronization objects stay on chip. */
-void kheap_add_psram(size_t bytes)
+void kheap_add_psram(uintptr_t start, size_t bytes)
 {
     struct blk *last = heap;
     while (last->next)
         last = last->next;
-    struct blk *ext = (void *)(PSRAM_BASE + PROGRAM_SIZE);
+    struct blk *ext = (void *)start;
     *ext = (struct blk){ .size = bytes - sizeof(*ext), .free = 1, .magic = BLK_MAGIC };
     last->next = ext;
     external_size = bytes;

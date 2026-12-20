@@ -1,5 +1,6 @@
 #!/bin/sh
 # Fetch the two build dependencies outside of the IFS. Linux x86-64.
+# With --toolchain-only just the compiler (wifi-tools/setup.sh).
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build/ai build/s31-tools
@@ -12,7 +13,7 @@ fetch() {
 }
 
 rev=131773e66a9860ae88a32bde952676af4615f338
-if [ ! -d "build/ai/esp-tflite-micro-$rev" ]; then
+if [ "${1:-}" != --toolchain-only ] && [ ! -d "build/ai/esp-tflite-micro-$rev" ]; then
     fetch "https://codeload.github.com/espressif/esp-tflite-micro/tar.gz/$rev" \
           e4625243d23be91f7d455cf823279c07f7139547e5e75ab24825ba5a1ae55ee1
     tar -xzf "$tmp/archive" -C "$tmp"

@@ -262,6 +262,8 @@ void shell_command(char *line)
     else if (!strcmp(line, "accel")) rc = accel_test();
 #ifdef ESP32SIM_RAW_PSRAM
     else if (!strcmp(line, "wifi")) rc = wifi_join(arg);
+#elif defined(NSK_WIFI)
+    else if (!strcmp(line, "wifi")) rc = wifi_command(arg, text);
 #endif
     else if (!strcmp(line, "uptime")) kprintf("uptime %llu ms\n", ClockTime()/1000000);
     else if (!strcmp(line, "free")) {
@@ -323,14 +325,14 @@ void shell_command(char *line)
 #ifdef CAM_DATA
                  " camera"
 #endif
-#ifdef ESP32SIM_RAW_PSRAM
-                 " wifi"
-#endif
 #ifdef NSK_TFLM
                  " digits"
 #ifdef MIC_DIN
                  " speech"
 #endif
+#endif
+#if defined(ESP32SIM_RAW_PSRAM) || defined(NSK_WIFI)
+                 " wifi"
 #endif
                  "\n");
     if (rc < 0) kprintf("error %d\n", rc);

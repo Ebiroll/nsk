@@ -22,7 +22,7 @@
 
 runio %C <register base> <irq | driver << 16>
 Base 0: loopback only. The address comes from DHCP.
-On the Raspberry Pi 5 also Wi-Fi, with firmware in /sd/firmware and networks
+On the ESP32-S31 Wi-Fi only. On the Raspberry Pi 5 also Wi-Fi, with firmware in /sd/firmware and networks
 in /sd/wpa_supplicant.conf: see the shell's wifi command.
 #endif
 #include <stdio.h>
@@ -68,6 +68,10 @@ u32_t sys_now(void)
 
 unsigned nsk_rand(void)
 {
+#ifdef WL_ESP
+    uint32_t esp_random(void);
+    return esp_random();            /* the chip has a generator, fed by the radio's noise */
+#endif
     static uint64_t state;
     if (!state)
         state = ClockTime() | 1;
@@ -89,12 +93,14 @@ static const struct driver {
     int      (*irq_setup)(void);    /* for a driver that finds its interrupt itself; else NULL */
     unsigned   irq_flags;
     void     (*tick)(void);     /* once a second, or NULL */
-} drivers[] = {
+} drivers[4] = {
+#ifndef WL_ESP                      /* the ESP32-S31 has Wi-Fi only */
     { "GENET", genet_init, genet_link, genet_send, genet_recv, genet_irq_ack, 0, 0, 0 },   /* Pi 4 */
     { "GEM (in RP1)", gem_init, gem_link, gem_send, gem_recv, gem_irq_ack, gem_irq_setup,
       NSK_INTR_FLAGS_EDGE, 0 },                                                            /* Pi 5 */
     { "RTL8125 (PCIe)", rtl8125_init, rtl8125_link, rtl8125_send, rtl8125_recv, rtl8125_irq_ack,
       0, 0, rtl8125_tick },                                                                           /* ROCK 5B */
+#endif
 }, *drv = &drivers[0];
 
 static err_t link_output(struct netif *netif, struct pbuf *p)
@@ -259,7 +265,7 @@ int main(void)
     if (base && drv->init(base, mac) == 0) {
         if (!irq && drv->irq_setup)
             irq = drv->irq_setup();
-        printf("io-net: %s at %lx, ", drv->name, base);
+        printf("io-net: %s at %lx, ", drv->name, (unsigned long)base);
         if (irq)
             printf("irq %d", irq);
         else
@@ -280,17 +286,23 @@ int main(void)
         wired = 1;
     } else {
         if (base)
-            printf("io-net: no %s Ethernet MAC at %lx\n", drv->name, base);
+            printf("io-net: no %s Ethernet MAC at %lx\n", drv->name, (unsigned long)base);
+#ifndef WL_ESP
         printf("io-net: loopback only (127.0.0.1)\n");
+#endif
         base = 0;
     }
     if (nsk_path_attach("/dev/socket", chid) < 0)
         return 2;
 
     pthread_create(&t, 0, ticker, 0);
+#ifdef WL_ESP
+    wifi_init(coid, PULSE_WIFI);
+#else
     /* Wi-Fi: on the Raspberry Pi 5 itself (not QEMU's, which has no such chip) */
     if (drv == &drivers[1] && (__nsk_arg[0] >> 32) == 0x1c)
         wifi_init(coid, PULSE_WIFI);
+#endif
     SchedSet(0, 0, SCHED_RR, 18);
 
     static union {

@@ -1,5 +1,6 @@
 /*
- * Wi-Fi in io-net (Raspberry Pi 5): the interface wl0 on the chip's driver
+ * Wi-Fi in io-net (Raspberry Pi 5, and the ESP32-S31 with the driver in
+ * user/wifi/esp, which needs no polling and no files): the interface wl0 on the chip's driver
  * (user/wifi/wl_sdio.c), and what in QNX is wpa_supplicant: the list of
  * known networks, scanning, choosing one, and the control interface of
  * <wpa_ctrl.h> under /var/run/wpa_supplicant/wlan0. The WPA2 handshake
@@ -40,6 +41,11 @@
 #define MAX_NETS    8
 #define MAX_BSS     48
 #define JOIN_MS     15000           /* from the join to the keys in place */
+#ifdef WL_ESP                       /* the ESP32-S31 (user/wifi/esp): the driver is part of io-net */
+#define RADIO       "the radio"
+#else
+#define RADIO       "the chip"
+#endif
 
 /* ---- state ------------------------------------------------------------------------ */
 
@@ -493,6 +499,7 @@ static void supplicant_step(void)
 
 static void chip_start(void)
 {
+#ifndef WL_ESP
     /* The card's file server may start after io-net: wait for the firmware a while */
     for (int i = 0; i < 100; i++) {
         int fd = open(FW_DIR "/brcmfmac43455-sdio.bin", O_RDONLY);
@@ -507,8 +514,9 @@ static void chip_start(void)
         }
         usleep(100000);
     }
+#endif
     if (wl_start(FW_DIR, verbose)) {
-        snprintf(absent_why, sizeof(absent_why), "the chip did not start");
+        snprintf(absent_why, sizeof(absent_why), RADIO " did not start");
         present = -1;
         return;
     }
@@ -563,7 +571,7 @@ static void *wifi_thread(void *arg)
         wl_poll();
         if (wl_state() == WL_OFF) {             /* the driver gave the chip up */
             present = -1;
-            snprintf(absent_why, sizeof(absent_why), "the chip stopped answering");
+            snprintf(absent_why, sizeof(absent_why), RADIO " stopped answering");
             printf("io-net: Wi-Fi: %s\n", absent_why);
             tell_main();
             continue;
@@ -574,7 +582,11 @@ static void *wifi_thread(void *arg)
             supplicant_step();
             pthread_mutex_unlock(&lock);
         }
+#ifdef WL_ESP
+        usleep(20000);                          /* the driver has threads of its own */
+#else
         usleep(wl_state() == WL_COMPLETED ? 1000 : 5000);
+#endif
     }
     return 0;
 }
@@ -599,7 +611,8 @@ static const char *flags_of(const struct wl_bss *b, char *buf)
     if (b->security & WL_SEC_WPA)
         sprintf(buf + strlen(buf), "[WPA-%s-TKIP]", b->security & WL_SEC_EAP ? "EAP" : "PSK");
     if (b->security & WL_SEC_WPA2)
-        sprintf(buf + strlen(buf), "[WPA2-%s-CCMP]", b->security & WL_SEC_EAP ? "EAP" : "PSK");
+        sprintf(buf + strlen(buf), "[WPA2-%s-CCMP]", b->security & WL_SEC_EAP ? "EAP" :
+                !(b->security & WL_SEC_SAE) ? "PSK" : b->security & WL_SEC_PSK ? "PSK+SAE" : "SAE");
     if (!(b->security & (WL_SEC_WPA | WL_SEC_WPA2)) && b->security)
         strcat(buf, "[WEP]");
     strcat(buf, "[ESS]");
@@ -670,7 +683,7 @@ static size_t command(char *cmd, char *out, size_t size)
             if (current >= 0 && nets[current].open)
                 OUT("pairwise_cipher=NONE\ngroup_cipher=NONE\nkey_mgmt=NONE\n");
             else
-                OUT("pairwise_cipher=CCMP\ngroup_cipher=CCMP\nkey_mgmt=WPA2-PSK\n");
+                OUT("pairwise_cipher=CCMP\ngroup_cipher=CCMP\nkey_mgmt=%s\n", wl_key_mgmt());
         }
         OUT("wpa_state=%s\n", state_name());
         if (wlif_added && netif_is_link_up(&wlif) && !ip4_addr_isany_val(*netif_ip4_addr(&wlif)))

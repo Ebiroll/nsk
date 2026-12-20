@@ -30,7 +30,8 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test-ai` | Run the [optional TFLite Micro digit classifier](../ai-tools/README.md) on esp-emu after `ai-tools/setup.sh`. |
 | `test-media` | Microphone in both emulators, both camera sensors in esp-emu, and the errors without codec or camera module. |
 | `test-speech` | Run [micro_speech](../ai-tools/README.md#micro_speech) on recorded words through the microphone driver in esp-emu. |
-| `test-panel` | Exercise virtual Wi-Fi and the Mosaico display in esp32sim. Save the captured frame in `build/esp32s31/panel.png`. |
+| `test-wifi` | [Wi-Fi](#wi-fi) in esp-emu after `wifi-tools/setup.sh`: WPA3, WPA2 and open networks, wrong passphrases, and files from a web server on the host. |
+| `test-panel` | Exercise esp32sim's virtual Wi-Fi and the Mosaico display in esp32sim. Save the captured frame in `build/esp32s31/panel.png`. |
 | `test-sd` | Build the SD host profile, write a file on a fresh 64 MiB FAT32 card, check the FSInfo free count and filesystem, then reboot read-only and read the file. Requires dosfstools. |
 
 Set `ESPTOOL`, `ESP_EMU`, `ESP32SIM` and `ROM` to override the executables and the path to `esp32s31_rev0_rom.elf`. Logs are in `build/esp32s31/esp-emu.log` and `build/esp32s31/test.log`. Use `make BOARD=esp32s31 clean` to remove only this board's output.
@@ -59,7 +60,7 @@ All profiles provide `/dev/ser1`, `/dev/null` and `/dev/zero`. Select a kit with
 - `generic` leaves display and SD pins alone and makes no assumption about NOR size.
 - `sdhost` targets a separate fixture with a native one-bit SDMMC connection on slot 0. Mosaico has no built-in SD socket. Use `make BOARD=esp32s31 KIT=sdhost run SD_IMAGE=card.img` with a disposable FAT32 image. Try `ls /sd`, `write /sd/check.txt hello` and `cat /sd/check.txt`. Writing replaces the file. Only the shell accesses FatFs, with a fixed date of January 1, 2026 until a wall clock is available. The driver uses an internal SRAM DMA buffer. The repo's FatFs R0.15a includes the [upstream FAT32 FSInfo correction](https://elm-chan.org/fsw/ff/updates.html) at offset 508. The R0.16 directory iteration fix addresses a regression introduced in R0.15b.
 
-The esp32sim image alone provides `wifi nsk-test`. The test joins an open virtual AP and resolves the simulator gateway at 10.0.2.2 by ARP. It does not initialize physical radio hardware or provide WPA, DHCP or TCP/IP.
+In the esp32sim image, `wifi nsk-test` is something else than [Wi-Fi](#wi-fi): it joins an open virtual AP and resolves the simulator gateway at 10.0.2.2 by ARP, without the radio driver, WPA, DHCP or TCP/IP.
 
 ## Boot and memory
 
@@ -68,7 +69,7 @@ U-Boot is optional. The [Linux BSP](https://github.com/espressif/esp-linux-bsp) 
 - `nsk.elf` contains symbols. `nsk.bin` is the esptool image for the ROM bootloader slot at 0x2000. `flash.bin` is the merged image for esp-emu.
 - The entry point is 0x2f010000. The linker leaves 64 KiB at each end of HP SRAM outside NSK's region. Code, data, two 16 KiB trap stacks and the internal heap share the middle 384 KiB.
 - The normal firmware configures octal PSRAM and reads the density from MR2. The memory window starts at 0x50000000. Each 64 KiB page gets its own mapping. Boot writes and verifies tags at both ends of every page to check for aliases. This samples the range and does not exhaustively test every byte. A failed density read or tag check leaves only the internal heap.
-- The allocator prefers SRAM, then uses the verified PSRAM extent, except the first 1 MiB for programs, for allocations including large thread stacks. The heap lock and scheduler state stay internal. Allocator metadata consumes a small part of each extent.
+- The allocator prefers SRAM, then uses the verified PSRAM extent, except the first 1 MiB for programs and, in the Wi-Fi image, the next 2 MiB for `io-net`, for allocations including large thread stacks. The heap lock and scheduler state stay internal. Allocator metadata consumes a small part of each extent.
 - **Simulator only** — esp32sim 0.4.0 supplies raw PSRAM backing on Mosaico but rejects serial mode-register transfers. `esp32sim.bin` uses `ESP32SIM_RAW_PSRAM` to skip those transfers and select the board model's 16 MiB. It still exercises the mapping, page checks and allocator. Only the Espressif emulator tests device density detection. Never flash the simulator variant.
 
 The Mosaico profile assumes [16 MiB SPI NOR](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide_v1.0.html). The report subtracts the 8192-byte boot offset and the exact binary size. It ignores erase-block alignment and any factory partitions. The result is a layout estimate, not a safe write range. The shell's `free` reports currently allocatable heap bytes across both cores.
@@ -81,9 +82,9 @@ Driver IRQ numbers equal 32 plus the matrix source. The BSP allocates CLIC IDs 1
 
 The boot checks include thread migration, 256 shared-memory exchanges, 32 cross-core message round trips, priority inheritance, preemption, TLS, joining, timer pulses, receive timeout and 64-bit realtime. With PSRAM present, a near-capacity allocation backs the shared-memory check. A separate thread migrates with a 512 KiB stack in PSRAM. After `NSK ESP32-S31 PASS`, both test runners verify the UART monitor.
 
-The RV32IMAC build uses the ILP32 ABI with Zicsr. ECALL uses a7 for the call number, a0 through a4 for arguments and a0 for the result. Clock calls pass 64-bit values through memory. Sleep takes the low and high halves in a0 and a1. Threads run in machine mode in a shared address space. The limit is 96 threads including the idle threads and monitor. Stack sentinels detect some overflows. Protected processes, guard pages and the ELF user loader remain unported.
+The RV32IMAC build uses the ILP32 ABI with Zicsr. ECALL uses a7 for the call number, a0 through a4 for arguments and a0 for the result. Clock calls pass 64-bit values through memory. Sleep takes the low and high halves in a0 and a1. Threads run in machine mode in a shared address space. The limit is 96 threads including the idle threads and monitor. Stack sentinels detect some overflows. Protected processes and guard pages remain unported.
 
-The [S31 datasheet, section 4.1.1.1](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf#page=41) lists RV32IMAFC, Zb, Zcb, Zcmp, Zcmt, XespLoop and XespV. Espressif describes [128-bit SIMD on one application core](https://developer.espressif.com/workshops/introduction-to-esp32-s31-with-vision/overview-soc/) for quantized neural networks. NSK reserves XespV for one service. Floating-point and arbitrary per-thread coprocessor contexts remain unsupported.
+The [S31 datasheet, section 4.1.1.1](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf#page=41) lists RV32IMAFC, Zb, Zcb, Zcmp, Zcmt, XespLoop and XespV. Espressif describes [128-bit SIMD on one application core](https://developer.espressif.com/workshops/introduction-to-esp32-s31-with-vision/overview-soc/) for quantized neural networks. NSK reserves XespV for one service. The threads of a program built for the hardware floating-point ABI (`-mabi=ilp32f`) keep their floating-point registers. The kernel and the included programs use none.
 
 ## Programs
 
@@ -103,6 +104,39 @@ A program is an RV32 ELF file that runs as a process. It uses the C library in `
 - **No memory protection** — a program shares the kernel's address space and privilege. A bad read or jump that traps ends only the program. A stray write to SRAM or a device can still take the whole system down.
 - **One at a time** — programs are linked for a fixed address, 0x50000000, and get the first 1 MiB of PSRAM. Without PSRAM there are none. `malloc` and thread stacks use the rest of PSRAM.
 - **Limits** — the main stack is 64 KiB, other stacks 16 KiB by default. There is no floating point library. Reading standard input returns at once, with 0 bytes if nothing was typed. Programs cannot start programs.
+
+## Wi-Fi
+
+```sh
+wifi-tools/setup.sh
+make BOARD=esp32s31 WIFI=1 run
+```
+
+At `nsk>`, join the emulator's access point. `get` is a small web client:
+
+```text
+wifi scan
+wifi join myssid mypassword
+run get example.com/
+```
+
+| Command | Purpose |
+| --- | --- |
+| `wifi` | State, network and address. |
+| `wifi scan` | The networks in range. |
+| `wifi join <name> [passphrase]` | Join with WPA2, WPA3 or, without a passphrase, an open network. Use quotes around a name with spaces. The address comes from DHCP. |
+| `wifi leave` | Leave it. |
+| `wifi <COMMAND>` | A command of the WPA control interface, such as `STATUS-VERBOSE` or `LEVEL DEBUG`. |
+
+The emulator's network has the host's connection to the internet. Its gateway, 192.168.4.1, is the host's loopback: `run get 192.168.4.1:8000/` reads from `python3 -m http.server` there. Set another network with `WIFI_SSID` and `WIFI_PASSWORD` on the make command line.
+
+- **How it works** — `io-net`, NSK's network process with lwIP, is linked with Espressif's driver for the S31: libraries without source, plus the WPA supplicant and Mbed TLS from ESP-IDF v6.3, unchanged. `user/wifi/esp` gives them the FreeRTOS calls they expect. The kernel reads `io-net` from flash at 0x100000 when `wifi` is first used.
+- **Programs** — use the socket calls of `user/lib`: `socket`, `connect`, `bind`, `accept`, `select`, `getaddrinfo` and so on. `user/rv32/get.c` is an example.
+- **Memory** — 2 MiB of PSRAM and the 128 KiB of SRAM that the kernel leaves free. Wi-Fi needs PSRAM. `WIFI=1` builds in `build/esp32s31-wifi` and raises the CPU to 320 MHz. It does not fit together with `AI_DEMO=1`.
+- **Not there yet** — the network is not remembered after a reset. There is no access point mode, WPA Enterprise, Bluetooth or power saving. If `io-net` ends with an error, only a reset starts it again.
+- **On the board** — untested. The emulator models the radio at the level of frames, so it says nothing about calibration, range or clocks. Flash the whole `build/esp32s31-wifi/flash.bin`, and read [the warning below](#before-testing-a-board) first.
+
+`wifi-tools/setup.sh` fetches pinned commits from Espressif's GitHub repositories into `build/wifi`. They keep their own licenses, and nothing of them is in this repository except the settings in `wifi-tools/sdkconfig.h`.
 
 ## Debugging with gdb
 
@@ -173,7 +207,7 @@ Pins are in `boards/s31/mosaico.h` and follow CoreBoard V1.2. The drivers refuse
 
 Nothing is uploaded by either page. Neither has been tried with NSK yet.
 
-- [Espressif's player](https://espressif.github.io/esp-emulator/): choose ESP32-S31, drop `build/esp32s31/flash.bin` on the Firmware box and press Run. Type in the UART0 console. The page has no codec, camera or LCD, so `mic` and `camera` report that no device was found. Its [Mosaico page](https://espressif.github.io/esp-emulator/mosaico/) runs Espressif's own firmware and documents no way to load another.
+- [Espressif's player](https://espressif.github.io/esp-emulator/): choose ESP32-S31, drop `build/esp32s31/flash.bin` on the Firmware box and press Run. Type in the UART0 console. The page has no codec, camera or LCD, so `mic` and `camera` report that no device was found. For [Wi-Fi](#wi-fi), use `build/esp32s31-wifi/flash.bin`. The page has an access point of its own, by default `myssid` with `mypassword`. According to [its guide](https://github.com/espressif/esp-emulator/blob/main/docs/guides/BROWSER.md), joining and DHCP work at once, and anything beyond needs the relay program offered in its Network panel. Its [Mosaico page](https://espressif.github.io/esp-emulator/mosaico/) runs Espressif's own firmware and documents no way to load another.
 - [esp32sim](https://mikroverk.github.io/esp32sim/run.html): choose the `mosaico` board and select `build/esp32s31/esp32sim.bin` as both bootloader.bin and app.bin, then press Boot. The page insists on an app, but NSK runs from the bootloader slot and ignores it. Use the Terminal (UART0) tab. It shows the LCD behind a round mask, which hides the corners and most of the first text line. The real 2.16-inch panel is [square](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide_v1.0.html). Build the file with `make BOARD=esp32s31 build/esp32s31/esp32sim.bin`.
 
 ## Optional inference
@@ -181,7 +215,7 @@ Nothing is uploaded by either page. Neither has been tried with NSK yet.
 
 The [INT8 image test](../ai-tools/README.md) uses `AI_DEMO=1` and the `digits` command. The `speech` command listens for yes and no. They add TensorFlow Lite Micro and ESP-NN to a separate image in `build/esp32s31-ai/`. All models and inputs stay outside the IFS.
 
-This image alone raises the CPU from the ROM's 40 MHz to 320 MHz, with the register sequence of Espressif's S31 SPL. It stays at 40 MHz if the PLL does not calibrate. The boot log shows the result.
+This image and the Wi-Fi image raise the CPU from the ROM's 40 MHz to 320 MHz, with the register sequence of Espressif's S31 SPL. They stay at 40 MHz if the PLL does not calibrate. The boot log shows the result.
 
 ## Before testing a board
 

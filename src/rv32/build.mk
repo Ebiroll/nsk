@@ -10,6 +10,13 @@ S31_LINKER := lld
 ifeq ($(AI_DEMO),1)
 OUT := $(OUT)-ai
 endif
+# Also io-net, the network process with Espressif's Wi-Fi driver, in flash
+ifeq ($(WIFI),1)
+ifeq ($(AI_DEMO),1)
+$(error AI_DEMO=1 and WIFI=1 do not fit in the on-chip memory together)
+endif
+OUT := $(OUT)-wifi
+endif
 PROFILE := boards/s31/$(KIT).h
 FAT := third_party/fatfs
 IFS ?= $(OUT)/nsk.ifs
@@ -20,11 +27,14 @@ ESP_EMU ?= $(or $(wildcard $(TOOLS)/esp-emu),esp-emu)
 PSRAM_MB ?= 16
 ROM ?= $(wildcard $(TOOLS)/esp32s31_rev0_rom.elf)
 SIM_FLAGS ?= --no-jit
-SRC := src/kernel.c src/ifs.c src/ifs_blob.S $(FAT)/ff.c $(FAT)/ffunicode.c src/lib.c src/kmalloc.c src/kprintf.c $(wildcard src/rv32/*.c) src/rv32/start.S src/rv32/xespv.S
+SRC := src/kernel.c src/ifs.c src/ifs_blob.S $(FAT)/ff.c $(FAT)/ffunicode.c src/lib.c src/kmalloc.c src/kprintf.c $(wildcard src/rv32/*.c) src/rv32/start.S src/rv32/xespv.S src/rv32/fpu.S
 FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=0 \
          -ffreestanding -nostdlib -Os -g -Wall -ffunction-sections -fdata-sections \
          -Iinclude -Iuser/fs -I$(FAT) -idirafter user/include -include boards/esp32s31.h \
          -include $(PROFILE) -DIFS_FILE='"$(IFS)"'
+ifeq ($(WIFI),1)
+FLAGS += -DNSK_WIFI
+endif
 .PHONY: all clean run test test-esp-emu test-both test-sizes
 all: $(OUT)/nsk.bin
 ifeq ($(AI_DEMO),1)
@@ -34,10 +44,13 @@ endif
 # Programs, linked for the start of PSRAM. The image gets them without
 # symbols. The .elf files are for gdb. Add your own with APPS=path/to/name.c
 PROGRAMS := user/rv32/demo.c user/threads.c $(APPS)
+ifeq ($(WIFI),1)
+PROGRAMS += user/rv32/get.c
+endif
 PROGRAM_NAMES := $(notdir $(basename $(PROGRAMS)))
 USER_FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=0 \
               -ffreestanding -std=gnu11 -g -Wall -ffunction-sections -fdata-sections -Iuser/include -Iinclude
-USER_LIB := $(patsubst %,$(OUT)/user/lib/%.o,atexit crt0 malloc posix pthread scanf stdio string strtod time unistd div64)
+USER_LIB := $(patsubst %,$(OUT)/user/lib/%.o,atexit crt0 malloc net posix pthread scanf socket stdio string strtod time unistd div64)
 vpath %.c $(sort $(dir $(PROGRAMS)))
 .PHONY: programs
 .SECONDARY: $(USER_LIB) $(PROGRAM_NAMES:%=$(OUT)/user/%.elf)
@@ -56,6 +69,10 @@ $(OUT)/user/%.elf: %.c $(USER_LIB) user/rv32/user.ld
 $(OUT)/user/%: $(OUT)/user/%.elf
 	@llvm-strip -o $@ $<
 
+ifeq ($(WIFI),1)
+include wifi-tools/io-net.mk
+endif
+
 $(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print) $(PROGRAM_NAMES:%=$(OUT)/user/%) src/rv32/build.mk
 	@mkdir -p $(OUT)/ifs
 	@rm -rf -- "$(OUT)/ifs/proc/boot"
@@ -70,13 +87,18 @@ $(OUT)/nsk.elf $(OUT)/esp32sim.elf: $(SRC) $(IFS) $(PROFILE) user/fbfont.h user/
 	llvm-size $@
 $(OUT)/%.bin: $(OUT)/%.elf
 	$(ESPTOOL) --chip esp32s31 elf2image -o $@ $<
-$(OUT)/flash.bin: $(OUT)/nsk.bin
-	$(ESPTOOL) --chip esp32s31 merge-bin -o $@ 0x2000 $<
+# io-net goes to NET_FLASH. The flash size in the header is the least for it.
+IO_NET := $(if $(filter 1,$(WIFI)),build/wifi/io-net)
+$(OUT)/flash.bin: $(OUT)/nsk.bin $(IO_NET)
+	$(ESPTOOL) --chip esp32s31 merge-bin $(if $(IO_NET),--flash-size 4MB) -o $@ 0x2000 $< $(if $(IO_NET),0x100000 $(IO_NET))
 
 EMU_ARGS = --chip esp32s31 --firmware $(OUT)/flash.bin --console uart0 \
            --psram-size $(if $(filter 0,$(PSRAM_MB)),0,$(PSRAM_MB)M)
+WIFI_SSID ?= myssid
+WIFI_PASSWORD ?= mypassword
+EMU_NET = $(if $(filter 1,$(WIFI)),--net user --wifi-ssid "$(WIFI_SSID)" --wifi-password "$(WIFI_PASSWORD)")
 run: $(OUT)/flash.bin
-	$(ESP_EMU) $(EMU_ARGS) $(if $(SD_IMAGE),--sd $(SD_IMAGE)) $(if $(DEBUG_PORT),--uart1-tcp 127.0.0.1:$(DEBUG_PORT))
+	$(ESP_EMU) $(EMU_ARGS) $(EMU_NET) $(if $(SD_IMAGE),--sd $(SD_IMAGE)) $(if $(DEBUG_PORT),--uart1-tcp 127.0.0.1:$(DEBUG_PORT))
 
 test-both: test test-esp-emu test-keys test-run test-debug
 
@@ -228,3 +250,16 @@ test-no-media: $(OUT)/flash.bin
 .PHONY: test-speech
 test-speech:
 	$(MAKE) BOARD=esp32s31 AI_DEMO=1 speech-test
+
+# Espressif's Wi-Fi driver against esp-emu's access point: every kind of
+# security, wrong passphrases, and a file from a web server on this host.
+.PHONY: test-wifi
+ifeq ($(WIFI),1)
+WIFI_CASES := wpa3 wpa2 open wrong
+test-wifi: $(WIFI_CASES:%=test-wifi-%)
+$(WIFI_CASES:%=test-wifi-%): test-wifi-%: $(OUT)/flash.bin
+	@python3 tools/s31wifi.py $* $(OUT)/wifi-$*.log -- $(ESP_EMU) $(EMU_ARGS)
+else
+test-wifi:
+	$(MAKE) BOARD=esp32s31 WIFI=1 test-wifi
+endif

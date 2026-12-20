@@ -1360,6 +1360,7 @@ enum wl_state wl_state(void) { return softc.sc_state; }
 const uint8_t *wl_mac(void) { return softc.sc_mac; }
 const char *wl_firmware(void) { return softc.sc_fwver; }
 const char *wl_failure(void) { return softc.sc_why; }
+const char *wl_key_mgmt(void) { return "WPA2-PSK"; }
 int wl_scanning(void) { return wl_running && softc.sc_scanning; }
 
 void

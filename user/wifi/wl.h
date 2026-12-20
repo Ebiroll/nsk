@@ -1,4 +1,7 @@
-/* wl: the Raspberry Pi 5's Wi-Fi chip (CYW43455, a "FullMAC" chip: its
+/* wl: a Wi-Fi driver as io-net sees it. On the ESP32-S31 that is
+ * Espressif's, behind esp/wl_esp.c; the rest of this file is about the other.
+ *
+ * The Raspberry Pi 5's Wi-Fi chip (CYW43455, a "FullMAC" chip: its
  * firmware does scanning, association and the WPA2 handshake) as a small
  * driver without a network stack around it. wl_sdio.c implements it on the
  * SDIO host of sdhc.c. Used by io-net (user/net/wifi.c) and by wifi-test.
@@ -30,6 +33,7 @@ struct wl_bss {
 #define WL_SEC_WPA2     4
 #define WL_SEC_PSK      8
 #define WL_SEC_EAP      16
+#define WL_SEC_SAE      32      /* WPA3 */
 
 /* Pins, chip reset, firmware (three files in fwdir), radio up. 0, or -1 and a message. */
 int  wl_start(const char *fwdir, int verbose);
@@ -49,6 +53,7 @@ int  wl_scan_results(struct wl_bss *list, int max);    /* of the last scan: how 
 /* psk: a WPA2 passphrase (8 to 63 characters), or 0 or "" for an open network */
 int  wl_join(const char *ssid, const char *psk);
 int  wl_leave(void);
+const char *wl_key_mgmt(void);              /* of the connection: "WPA2-PSK", "SAE" ... */
 int  wl_link(uint8_t bssid[6], int *rssi, int *channel);    /* of the connection; -1 without one */
 const char *wl_failure(void);               /* why the last join did not complete, or "" */
 

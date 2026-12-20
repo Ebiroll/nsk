@@ -5,7 +5,8 @@
  * the privilege of the kernel.
  *
  * Programs are linked for a fixed address at the start of PSRAM, so one
- * runs at a time and a debugger needs no load address.
+ * runs at a time and a debugger needs no load address. The network process
+ * has a place of its own after it: see net.c.
  */
 #include "kernel.h"
 
@@ -18,12 +19,14 @@ struct elf {
 struct segment {
     uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
 };
-enum { LOAD = 1, TLS = 7, EXECUTABLE = 2, RISCV = 243 };
+enum { LOAD = 1, TLS = 7, EXECUTABLE = 2, RISCV = 243, FLOAT_ABI = 6 };
 
 #define STACK 0x10000u      /* of the main thread, at the end of the program area */
 #define PROGRAM_DIR "/proc/boot/"
 
-static struct process program;
+enum { PROGRAM, NET };
+static const struct { uintptr_t base, size; } areas[] = { { PROGRAM_BASE, PROGRAM_SIZE }, { NET_BASE, NET_SIZE } };
+static struct process procs[2];
 static int loading, next_pid = 2;
 static char last[NAME_LEN];             /* the program that ran or was stored last */
 
@@ -32,7 +35,7 @@ static char last[NAME_LEN];             /* the program that ran or was stored la
 static struct stored { char name[NAME_LEN]; void *image; unsigned size; } stored[STORED];
 
 struct map { struct map *next; void *raw; uintptr_t va; size_t pages; };
-static struct map *maps;
+static struct map *maps[2];             /* of each process */
 
 static uint64_t lock(void)
 {
@@ -51,7 +54,9 @@ static void unlock(uint64_t flags)
 
 struct process *proc_by_pid(int pid)
 {
-    return program.used && program.pid == pid ? &program : 0;
+    for (int i = 0; i < 2; ++i)
+        if (procs[i].used && procs[i].pid == pid) return &procs[i];
+    return 0;
 }
 
 /* Returns how many threads are left. */
@@ -59,9 +64,10 @@ int proc_thread_gone(struct process *p, uint64_t stack, size_t size, int slot)
 {
     if (--p->nthreads)
         return p->nthreads;
-    while (maps) {
-        struct map *m = maps;
-        maps = m->next;
+    struct map **list = &maps[p - procs];
+    while (*list) {
+        struct map *m = *list;
+        *list = m->next;
         kfree(m->raw);
     }
     p->used = p->stopped = p->only = p->debugger = 0;
@@ -79,8 +85,8 @@ long proc_mmap_anon(struct process *p, size_t len, int exec)
         return -ENOMEM;
     uintptr_t va = ((uintptr_t)raw + sizeof(struct map) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     struct map *m = (struct map *)va - 1;
-    *m = (struct map){ maps, raw, va, pages };
-    maps = m;
+    *m = (struct map){ maps[p - procs], raw, va, pages };
+    maps[p - procs] = m;
     memset((void *)va, 0, pages * PAGE_SIZE);
     return (long)va;
 }
@@ -88,7 +94,8 @@ long proc_mmap_anon(struct process *p, size_t len, int exec)
 /* Only a whole mapping can go. */
 long proc_munmap(struct process *p, uint64_t va, size_t len)
 {
-    for (struct map **at = &maps; p && *at; at = &(*at)->next)
+    if (!p) return -EINVAL;
+    for (struct map **at = &maps[p - procs]; *at; at = &(*at)->next)
         if ((*at)->va == va && (*at)->pages == (len + PAGE_SIZE - 1) / PAGE_SIZE) {
             struct map *m = *at;
             *at = m->next;
@@ -100,6 +107,15 @@ long proc_munmap(struct process *p, uint64_t va, size_t len)
 
 /* ---- loading ---- */
 
+static int belongs(int which, const struct segment *s)
+{
+    unsigned at = s->vaddr - areas[which].base, space = areas[which].size - STACK;
+    if (at <= space && s->memsz <= space - at)
+        return 1;
+    at = s->vaddr - NET_SRAM;
+    return which == NET && at <= NET_SRAM_SIZE && s->memsz <= NET_SRAM_SIZE - at;
+}
+
 static int load(struct process *p, const uint8_t *image, unsigned size, uintptr_t *entry)
 {
     const struct elf *e = (const void *)image;
@@ -108,13 +124,12 @@ static int load(struct process *p, const uint8_t *image, unsigned size, uintptr_
         e->phoff > size || e->phnum > (size - e->phoff) / sizeof(struct segment))
         return -ENOEXEC;
     const struct segment *s = (const void *)(image + e->phoff);
-    int runnable = 0;
+    int runnable = 0, which = p - procs;
     for (unsigned i = 0; i < e->phnum; ++i) {
         if (s[i].type != LOAD && s[i].type != TLS)
             continue;
-        unsigned at = s[i].vaddr - PROGRAM_BASE;
         if (s[i].filesz > s[i].memsz || s[i].offset > size || s[i].filesz > size - s[i].offset ||
-            at > PROGRAM_SIZE - STACK || s[i].memsz > PROGRAM_SIZE - STACK - at)
+            !belongs(which, &s[i]))
             return -ENOEXEC;
         if (s[i].type == TLS) {
             if (s[i].align > 16)
@@ -134,8 +149,9 @@ static int load(struct process *p, const uint8_t *image, unsigned size, uintptr_
         uint8_t *at = (uint8_t *)(uintptr_t)s[i].vaddr;
         memcpy(at, image + s[i].offset, s[i].filesz);
         memset(at + s[i].filesz, 0, s[i].memsz - s[i].filesz);
-        rv_sync_code(at, s[i].memsz);
+        if (s[i].vaddr >= PSRAM_BASE) rv_sync_code(at, s[i].memsz);
     }
+    p->fpu = !!(e->flags & FLOAT_ABI);
     *entry = e->entry;
     return 0;
 }
@@ -174,6 +190,38 @@ static int find(const char *name, const uint8_t **image, unsigned *size)
     return 0;
 }
 
+/* The caller has checked that nothing runs or is being loaded in this place. */
+static int start(int which, const uint8_t *image, unsigned size, const char *name, const char *cmdline, int stopped)
+{
+    struct process *p = &procs[which];
+    uintptr_t entry = 0;
+    memset(p, 0, sizeof(*p));
+    int rc = load(p, image, size, &entry);
+    if (rc) return rc;
+    struct _thread_attr attr = {
+        .__stackaddr = (void *)(areas[which].base + areas[which].size - STACK), .__stacksize = STACK };
+    ksnprintf(p->name, sizeof(p->name), "%s", name);
+    memcpy(p->cmdline, cmdline, strlen(cmdline) + 1);
+    memcpy(p->stdio, "/dev/ser1", 10);
+    p->io = 1;
+    p->stop_signal = 5;
+    uint64_t flags = lock();
+    p->pid = next_pid++;
+    p->used = 1;
+    p->stopped = stopped;
+    rc = rv_thread_create(p, (void *(*)(void *))entry, 0, &attr, 10, SCHED_RR, p->name);
+    if (rc < 0) p->used = 0;
+    else rc = p->pid;
+    unlock(flags);
+    return rc;
+}
+
+/* net.c calls this once. */
+int program_start_net(const void *image, unsigned size)
+{
+    return start(NET, image, size, "io-net", "io-net", 0);
+}
+
 int program_start(const char *cmdline, int stopped)
 {
     char name[CMDLINE_LEN];
@@ -192,7 +240,7 @@ int program_start(const char *cmdline, int stopped)
         return -ENODEV;
     }
     uint64_t flags = lock();
-    int busy = program.used || loading;
+    int busy = procs[PROGRAM].used || loading;
     if (!busy) loading = 1;
     unlock(flags);
     if (busy) {
@@ -202,29 +250,9 @@ int program_start(const char *cmdline, int stopped)
 
     const uint8_t *image;
     unsigned size;
-    uintptr_t entry = 0;
-    struct process *p = &program;
-    memset(p, 0, sizeof(*p));
     int rc = find(name, &image, &size);
-    if (!rc) rc = load(p, image, size, &entry);
-    if (!rc) {
-        struct _thread_attr attr = {
-            .__stackaddr = (void *)(PROGRAM_BASE + PROGRAM_SIZE - STACK), .__stacksize = STACK };
-        ksnprintf(p->name, sizeof(p->name), "%s", base_name(name));
-        memcpy(p->cmdline, cmdline, strlen(cmdline) + 1);
-        memcpy(p->stdio, "/dev/ser1", 10);
-        if (strlen(name) < sizeof(last)) memcpy(last, name, n + 1);
-        p->io = 1;
-        p->stop_signal = 5;
-        flags = lock();
-        p->pid = next_pid++;
-        p->used = 1;
-        p->stopped = stopped;
-        rc = rv_thread_create(p, (void *(*)(void *))entry, 0, &attr, 10, SCHED_RR, p->name);
-        if (rc < 0) p->used = 0;
-        else rc = p->pid;
-        unlock(flags);
-    }
+    if (!rc) rc = start(PROGRAM, image, size, base_name(name), cmdline, stopped);
+    if (rc > 0 && strlen(name) < sizeof(last)) memcpy(last, name, n + 1);
     loading = 0;
     if (rc > 0) SchedYield();
     return rc;
@@ -233,15 +261,15 @@ int program_start(const char *cmdline, int stopped)
 int program_running(void)
 {
     uint64_t flags = lock();
-    int pid = program.used ? program.pid : 0;
+    int pid = procs[PROGRAM].used ? procs[PROGRAM].pid : 0;
     unlock(flags);
     return pid;
 }
 
 void program_result(int *code, int *signal)
 {
-    *code = program.exit_code;
-    *signal = program.exit_signal;
+    *code = procs[PROGRAM].exit_code;
+    *signal = procs[PROGRAM].exit_signal;
 }
 
 const char *program_last(void) { return last; }
@@ -258,8 +286,8 @@ int program_wait(int pid)
     }
     int code, sig;
     program_result(&code, &sig);
-    if (sig) kprintf("%s: ended by signal %d\n", program.name, sig);
-    else if (code) kprintf("%s: exit status %d\n", program.name, code);
+    if (sig) kprintf("%s: ended by signal %d\n", procs[PROGRAM].name, sig);
+    else if (code) kprintf("%s: exit status %d\n", procs[PROGRAM].name, code);
     return 0;
 }
 

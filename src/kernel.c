@@ -295,6 +295,12 @@ static void arch_switch(struct thread *old)
     if (old == current)
         return;
     ctx_switches++;
+    if (old && old->fp)
+        rv_fp_save(old->fp);
+    if (current->fp)
+        rv_fp_restore(current->fp);
+    else
+        rv_fp_off();
     if (current->proc)
         __asm__ volatile(".4byte 0x0000100f" ::: "memory");     /* fence.i: new code, breakpoints */
 }
@@ -401,8 +407,8 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     uint8_t *base = at ? at->__stackaddr : 0;
     int flags = at ? at->__flags : 0;
 #ifdef NSK_RV32
-    if (flags & NSK_THREAD_FPU)
-        return -ENOSYS;
+    if (p && p->fpu)
+        flags |= NSK_THREAD_FPU;
     if (!fn || ssize > UINTPTR_MAX - (uintptr_t)base || (!base && ssize > kheap_size()))
         return -EINVAL;
 #endif
@@ -2589,8 +2595,11 @@ struct frame *rv_trap(struct frame *f, uint32_t cause)
     unsigned ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_RELAXED);
     struct cpu *cpu = this_cpu();
     while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != ticket)
-        if (__atomic_load_n(&cpu->quiesce, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&cpu->quiesce, __ATOMIC_ACQUIRE)) {
+            if (cpu->running->fp)
+                rv_fp_save(cpu->running->fp);
             __atomic_store_n(&cpu->quiesce, 0, __ATOMIC_RELEASE);
+        }
     if (!current && !(cause >> 31))
         return leave();                 /* it repeats the instruction when it runs again */
     /* CLIC also encodes the previous privilege and interrupt level in mcause. */

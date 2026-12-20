@@ -72,11 +72,18 @@ _Static_assert(sizeof(struct frame) == 272, "frame layout");
 
 #endif
 
+#ifdef NSK_RV32
+struct fpctx { uint32_t f[32], fcsr; };     /* layout as in src/rv32/fpu.S */
+void rv_fp_save(struct fpctx *fp);
+void rv_fp_restore(const struct fpctx *fp);
+void rv_fp_off(void);
+#else
 /* Saved FP/SIMD state; layout must match fpu.S (528 bytes). */
 struct fpctx {
     uint64_t v[64];                 /* q0..q31 */
     uint64_t fpcr, fpsr;
 } __attribute__((aligned(16)));
+#endif
 
 /* Thread states, named after QNX's STATE_* */
 enum tstate {
@@ -114,6 +121,7 @@ struct process {
     int         debugger;           /* coid for stop and exit pulses, or 0 */
     int         stopped;            /* no thread of it runs */
     int         only;               /* stopped, except this thread (RV32 single step) */
+    int         fpu;                /* RV32: built for hardware floating point */
     int         exit_code, exit_signal; /* how it ended */
     int         stop_tid, stop_signal;
     uint64_t    stop_addr;

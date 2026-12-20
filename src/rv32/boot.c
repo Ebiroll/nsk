@@ -327,16 +327,23 @@ void rv_boot(void)
 {
     rv_end_flashboot();
     kprintf("NSK " NSK_VERSION " RV32 " BOARD_NAME "\n");
-#ifdef NSK_TFLM
-    kprintf("CPU %u MHz\n", rv_cpu_320mhz());
+#if defined(NSK_WIFI) && !defined(ESP32SIM_RAW_PSRAM)
+    int net = net_present();
+#else
+    int net = 0;
 #endif
+#ifndef NSK_TFLM
+    if (net)                            /* the radio needs a fast bus */
+#endif
+        kprintf("CPU %u MHz\n", rv_cpu_320mhz());
     ram_bytes = rv_psram_bytes = rv_psram_init();
     kprintf("PSRAM %u MiB\n", ram_bytes >> 20);
-    if (ram_bytes) ram_bytes -= PROGRAM_SIZE;
+    unsigned reserved = PROGRAM_SIZE + (net ? NET_SIZE : 0);
+    if (ram_bytes) ram_bytes -= reserved;
     kernel_lock();
     kernel_init();
     if (ram_bytes) {
-        kheap_add_psram(ram_bytes);
+        kheap_add_psram(PSRAM_BASE + reserved, ram_bytes);
         shared = kmalloc(ram_bytes - 64);
         CHECK((uintptr_t)shared >= PSRAM_BASE);
     }
