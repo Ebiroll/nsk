@@ -97,6 +97,27 @@ static void *worker(void *arg)
     return arg;
 }
 
+#define LINE 128
+#define HISTORY 8
+static char history[HISTORY][LINE];
+static unsigned saved;                  /* commands stored so far */
+
+static void remember(const char *line)
+{
+    if (saved && !strcmp(history[(saved - 1) % HISTORY], line)) return;
+    memcpy(history[saved++ % HISTORY], line, strlen(line) + 1);
+}
+
+/* Replace the line on the terminal and in the buffer. */
+static unsigned recall(char *line, unsigned n, const char *text)
+{
+    while (n--) kprintf("\b \b");
+    kprintf("%s", text);
+    n = strlen(text);
+    memcpy(line, text, n + 1);
+    return n;
+}
+
 /* A small UART monitor, using the same IRQ-to-pulse path as a driver. */
 static void monitor(void)
 {
@@ -109,8 +130,8 @@ static void monitor(void)
     int serial = io_open("/dev/ser1");
     CHECK(serial > 0);
     rv_uart_rx_enable();
-    char line[128];
-    unsigned n = 0;
+    char line[LINE];
+    unsigned n = 0, back = 0, escape = 0;   /* back: 1 is the last command */
     kprintf("nsk> ");
     for (;;) {
         struct _pulse pulse;
@@ -120,13 +141,27 @@ static void monitor(void)
         CHECK(count >= 0);
         for (int i = 0; i < count; ++i) {
             unsigned c = (uint8_t)input[i];
-            if (c == '\r' || c == '\n') {
+            /* Arrow keys send ESC [ A or ESC O A. Swallow other sequences. */
+            if (c == 27) {
+                escape = 1;
+            } else if (escape == 1) {
+                escape = c == '[' || c == 'O' ? 2 : 0;
+            } else if (escape == 2) {
+                if (c < 0x40 || c > 0x7e) continue;
+                escape = 0;
+                unsigned kept = saved < HISTORY ? saved : HISTORY;
+                if (c == 'A' && back < kept) back++;
+                else if (c == 'B' && back) back--;
+                else continue;
+                n = recall(line, n, back ? history[(saved - back) % HISTORY] : "");
+            } else if (c == '\r' || c == '\n') {
                 if (!n)
                     continue;
                 line[n] = 0;
                 kprintf("\n");
+                remember(line);         /* shell_command() cuts the line up */
                 shell_command(line);
-                n = 0;
+                n = back = 0;
                 kprintf("nsk> ");
             } else if ((c == 8 || c == 127) && n) {
                 n--;

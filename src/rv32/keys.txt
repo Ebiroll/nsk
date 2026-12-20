@@ -1,0 +1,1 @@
+echo one\necho two\n[A[A\nOA[A[B[C[3~\n[A[A[A[A[Anew\n[A[B[Buptime\n

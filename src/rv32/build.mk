@@ -50,7 +50,7 @@ EMU_ARGS = --chip esp32s31 --firmware $(OUT)/flash.bin --console uart0 \
 run: $(OUT)/flash.bin
 	$(ESP_EMU) $(EMU_ARGS) $(if $(SD_IMAGE),--sd $(SD_IMAGE))
 
-test-both: test test-esp-emu
+test-both: test test-esp-emu test-keys
 
 test-sizes:
 	@set -e; for mb in 0 4 8 16 32 64; do \
@@ -73,6 +73,13 @@ test-esp-emu: $(OUT)/flash.bin
 	@test "$$(grep -c '^CPU1 XespV INT8 dense and INT16 DSP OK' $(OUT)/esp-emu.log)" -eq 2
 	@grep -Eq '^uptime [0-9]+ ms' $(OUT)/esp-emu.log
 	@! grep -Eq 'FAIL|^trap |stack overflow' $(OUT)/esp-emu.log
+
+# Recall, stop at both ends, ignore other keys, then edit a recalled line.
+.PHONY: test-keys
+test-keys: $(OUT)/flash.bin
+	@$(ESP_EMU) $(EMU_ARGS) --timeout 3s --inject-on 'nsk> ' --inject "$$(cat src/rv32/keys.txt)" \
+	    --exit-on 'uptime ' >$(OUT)/keys.log 2>&1 || { cat $(OUT)/keys.log; exit 1; }
+	@python3 tools/keyscheck.py $(OUT)/keys.log
 
 test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \

@@ -35,7 +35,7 @@ Set `ESPTOOL`, `ESP_EMU`, `ESP32SIM` and `ROM` to override the executables and t
 
 ## Shell and board profiles
 
-The build packs `ifs/` using `tools/mkifs.py`. Supply `IFS=path/to/image.ifs` to embed a different image. At boot, the `io-ifs` thread registers the root and device paths. It handles NSK connect, read, write and close messages. The shell reads UART0 via `/dev/ser1`. IFS files are read-only and the shell lists directories directly from the image. Commands are built into the kernel image. There is no RV32 program loader yet.
+The build packs `ifs/` using `tools/mkifs.py`. Supply `IFS=path/to/image.ifs` to embed a different image. At boot, the `io-ifs` thread registers the root and device paths. It handles NSK connect, read, write and close messages. The shell reads UART0 via `/dev/ser1`. The up and down arrows recall the last eight commands. IFS files are read-only and the shell lists directories directly from the image. Commands are built into the kernel image. There is no RV32 program loader yet.
 
 ```text
 ls /
@@ -122,7 +122,7 @@ Pins are in `boards/s31/mosaico.h` and follow CoreBoard V1.2. The drivers refuse
 Nothing is uploaded by either page. Neither has been tried with NSK yet.
 
 - [Espressif's player](https://espressif.github.io/esp-emulator/): choose ESP32-S31, drop `build/esp32s31/flash.bin` on the Firmware box and press Run. Type in the UART0 console. The page has no codec, camera or LCD, so `mic` and `camera` report that no device was found. Its [Mosaico page](https://espressif.github.io/esp-emulator/mosaico/) runs Espressif's own firmware and documents no way to load another.
-- [esp32sim](https://mikroverk.github.io/esp32sim/run.html): choose the `mosaico` board and give `build/esp32s31/esp32sim.bin` as the bootloader. It shows the LCD. Build the file with `make BOARD=esp32s31 build/esp32s31/esp32sim.bin`.
+- [esp32sim](https://mikroverk.github.io/esp32sim/run.html): choose the `mosaico` board and select `build/esp32s31/esp32sim.bin` as both bootloader.bin and app.bin, then press Boot. The page insists on an app, but NSK runs from the bootloader slot and ignores it. Use the Terminal (UART0) tab. It shows the LCD behind a round mask, which hides the corners and most of the first text line. The real 2.16-inch panel is [square](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide_v1.0.html). Build the file with `make BOARD=esp32s31 build/esp32s31/esp32sim.bin`.
 
 ## Optional inference
 
