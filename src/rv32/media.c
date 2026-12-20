@@ -70,12 +70,17 @@ static void *serve(void *arg)
     int owner = 0;
     union {
         uint16_t type;
+        struct _pulse pulse;
         struct _io_read read;
         char path[sizeof(struct _io_connect) + NAME_LEN];
     } req;
     for (;;) {
         struct _msg_info mi;
         int id = MsgReceive(s.chid, &req, sizeof(req), &mi);
+        if (!id && owner && req.pulse.code == _PULSE_CODE_DISCONNECT && req.pulse.value.sival_int == owner) {
+            s.dev->close();                     /* a program ended with the device open */
+            owner = 0;
+        }
         if (id <= 0) continue;
         int rc = -EINVAL;
         const void *data = 0;

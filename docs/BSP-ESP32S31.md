@@ -23,7 +23,9 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test-esp-emu` | Normal firmware in Espressif's emulator with 16 MiB PSRAM by default. Override with `PSRAM_MB=32` for example. |
 | `test-sizes` | Espressif emulator with 0, 4, 8, 16, 32 and 64 MiB in sequence. |
 | `test` | esp32sim's Mosaico model with a separate simulator image. Defaults to the interpreter. Set `SIM_FLAGS=` to allow JIT. |
-| `test-both` | Both emulator tests, including UART0 command injection and response checks. |
+| `test-run` | Programs: threads, a fault, kill, and memory given back. |
+| `test-debug` | The gdb server on UART1, driven by a real gdb. Needs a host `gdb` that knows RISC-V. |
+| `test-both` | Both emulator tests, including UART0 command injection and response checks, with `test-keys`, `test-run` and `test-debug`. |
 | `report` | Run esp-emu, report heap availability and calculate the raw NOR space above the image for profiles with a known capacity. |
 | `test-ai` | Run the [optional TFLite Micro digit classifier](../ai-tools/README.md) on esp-emu after `ai-tools/setup.sh`. |
 | `test-media` | Microphone in both emulators, both camera sensors in esp-emu, and the errors without codec or camera module. |
@@ -35,7 +37,7 @@ Set `ESPTOOL`, `ESP_EMU`, `ESP32SIM` and `ROM` to override the executables and t
 
 ## Shell and board profiles
 
-The build packs `ifs/` using `tools/mkifs.py`. Supply `IFS=path/to/image.ifs` to embed a different image. At boot, the `io-ifs` thread registers the root and device paths. It handles NSK connect, read, write and close messages. The shell reads UART0 via `/dev/ser1`. The up and down arrows recall the last eight commands. IFS files are read-only and the shell lists directories directly from the image. Commands are built into the kernel image. There is no RV32 program loader yet.
+The build packs `ifs/` using `tools/mkifs.py`. Supply `IFS=path/to/image.ifs` to embed a different image. At boot, the `io-ifs` thread registers the root and device paths. It handles NSK connect, read, write and close messages. The shell reads UART0 via `/dev/ser1`. The up and down arrows recall the last eight commands. IFS files are read-only and the shell lists directories directly from the image. Shell commands are built into the kernel image. [Programs](#programs) are separate files.
 
 ```text
 ls /
@@ -66,7 +68,7 @@ U-Boot is optional. The [Linux BSP](https://github.com/espressif/esp-linux-bsp) 
 - `nsk.elf` contains symbols. `nsk.bin` is the esptool image for the ROM bootloader slot at 0x2000. `flash.bin` is the merged image for esp-emu.
 - The entry point is 0x2f010000. The linker leaves 64 KiB at each end of HP SRAM outside NSK's region. Code, data, two 16 KiB trap stacks and the internal heap share the middle 384 KiB.
 - The normal firmware configures octal PSRAM and reads the density from MR2. The memory window starts at 0x50000000. Each 64 KiB page gets its own mapping. Boot writes and verifies tags at both ends of every page to check for aliases. This samples the range and does not exhaustively test every byte. A failed density read or tag check leaves only the internal heap.
-- The allocator prefers SRAM, then uses the full verified PSRAM extent for allocations including large thread stacks. The heap lock and scheduler state stay internal. Allocator metadata consumes a small part of each extent.
+- The allocator prefers SRAM, then uses the verified PSRAM extent, except the first 1 MiB for programs, for allocations including large thread stacks. The heap lock and scheduler state stay internal. Allocator metadata consumes a small part of each extent.
 - **Simulator only** — esp32sim 0.4.0 supplies raw PSRAM backing on Mosaico but rejects serial mode-register transfers. `esp32sim.bin` uses `ESP32SIM_RAW_PSRAM` to skip those transfers and select the board model's 16 MiB. It still exercises the mapping, page checks and allocator. Only the Espressif emulator tests device density detection. Never flash the simulator variant.
 
 The Mosaico profile assumes [16 MiB SPI NOR](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide_v1.0.html). The report subtracts the 8192-byte boot offset and the exact binary size. It ignores erase-block alignment and any factory partitions. The result is a layout estimate, not a safe write range. The shell's `free` reports currently allocatable heap bytes across both cores.
@@ -82,6 +84,56 @@ The boot checks include thread migration, 256 shared-memory exchanges, 32 cross-
 The RV32IMAC build uses the ILP32 ABI with Zicsr. ECALL uses a7 for the call number, a0 through a4 for arguments and a0 for the result. Clock calls pass 64-bit values through memory. Sleep takes the low and high halves in a0 and a1. Threads run in machine mode in a shared address space. The limit is 96 threads including the idle threads and monitor. Stack sentinels detect some overflows. Protected processes, guard pages and the ELF user loader remain unported.
 
 The [S31 datasheet, section 4.1.1.1](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf#page=41) lists RV32IMAFC, Zb, Zcb, Zcmp, Zcmt, XespLoop and XespV. Espressif describes [128-bit SIMD on one application core](https://developer.espressif.com/workshops/introduction-to-esp32-s31-with-vision/overview-soc/) for quantized neural networks. NSK reserves XespV for one service. Floating-point and arbitrary per-thread coprocessor contexts remain unsupported.
+
+## Programs
+
+A program is an RV32 ELF file that runs as a process. It uses the C library in `user/lib` and NSK's kernel calls. Its threads, channels, timers, interrupts and memory go when it ends.
+
+| Command | Purpose |
+| --- | --- |
+| `run` | List the programs. |
+| `run demo [arguments]` | Run one and wait. Ctrl-C ends it. |
+| `run demo &` | Run it in the background. |
+| `kill` | End the running program. |
+| `debug demo [arguments]` | Start it stopped, for gdb. |
+| `debug` | Stop the running program, for gdb. |
+
+`demo` and `threads` are included. `demo crash` follows a null pointer and `demo spin` never ends. Add your own with `make BOARD=esp32s31 APPS=path/to/name.c`. The build writes `build/esp32s31/user/name.elf` with symbols for gdb and `build/esp32s31/user/name` without them, which goes to `/proc/boot`. A program can read its command line with `nsk_cmdline()`.
+
+- **No memory protection** — a program shares the kernel's address space and privilege. A bad read or jump that traps ends only the program. A stray write to SRAM or a device can still take the whole system down.
+- **One at a time** — programs are linked for a fixed address, 0x50000000, and get the first 1 MiB of PSRAM. Without PSRAM there are none. `malloc` and thread stacks use the rest of PSRAM.
+- **Limits** — the main stack is 64 KiB, other stacks 16 KiB by default. There is no floating point library. Reading standard input returns at once, with 0 bytes if nothing was typed. Programs cannot start programs.
+
+## Debugging with gdb
+
+The gdb server has a serial port of its own, UART1 at 115200 baud, so the console stays usable. In the emulator, UART1 is a TCP port:
+
+```sh
+make BOARD=esp32s31 run DEBUG_PORT=5556
+```
+
+In a second terminal:
+
+```sh
+gdb build/esp32s31/user/demo.elf -ex 'target extended-remote 127.0.0.1:5556'
+(gdb) remote put build/esp32s31/user/demo demo
+(gdb) break square
+(gdb) run
+```
+
+`remote put` sends a program over the debug port. It stays in PSRAM until reset and takes precedence over an included one of the same name, so a changed program needs no new firmware. `run` starts the program that was sent or run last. Choose another with `set remote exec-file threads`. A program started with `debug demo` on the console is already there after `target extended-remote`.
+
+Breakpoints, steps, registers, memory, variables, backtraces, threads and Ctrl-C work. A fault stops the program where it happens. `detach` lets it continue. Single steps are temporary breakpoints. There are no hardware watchpoints, so enter `set can-use-hw-watchpoints 0` before `watch`, which then steps through the program slowly. The server debugs programs, not the kernel. For that, esp-emu has `--gdb PORT`.
+
+On the board, use a 3.3 V USB serial adapter at the right module slot's header. These are the only connections needed beside the console's:
+
+| Header pin | Signal | Adapter |
+| --- | --- | --- |
+| 6 | GPIO11, UART1 TX | RX |
+| 8 | GPIO10, UART1 RX | TX |
+| 20 | Ground | GND |
+
+Then `target extended-remote /dev/ttyUSB0` after `set serial baud 115200`. An interaction module in that slot uses the same pins for its keys, so remove it. Other pins can be chosen in `boards/s31/mosaico.h`. Neither this wiring nor running code from PSRAM has been tested on hardware. esp32sim has no UART1, so that build runs programs but has no debug port.
 
 ## AI and DSP acceleration
 

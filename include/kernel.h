@@ -10,13 +10,18 @@
 
 #define NSK_VERSION     "0.21"
 
+#ifdef NSK_RV32                     /* these tables are in the 512 KB of SRAM */
+#define MAX_THREADS     48
+#define MAX_IRQS        (32 + 169)
+#else
 #define MAX_THREADS     96          /* an idle system on four cores uses 26 */
+#define MAX_IRQS        512
+#endif
 #define MAX_CHANNELS    32
 #define MAX_CONNECTS    64
 #define MAX_NAMES       32
 #define NAME_LEN        32
 #define CMDLINE_LEN     224             /* a program with its arguments */
-#define MAX_IRQS        512
 #define DEFAULT_STACK   (16 * 1024)
 #define MIN_STACK       4096
 #define PAGE_SIZE       4096UL
@@ -108,6 +113,8 @@ struct process {
     char        name[THREAD_NAME_LEN];  /* the program */
     int         debugger;           /* coid for stop and exit pulses, or 0 */
     int         stopped;            /* no thread of it runs */
+    int         only;               /* stopped, except this thread (RV32 single step) */
+    int         exit_code, exit_signal; /* how it ended */
     int         stop_tid, stop_signal;
     uint64_t    stop_addr;
 };

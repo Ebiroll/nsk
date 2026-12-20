@@ -44,19 +44,19 @@ void kheap_add_psram(size_t bytes)
     struct blk *last = heap;
     while (last->next)
         last = last->next;
-    struct blk *ext = (void *)PSRAM_BASE;
+    struct blk *ext = (void *)(PSRAM_BASE + PROGRAM_SIZE);
     *ext = (struct blk){ .size = bytes - sizeof(*ext), .free = 1, .magic = BLK_MAGIC };
     last->next = ext;
     external_size = bytes;
 }
 #endif
 
-void *kmalloc(size_t n)
+static void *take(struct blk *b, size_t n)
 {
     if (n > SIZE_MAX - 15)
         return 0;
     n = ALIGN16(n ? n : 1);
-    for (struct blk *b = heap; b; b = b->next) {
+    for (; b; b = b->next) {
         if (!b->free || b->size < n)
             continue;
         if (b->size >= n + sizeof(struct blk) + 64) {       /* split */
@@ -73,6 +73,19 @@ void *kmalloc(size_t n)
     }
     return 0;
 }
+
+void *kmalloc(size_t n) { return take(heap, n); }
+
+#ifdef NSK_RV32
+/* PSRAM only. Programs must not use up the internal SRAM. */
+void *kmalloc_psram(size_t n)
+{
+    struct blk *b = heap;
+    while (b && (uintptr_t)b < PSRAM_BASE)
+        b = b->next;
+    return take(b, n);
+}
+#endif
 
 void kfree(void *p)
 {

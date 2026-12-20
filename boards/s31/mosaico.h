@@ -17,6 +17,9 @@
 #define MIC_WS 49
 #define MIC_DIN 40
 #define SPEAKER_ENABLE 45
+/* UART1 for the gdb server, right slot: pins 6 and 8 of its header. */
+#define DEBUG_TX 11
+#define DEBUG_RX 10
 /* Camera module in the left slot, 8-bit DVP. */
 #define CAM_DATA {16, 15, 33, 4, 14, 12, 18, 13}
 #define CAM_VSYNC 55

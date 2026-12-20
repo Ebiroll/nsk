@@ -31,9 +31,37 @@ ifeq ($(AI_DEMO),1)
 include ai-tools/runtime.mk
 endif
 
-$(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print)
-	mkdir -p $(OUT)
-	python3 tools/mkifs.py -n -o $@ ifs
+# Programs, linked for the start of PSRAM. The image gets them without
+# symbols. The .elf files are for gdb. Add your own with APPS=path/to/name.c
+PROGRAMS := user/rv32/demo.c user/threads.c $(APPS)
+PROGRAM_NAMES := $(notdir $(basename $(PROGRAMS)))
+USER_FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=0 \
+              -ffreestanding -std=gnu11 -g -Wall -ffunction-sections -fdata-sections -Iuser/include -Iinclude
+USER_LIB := $(patsubst %,$(OUT)/user/lib/%.o,atexit crt0 malloc posix pthread scanf stdio string strtod time unistd div64)
+vpath %.c $(sort $(dir $(PROGRAMS)))
+.PHONY: programs
+.SECONDARY: $(USER_LIB) $(PROGRAM_NAMES:%=$(OUT)/user/%.elf)
+programs: $(PROGRAM_NAMES:%=$(OUT)/user/%)
+
+$(OUT)/user/lib/%.o: user/lib/%.c $(wildcard user/include/*.h user/include/*/*.h include/*.h)
+	@mkdir -p $(@D)
+	@clang $(USER_FLAGS) -Os -c $< -o $@
+$(OUT)/user/lib/%.o: user/rv32/%.c
+	@mkdir -p $(@D)
+	@clang $(USER_FLAGS) -Os -c $< -o $@
+$(OUT)/user/%.elf: %.c $(USER_LIB) user/rv32/user.ld
+	@mkdir -p $(@D)
+	clang -fuse-ld=lld $(USER_FLAGS) -Og -nostdlib -Wl,--gc-sections,--no-relax,-z,max-page-size=16,-T,user/rv32/user.ld \
+	    $< $(USER_LIB) -o $@
+$(OUT)/user/%: $(OUT)/user/%.elf
+	@llvm-strip -o $@ $<
+
+$(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print) $(PROGRAM_NAMES:%=$(OUT)/user/%) src/rv32/build.mk
+	@mkdir -p $(OUT)/ifs
+	@rm -rf -- "$(OUT)/ifs/proc/boot"
+	cp -r ifs/. $(OUT)/ifs
+	cp $(PROGRAM_NAMES:%=$(OUT)/user/%) $(OUT)/ifs/proc/boot
+	python3 tools/mkifs.py -n -a 4 -o $@ $(OUT)/ifs
 
 $(OUT)/esp32sim.elf: FLAGS += -DESP32SIM_RAW_PSRAM
 $(OUT)/nsk.elf $(OUT)/esp32sim.elf: $(SRC) $(IFS) $(PROFILE) user/fbfont.h user/fs/ffconf.h $(FAT)/ff.h $(FAT)/diskio.h $(wildcard include/*.h) boards/esp32s31.h src/rv32/build.mk src/rv32/link.ld
@@ -48,9 +76,9 @@ $(OUT)/flash.bin: $(OUT)/nsk.bin
 EMU_ARGS = --chip esp32s31 --firmware $(OUT)/flash.bin --console uart0 \
            --psram-size $(if $(filter 0,$(PSRAM_MB)),0,$(PSRAM_MB)M)
 run: $(OUT)/flash.bin
-	$(ESP_EMU) $(EMU_ARGS) $(if $(SD_IMAGE),--sd $(SD_IMAGE))
+	$(ESP_EMU) $(EMU_ARGS) $(if $(SD_IMAGE),--sd $(SD_IMAGE)) $(if $(DEBUG_PORT),--uart1-tcp 127.0.0.1:$(DEBUG_PORT))
 
-test-both: test test-esp-emu test-keys
+test-both: test test-esp-emu test-keys test-run test-debug
 
 test-sizes:
 	@set -e; for mb in 0 4 8 16 32 64; do \
@@ -81,6 +109,22 @@ test-keys: $(OUT)/flash.bin
 	    --exit-on 'uptime ' >$(OUT)/keys.log 2>&1 || { cat $(OUT)/keys.log; exit 1; }
 	@python3 tools/keyscheck.py $(OUT)/keys.log
 
+# Programs: threads, a fault, several at the same address, memory given back.
+.PHONY: test-run test-debug
+test-run: $(OUT)/flash.bin
+	@$(ESP_EMU) $(EMU_ARGS) --timeout 6s --inject-on 'nsk> ' \
+	    --inject 'free\nrun\nrun demo\nrun threads\nrun demo crash\nrun nothing\nrun demo spin &\nkill\nrun demo\nfree\nuptime\n' \
+	    --exit-on 'uptime ' >$(OUT)/run.log 2>&1 || { cat $(OUT)/run.log; exit 1; }
+	@grep '^threads: counter 600 of 600, joins returned the right values' $(OUT)/run.log
+	@grep '^\*\*\* load access fault .*address 00000000' $(OUT)/run.log
+	@test "$$(grep -c '^demo: .* sum of squares 385' $(OUT)/run.log)" -eq 2
+	@grep -q '^demo: ended by signal 11' $(OUT)/run.log
+	@test "$$(grep '^heap .* free' $(OUT)/run.log | tail -2 | uniq | wc -l)" -eq 1
+
+# The gdb server on UART1, with a real gdb that knows RISC-V.
+test-debug: $(OUT)/flash.bin
+	@python3 tools/s31debug.py $(OUT)/user $(OUT)/debug.log -- $(ESP_EMU) $(EMU_ARGS) --timeout 100s
+
 test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \
 	    --bootloader $< --elf $(OUT)/esp32sim.elf --console uart0 --max-seconds 0.25 \
@@ -90,6 +134,7 @@ test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	@grep -q '^2 CPUs online, shared memory OK' $(OUT)/test.log
 	@test "$$(grep -c '^NSK ESP32-S31 PASS' $(OUT)/test.log)" = 1
 	@grep -q 'monitor .*RUNNING' $(OUT)/test.log
+	@grep -q '^demo: .* sum of squares 385' $(OUT)/test.log
 	@grep -q '^Dual-core accelerator clients OK' $(OUT)/test.log
 	@test "$$(grep -c '^CPU1 scalar fallback INT8 dense and INT16 DSP OK' $(OUT)/test.log)" -eq 2
 	@grep -Eq '^uptime (9[0-9]|10[0-9]) ms' $(OUT)/test.log

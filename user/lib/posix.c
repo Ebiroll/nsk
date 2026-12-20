@@ -349,11 +349,11 @@ void *bsearch(const void *key, const void *base, size_t count, size_t size,
     return 0;
 }
 
-static unsigned long rand_state = 1;
+static uint64_t rand_state = 1;
 void srand(unsigned seed) { rand_state = seed; }
 int rand(void)
 {
-    rand_state = rand_state * 6364136223846793005UL + 1442695040888963407UL;
+    rand_state = rand_state * 6364136223846793005ULL + 1442695040888963407ULL;
     return (int)(rand_state >> 33);
 }
 

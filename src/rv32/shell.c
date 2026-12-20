@@ -233,6 +233,23 @@ static int number(const char *arg, int max)
 }
 #endif
 
+/* run [program [arguments] [&]], debug [program [arguments]] */
+static int program_command(const char *op, const char *name, const char *args)
+{
+    char full[CMDLINE_LEN];
+    int debug = *op == 'd';
+    if (!*name && !debug) {
+        program_list();
+        return 0;
+    }
+    int n = ksnprintf(full, sizeof(full), "%s%s%s", name, *args ? " " : "", args);
+    if (debug) return debug_command(full);
+    int background = n > 2 && full[n-1] == '&' && full[n-2] == ' ';
+    if (background) full[n-2] = 0;
+    int pid = program_start(full, 0);
+    return pid < 0 || background ? pid : program_wait(pid);
+}
+
 void shell_command(char *line)
 {
     char *arg = split(line);
@@ -261,6 +278,11 @@ void shell_command(char *line)
     else if (!strcmp(line, "ls")) list(arg);
     else if (!strcmp(line, "cat")) rc = file_io(arg, 0, 0, 0);
     else if (!strcmp(line, "write")) rc = file_io(arg, text, strlen(text), 0);
+    else if (!strcmp(line, "run") || !strcmp(line, "debug")) rc = program_command(line, arg, text);
+    else if (!strcmp(line, "kill")) {
+        int pid = program_running();
+        rc = pid ? nsk_kill(pid) : -ESRCH;
+    }
     else if (!strcmp(line, "echo")) kprintf("%s%s%s\n", arg, *text ? " " : "", text);
 #ifdef MIC_DIN
     else if (!strcmp(line, "mic")) {
@@ -291,7 +313,7 @@ void shell_command(char *line)
         }
     }
 #endif
-    else kprintf("commands: ls cat echo write accel free threads uptime help"
+    else kprintf("commands: ls cat echo write accel free threads uptime run debug kill help"
 #ifdef LCD_RESET
                  " fill"
 #endif

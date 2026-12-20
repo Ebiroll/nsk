@@ -243,10 +243,44 @@ void rv_uart_rx_enable(void)
     REG(UART0 + 0x0c) = 1;     /* RX FIFO threshold */
 }
 
-int rv_uart_read(void)
+/* Keystrokes that arrived while a program ran in the foreground. */
+static char typed[256];
+static volatile unsigned typed_in, typed_out;
+
+static int fifo_read(void)
 {
     if (REG(UART0 + 0x1c) & 0xff)
         return REG(UART0) & 0xff;
     REG(UART0 + 0x10) = 1;
     return -1;
+}
+
+/* One reader at a time: the server behind /dev/ser1. */
+int rv_uart_read(void)
+{
+    uint64_t flags = irq_save();
+    kernel_lock();
+    int c = typed_out != typed_in ? (uint8_t)typed[typed_out++ % sizeof(typed)] : fifo_read();
+    kernel_unlock();
+    irq_restore(flags);
+    return c;
+}
+
+/* Keep what is typed. 1 if it was Ctrl-C, which also discards the rest. */
+int rv_uart_poll(void)
+{
+    int c, stop = 0;
+    uint64_t flags = irq_save();
+    kernel_lock();
+    while ((c = fifo_read()) >= 0) {
+        if (c == 3) {
+            stop = 1;
+            typed_out = typed_in;
+        } else if (typed_in - typed_out < sizeof(typed)) {
+            typed[typed_in++ % sizeof(typed)] = (char)c;
+        }
+    }
+    kernel_unlock();
+    irq_restore(flags);
+    return stop;
 }

@@ -4,11 +4,18 @@
 #define TIMER_IRQ 17
 #define IPI_IRQ 16
 #define PSRAM_BASE 0x50000000u
+/* The start of PSRAM holds the running program, linked for this address. */
+#define PROGRAM_BASE PSRAM_BASE
+#define PROGRAM_SIZE 0x100000u
 #ifndef __ASSEMBLER__
 unsigned kheap_internal_free(void);
 void kheap_add_psram(unsigned bytes);
 unsigned rv_psram_init(void);
 void rv_psram_access(void);
+void *kmalloc_psram(unsigned n);
+extern unsigned rv_psram_bytes;
+void rv_sync_code(const void *p, unsigned n);
+int rv_uart_poll(void);
 int rv_start_secondary(void);
 void rv_ack_ipi(void);
 void rv_end_flashboot(void);
@@ -36,6 +43,19 @@ int accel_digits(void);
 int speech_command(unsigned seconds);
 #endif
 int services_start(void);
+struct process;
+int rv_thread_create(struct process *p, void *(*fn)(void *), void *arg, const void *attr,
+                     int prio, int policy, const char *name);
+/* Programs. All return an errno value below zero on failure. */
+int program_start(const char *cmdline, int stopped);    /* the pid */
+int program_running(void);                              /* the pid, or 0 */
+int program_wait(int pid);
+void program_result(int *code, int *signal);
+const char *program_last(void);
+int program_store(const char *name, void *image, unsigned size);    /* takes a kmalloc block */
+void program_list(void);
+int debug_start(void);
+int debug_command(const char *cmdline);
 void shell_command(char *line);
 int sd_command(const char *op, const char *path, const char *value);
 int panel_draw(unsigned rgb, const char *text, unsigned len);

@@ -137,9 +137,8 @@ static void monitor(void)
         struct _pulse pulse;
         CHECK(MsgReceive(chid, &pulse, sizeof(pulse), 0) == 0);
         char input[128];
-        int count = io_read(serial, input, sizeof(input));
-        CHECK(count >= 0);
-        for (int i = 0; i < count; ++i) {
+        int count;
+        while ((count = io_read(serial, input, sizeof(input))) > 0) for (int i = 0; i < count; ++i) {
             unsigned c = (uint8_t)input[i];
             /* Arrow keys send ESC [ A or ESC O A. Swallow other sequences. */
             if (c == 27) {
@@ -171,6 +170,7 @@ static void monitor(void)
                 uart_putc(c);
             }
         }
+        CHECK(count == 0);
         CHECK(InterruptUnmask(irq, irq) == 0);
     }
 }
@@ -305,6 +305,7 @@ static void *test(void *arg)
     CHECK(ChannelDestroy(channel) == 0);
     CHECK(ifs_init() == 0);
     CHECK(services_start() == 0);
+    CHECK(debug_start() == 0);
     CHECK(accel_start() == 0);
     CHECK(accel_test() == 0);
     struct _thread_attr attr = { .__stacksize = ram_bytes ? 512 * 1024 : DEFAULT_STACK };
@@ -329,8 +330,9 @@ void rv_boot(void)
 #ifdef NSK_TFLM
     kprintf("CPU %u MHz\n", rv_cpu_320mhz());
 #endif
-    ram_bytes = rv_psram_init();
+    ram_bytes = rv_psram_bytes = rv_psram_init();
     kprintf("PSRAM %u MiB\n", ram_bytes >> 20);
+    if (ram_bytes) ram_bytes -= PROGRAM_SIZE;
     kernel_lock();
     kernel_init();
     if (ram_bytes) {

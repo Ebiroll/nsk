@@ -13,9 +13,26 @@
 
 void rv_psram_access(void)
 {
-    /* Per-hart PMA7, 64 MiB NAPOT window, data only. */
+    /* Per-hart PMA7, 64 MiB NAPOT window, read, write and execute. */
     __asm__ volatile("csrw 0xbd7, %0; csrw 0xbc7, %1"
-                     :: "r"(0x147fffff), "r"(0xc0000019) : "memory");
+                     :: "r"(0x147fffff), "r"(0xc000001d) : "memory");
+}
+
+unsigned rv_psram_bytes;
+
+#define CACHE(rom, map, p, n) ((int (*)(unsigned, const void *, unsigned))(rom))(map, p, n)
+
+/* Code was written to PSRAM: from the data cache to memory, and out of
+ * both instruction caches. Each hart runs fence.i in arch_switch(). */
+void rv_sync_code(const void *p, unsigned n)
+{
+    uintptr_t start = (uintptr_t)p & ~63u, end = ((uintptr_t)p + n + 63) & ~63u;
+    uint64_t flags = irq_save();
+    kernel_lock();
+    CACHE(0x2f8005f0, BIT(4), (void *)start, end - start);
+    CACHE(0x2f8005e8, BIT(0) | BIT(1), (void *)start, end - start);
+    kernel_unlock();
+    irq_restore(flags);
 }
 
 static int power_on(void)
@@ -114,7 +131,7 @@ unsigned rv_psram_init(void)
     MSPI2(0x3c) = (MSPI2(0x3c) & ~BIT(31)) | 1;
     MSPI2(0x0c) |= BIT(25) | BIT(26);
 
-    /* ROM cache functions. Only data accesses use the PSRAM window. */
+    /* ROM cache functions. The instruction caches share the MMU table. */
     ((void (*)(void))0x2f8006ac)();
     MSPI2(0x384) &= ~(3u << 3);
     for (unsigned i = 0; i < 1024; ++i) {
@@ -123,6 +140,9 @@ unsigned rv_psram_init(void)
     }
     ((int (*)(unsigned))0x2f8005f8)(BIT(4));
     ((void (*)(unsigned))0x2f8006b0)(0);
+    ((int (*)(unsigned))0x2f8005f8)(BIT(0) | BIT(1));
+    ((void (*)(unsigned))0x2f800690)(0);
+    ((void (*)(unsigned))0x2f8006a0)(0);
     __asm__ volatile("fence rw, rw" ::: "memory");
 
     /* Write all tags before checking any, to catch aliased pages. */

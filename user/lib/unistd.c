@@ -271,10 +271,14 @@ int nsk_dma_free(void *p, size_t len)
 /* Write the cache's copy of [p, p+len) to memory and forget it. */
 void nsk_dma_sync(const void *p, size_t len)
 {
+#ifdef __riscv
+    ((int (*)(unsigned, const void *, size_t))0x2f8005f4)(1 << 4, p, len);     /* ESP32-S31 ROM */
+#else
     uintptr_t a = (uintptr_t)p & ~63ul, end = (uintptr_t)p + len;
     for (; a < end; a += 64)
         __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+#endif
 }
 
 /* Big writes: one _IO_WRITE_BIG message of up to 64 KiB where the server

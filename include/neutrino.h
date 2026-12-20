@@ -528,6 +528,9 @@ enum {
     NSK_DBG_READ,       /* a = address, b = buffer, c = bytes (at most 1024) */
     NSK_DBG_WRITE,      /* also into read-only pages: breakpoints */
     NSK_DBG_NEXTPAGE,   /* a = address, b = uint64_t *: the next mapped page at or after it */
+    NSK_DBG_THREAD,     /* RV32: a = tid, b = text buffer, c = its size: name and state.
+                           RV32 has no READ, WRITE and NEXTPAGE, as all memory is shared, and
+                           CONT with a tid lets only that thread run, without a step. */
 };
 struct nsk_dbg_status {
     int         stopped;
@@ -538,7 +541,11 @@ struct nsk_dbg_status {
     char        name[16];
 };
 struct nsk_dbg_regs {
+#ifdef __riscv
+    uint32_t    x[32], pc;
+#else
     uint64_t    x[31], sp, pc, pstate;
+#endif
 };
 static inline long nsk_debug(int op, int pid, long a, long b, long c)
 { return __kercall(__KER_NSK_DEBUG, op, pid, a, b, c); }

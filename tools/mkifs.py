@@ -35,7 +35,7 @@ def dirent(ino, mode, mtime, body, uid=0, gid=0):
     return ATTR.pack(ATTR.size + len(body), 0, ino, mode, gid, uid, mtime) + body
 
 
-def build(root, out, mountpoint="/", zero_time=False):
+def build(root, out, mountpoint="/", zero_time=False, elf_align=4096):
     entries = []                    # (path, lstat, kind)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
@@ -84,7 +84,7 @@ def build(root, out, mountpoint="/", zero_time=False):
         with open(os.path.join(root, path), "rb") as f:
             content = f.read()
         # ELF files are page aligned so they can later be mapped in place
-        align = 4096 if content[:4] == b"\x7fELF" else 4
+        align = elf_align if content[:4] == b"\x7fELF" else 4
         pos = hdr_dir_size + len(data)
         data += b"\0" * (-pos % align)
         offsets[path] = (hdr_dir_size + len(data), len(content))
@@ -150,12 +150,13 @@ def main():
     ap.add_argument("-l", metavar="image", help="list an image")
     ap.add_argument("-m", metavar="mountpoint", default="/")
     ap.add_argument("-n", action="store_true", help="set all modification times to 0 (reproducible)")
+    ap.add_argument("-a", metavar="bytes", type=int, default=4096, help="alignment of ELF files")
     ap.add_argument("rootdir", nargs="?")
     a = ap.parse_args()
     if a.l:
         listing(a.l)
     elif a.o and a.rootdir:
-        build(a.rootdir, a.o, a.m, a.n)
+        build(a.rootdir, a.o, a.m, a.n, a.a)
     else:
         ap.error("need -o image rootdir, or -l image")
 
