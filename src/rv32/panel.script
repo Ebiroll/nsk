@@ -1,0 +1,2 @@
+0.05 uart0 wifi nsk-test
+0.10 uart0 write /dev/lcd NSK on Mosaico

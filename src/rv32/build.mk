@@ -1,0 +1,115 @@
+KIT ?= mosaico
+ifneq ($(words $(KIT)),1)
+$(error Expected one S31 kit name)
+endif
+ifneq ($(KIT),$(notdir $(KIT)))
+$(error Expected a kit name from boards/s31)
+endif
+OUT := build/$(BOARD)$(if $(filter-out mosaico,$(KIT)),-$(KIT))
+PROFILE := boards/s31/$(KIT).h
+FAT := third_party/fatfs
+IFS ?= $(OUT)/nsk.ifs
+TOOLS := build/s31-tools
+ESPTOOL ?= $(or $(wildcard $(TOOLS)/env/bin/esptool),esptool)
+ESP32SIM ?= $(or $(wildcard $(TOOLS)/esp32sim),esp32sim)
+ESP_EMU ?= $(or $(wildcard $(TOOLS)/esp-emu),esp-emu)
+PSRAM_MB ?= 16
+ROM ?= $(wildcard $(TOOLS)/esp32s31_rev0_rom.elf)
+SIM_FLAGS ?= --no-jit
+SRC := src/kernel.c src/ifs.c src/ifs_blob.S $(FAT)/ff.c $(FAT)/ffunicode.c src/lib.c src/kmalloc.c src/kprintf.c $(wildcard src/rv32/*.c) src/rv32/start.S
+FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=0 \
+         -ffreestanding -nostdlib -Os -g -Wall -ffunction-sections -fdata-sections \
+         -Iinclude -Iuser/fs -I$(FAT) -idirafter user/include -include boards/esp32s31.h \
+         -include $(PROFILE) -DIFS_FILE='"$(IFS)"'
+.PHONY: all clean run test test-esp-emu test-both test-sizes
+all: $(OUT)/nsk.bin
+
+$(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print)
+	mkdir -p $(OUT)
+	python3 tools/mkifs.py -n -o $@ ifs
+
+$(OUT)/esp32sim.elf: FLAGS += -DESP32SIM_RAW_PSRAM
+$(OUT)/nsk.elf $(OUT)/esp32sim.elf: $(SRC) $(IFS) $(PROFILE) user/fbfont.h user/fs/ffconf.h $(FAT)/ff.h $(FAT)/diskio.h $(wildcard include/*.h) boards/esp32s31.h src/rv32/build.mk src/rv32/link.ld
+	mkdir -p $(OUT)
+	clang -fuse-ld=lld $(FLAGS) -Wl,--gc-sections,--no-relax,-T,src/rv32/link.ld $(SRC) -o $@
+	llvm-size $@
+$(OUT)/%.bin: $(OUT)/%.elf
+	$(ESPTOOL) --chip esp32s31 elf2image -o $@ $<
+$(OUT)/flash.bin: $(OUT)/nsk.bin
+	$(ESPTOOL) --chip esp32s31 merge-bin -o $@ 0x2000 $<
+
+EMU_ARGS = --chip esp32s31 --firmware $(OUT)/flash.bin --console uart0 \
+           --psram-size $(if $(filter 0,$(PSRAM_MB)),0,$(PSRAM_MB)M)
+run: $(OUT)/flash.bin
+	$(ESP_EMU) $(EMU_ARGS) $(if $(SD_IMAGE),--sd $(SD_IMAGE))
+
+test-both: test test-esp-emu
+
+test-sizes:
+	@set -e; for mb in 0 4 8 16 32 64; do \
+	    $(MAKE) BOARD=esp32s31 test-esp-emu PSRAM_MB=$$mb; \
+	done
+
+test-esp-emu: $(OUT)/flash.bin
+	$(ESP_EMU) $(EMU_ARGS) --timeout 2s \
+	    --inject-on 'nsk> ' --inject 'cat /etc/issue\nls /dev\nwrite /dev/ser1 serial-ok\nthreads\nuptime\n' --exit-on ' ms' \
+	    >$(OUT)/esp-emu.log 2>&1 || { cat $(OUT)/esp-emu.log; exit 1; }
+	@cat $(OUT)/esp-emu.log
+	@test "$$(grep -c '^Welcome to NSK' $(OUT)/esp-emu.log)" -eq 2
+	@grep -q '^serial-ok' $(OUT)/esp-emu.log
+	@grep -q '^/dev/null' $(OUT)/esp-emu.log
+	@grep -q '^PSRAM $(PSRAM_MB) MiB' $(OUT)/esp-emu.log
+	@grep -q '^2 CPUs online, shared memory OK' $(OUT)/esp-emu.log
+	@grep -q '^NSK ESP32-S31 PASS' $(OUT)/esp-emu.log
+	@grep -q 'monitor .*RUNNING' $(OUT)/esp-emu.log
+	@grep -Eq '^uptime [0-9]+ ms' $(OUT)/esp-emu.log
+	@! grep -Eq 'FAIL|^trap |stack overflow' $(OUT)/esp-emu.log
+
+test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
+	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \
+	    --bootloader $< --elf $(OUT)/esp32sim.elf --console uart0 --max-seconds 0.25 \
+	    --script src/rv32/test.script $(SIM_FLAGS) >$(OUT)/test.log 2>&1 || { cat $(OUT)/test.log; exit 1; }
+	@cat $(OUT)/test.log
+	@grep -q '^PSRAM 16 MiB' $(OUT)/test.log
+	@grep -q '^2 CPUs online, shared memory OK' $(OUT)/test.log
+	@test "$$(grep -c '^NSK ESP32-S31 PASS' $(OUT)/test.log)" = 1
+	@grep -q 'monitor .*RUNNING' $(OUT)/test.log
+	@grep -Eq '^uptime (9[0-9]|10[0-9]) ms' $(OUT)/test.log
+	@! grep -Eq 'FAIL|^trap |stack overflow|[1-9][0-9]* (unmodelled peripheral registers|peripheral registers whose model refused)' $(OUT)/test.log
+
+clean:
+	rm -rf -- "$(OUT)"
+
+.PHONY: test-sd sd-roundtrip test-panel report
+test-sd:
+	$(MAKE) BOARD=esp32s31 KIT=sdhost sd-roundtrip
+
+sd-roundtrip: $(OUT)/flash.bin
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/card.img"; rmdir "$$tmp"' EXIT; \
+	mkfs.fat -C -F 32 "$$tmp/card.img" 65536; \
+	free_clusters() { python3 -c 'import sys; f=open(sys.argv[1],"rb"); f.seek(512+488); print(int.from_bytes(f.read(4),"little"))' "$$tmp/card.img"; }; \
+	before=$$(free_clusters); \
+	$(ESP_EMU) $(EMU_ARGS) --sd "$$tmp/card.img,slot=0" --timeout 2s \
+	    --inject-on 'nsk> ' --inject 'write /sd/check.txt fat-roundtrip\nuptime\n' \
+	    --exit-on ' ms' >$(OUT)/write.log 2>&1; \
+	grep -q '^SD mounted FAT32' $(OUT)/write.log; \
+	test "$$(free_clusters)" -eq "$$((before - 1))"; \
+	fsck.fat -n "$$tmp/card.img"; \
+	$(ESP_EMU) $(EMU_ARGS) --sd "$$tmp/card.img,slot=0,ro" --timeout 2s \
+	    --inject-on 'nsk> ' --inject 'ls /sd\ncat /sd/check.txt\nuptime\n' \
+	    --exit-on ' ms' >$(OUT)/read.log 2>&1; \
+	grep '^check.txt' $(OUT)/read.log; grep '^fat-roundtrip' $(OUT)/read.log
+
+test-panel: $(OUT)/esp32sim.bin
+	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \
+	    --bootloader $< --console uart0 --max-seconds 0.8 --wifi ssid=nsk-test \
+	    --script src/rv32/panel.script --tft-png $(OUT)/panel.png >$(OUT)/panel.log 2>&1
+	@grep 'Wi-Fi associated with nsk-test' $(OUT)/panel.log
+	@grep 'ARP reply from 10.0.2.2' $(OUT)/panel.log
+	@grep 'CO5300 1 RAMWR, 230400 pixels.*0 transactions dropped' $(OUT)/panel.log
+
+report: test-esp-emu
+	@grep '^free SRAM' $(OUT)/esp-emu.log
+	@mib=$$(awk '$$2=="FLASH_MIB" {print $$3}' $(PROFILE)); size=$$(wc -c <$(OUT)/nsk.bin); \
+	echo "ROM image $$size bytes"; \
+	if test -n "$$mib"; then echo "NOR bytes beyond image $$((mib * 1048576 - 8192 - size))"; fi

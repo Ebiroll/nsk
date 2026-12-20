@@ -1,6 +1,8 @@
-# NSK: a QNX-style microkernel proof of concept for aarch64
+# NSK: a QNX-style microkernel proof of concept for AArch64 and RV32
 
-A small, from-scratch microkernel that follows QNX Neutrino's design: priority-based preemptive scheduling, synchronous message passing, pulses, and interrupts delivered as events. It targets QEMU `virt`, Raspberry Pi 4 and 5, the Radxa ROCK 5B and the BeagleY-AI. It contains no QNX code. The kernel-call API in `include/neutrino.h` uses QNX's names and argument order, so the test programs read like QNX code.
+A small, from-scratch microkernel that follows QNX Neutrino's design: priority-based preemptive scheduling, synchronous message passing, pulses, and interrupts delivered as events. It targets QEMU `virt`, Raspberry Pi 4 and 5, the Radxa ROCK 5B, the BeagleY-AI and ESP32-S31. It contains no QNX code. The kernel-call API in `include/neutrino.h` uses QNX's names and argument order, so the test programs read like QNX code.
+
+The [ESP32-S31 port](docs/BSP-ESP32S31.md) runs the shared scheduler, IPC, synchronization and timer code on both RV32 HP cores. It boots directly from ROM, maps PSRAM into the kernel heap and provides a UART0 shell with a read-only IFS and message-based devices under `/dev`. Board profiles select the Mosaico display or an SDMMC host with FAT32. Run `make BOARD=esp32s31 test-both` to test with Espressif’s emulator and esp32sim, or `make BOARD=esp32s31 run` for the interactive shell. Physical ESP-Mosaico testing is pending.
 
 The SMP kernel runs on up to four CPUs. QEMU `virt` and `virt3` pass 48 boot tests with four CPUs, and so does a physical ROCK 5B; the Pi machines of the QEMU fork (`raspi4b`, `raspi5b`) and a physical Raspberry Pi 4 (SMP builds 0.14, 0.15) passed the 46 there were before the math and C++ tests, and have not been run again since. The Pi 4 supports Ethernet, SSH and telnet, SD updates and trial boots (`tryboot`). The Raspberry Pi 5 runs on the board too (Ethernet, Wi-Fi, USB, I2C and SPI: see the commands below).
 

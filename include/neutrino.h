@@ -2,8 +2,8 @@
  * neutrino.h -- the kernel-call API, modelled on QNX Neutrino's
  * <sys/neutrino.h>. Names and argument order follow QNX so code written
  * against this can later be built against real QNX headers and vice versa.
- * Every call is an `svc #0` with the call number in x8, exactly as a user
- * process will do once processes run at EL0.
+ * AArch64 uses svc #0 with the number in x8. RV32 uses ecall with the
+ * number in a7 and up to five arguments in a0-a4.
  *
  * Struct layouts (_thread_attr, sched_param, _thread_local_storage) follow
  * the QNX ones as closely as written from memory allows; check them against
@@ -156,7 +156,7 @@ struct _thread_attr {               /* this is what pthread_attr_t is in QNX */
 
 /* Per-thread data at the top of each stack. TPIDR_EL0 points at a 16-byte
  * TCB whose first word points here; compiler `__thread` variables follow
- * the TCB (aarch64 local-exec TLS model). */
+ * the TCB (aarch64 local-exec TLS model). RV32 tp points just past the TCB. */
 struct _thread_local_storage {
     void      (*__exitfunc)(void *);
     void       *__arg;
@@ -178,8 +178,13 @@ struct _thread_local_storage {
 static inline struct _thread_local_storage *__tls(void)
 {
     void **tp;
+#ifdef __riscv
+    __asm__("mv %0, tp" : "=r"(tp));
+    return (struct _thread_local_storage *)tp[-4];
+#else
     __asm__("mrs %0, tpidr_el0" : "=r"(tp));
     return (struct _thread_local_storage *)tp[0];
+#endif
 }
 #define errno (*__tls()->__errptr)
 
@@ -219,6 +224,16 @@ struct _pulse {                 /* layout as in QNX <sys/neutrino.h> */
 
 static inline long __kercall(long n, long a0, long a1, long a2, long a3, long a4)
 {
+#ifdef __riscv
+    register long call __asm__("a7") = n;
+    register long r0 __asm__("a0") = a0;
+    register long r1 __asm__("a1") = a1;
+    register long r2 __asm__("a2") = a2;
+    register long r3 __asm__("a3") = a3;
+    register long r4 __asm__("a4") = a4;
+    __asm__ volatile("ecall" : "+r"(r0) : "r"(call), "r"(r1), "r"(r2), "r"(r3), "r"(r4) : "memory");
+    return r0;
+#else
     register long x8 __asm__("x8") = n;
     register long x0 __asm__("x0") = a0;
     register long x1 __asm__("x1") = a1;
@@ -230,6 +245,7 @@ static inline long __kercall(long n, long a0, long a1, long a2, long a3, long a4
                      : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
                      : "memory");
     return x0;
+#endif
 }
 
 /* --- threads ------------------------------------------------------------ */
@@ -282,7 +298,15 @@ static inline int nsk_cpu(void)
 
 /* --- time --------------------------------------------------------------- */
 static inline uint64_t ClockTime(void)          /* ns since boot */
-{ return (uint64_t)__kercall(__KER_CLOCK_TIME, 0, 0, 0, 0, 0); }
+{
+#ifdef __riscv
+    uint64_t ns;
+    __kercall(__KER_CLOCK_TIME, (long)&ns, 0, 0, 0, 0);
+    return ns;
+#else
+    return (uint64_t)__kercall(__KER_CLOCK_TIME, 0, 0, 0, 0, 0);
+#endif
+}
 
 /* The real-time clock: nanoseconds since 1970 (UTC), as QNX's
  * ClockTime(CLOCK_REALTIME, new, old). It runs from 0 at boot until someone
@@ -290,15 +314,19 @@ static inline uint64_t ClockTime(void)          /* ns since boot */
  * the time before the change. clock_gettime() and clock_settime() use it. */
 static inline int nsk_clock_realtime(const uint64_t *new_ns, uint64_t *old_ns)
 {
+#ifdef __riscv
+    return (int)__kercall(__KER_CLOCK_REALTIME, (long)new_ns, (long)old_ns, 0, 0, 0);
+#else
     if (old_ns)
         *old_ns = (uint64_t)__kercall(__KER_CLOCK_REALTIME, 0, 0, 0, 0, 0);
     if (new_ns)
         return (int)__kercall(__KER_CLOCK_REALTIME, 1, (long)*new_ns, 0, 0, 0);
     return 0;
+#endif
 }
 
 static inline int nanosleep_ns(uint64_t ns)
-{ return (int)__kercall(__KER_NANOSLEEP, (long)ns, 0, 0, 0, 0); }
+{ return (int)__kercall(__KER_NANOSLEEP, (long)ns, (long)(ns >> 32), 0, 0, 0); }
 
 static inline unsigned delay(unsigned ms)       /* QNX's delay() */
 { nanosleep_ns((uint64_t)ms * 1000000ULL); return 0; }

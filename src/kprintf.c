@@ -4,7 +4,11 @@
 struct out { char *buf; size_t n, pos; };
 
 /* The system log: the last KLOG_SIZE bytes of console output. */
+#ifdef NSK_RV32
+#define KLOG_SIZE 4096
+#else
 #define KLOG_SIZE   (128 * 1024)
+#endif
 static char klog[KLOG_SIZE];
 static uint64_t klog_total;             /* bytes ever logged; the newest is at total - 1 */
 
@@ -14,7 +18,11 @@ static uint64_t console_acquire(void)
 {
     uint64_t d = irq_save();
     while (__atomic_exchange_n(&console_lock, 1, __ATOMIC_ACQUIRE))
+#ifdef NSK_RV32
+        __asm__ volatile("nop");
+#else
         __asm__ volatile("yield");
+#endif
     return d;
 }
 
@@ -100,12 +108,12 @@ static int format(struct out *o, const char *f, va_list ap)
         if (*f == 'z') { lng = 1; f++; }
         switch (*f) {
         case 'd': case 'i': {
-            int64_t v = lng ? va_arg(ap, int64_t) : va_arg(ap, int);
+            int64_t v = lng >= 2 ? va_arg(ap, int64_t) : lng ? va_arg(ap, long) : va_arg(ap, int);
             emit_num(o, v < 0 ? (uint64_t)-v : (uint64_t)v, 10, v < 0, width, zero, left, 0);
             break;
         }
         case 'u': case 'x': case 'X': case 'o': {
-            uint64_t v = lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned);
+            uint64_t v = lng >= 2 ? va_arg(ap, uint64_t) : lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned);
             emit_num(o, v, *f == 'u' ? 10 : *f == 'o' ? 8 : 16, 0, width, zero, left, *f == 'X');
             break;
         }

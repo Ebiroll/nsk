@@ -5,7 +5,7 @@
  */
 #include "kernel.h"
 
-struct blk {
+struct __attribute__((aligned(16))) blk {
     size_t      size;       /* payload bytes */
     struct blk *next;       /* next block by address */
     uint64_t    free;
@@ -26,8 +26,35 @@ void kmalloc_init(void)
     heap->magic = BLK_MAGIC;
 }
 
+#ifdef NSK_RV32
+static size_t external_size;
+
+size_t kheap_internal_free(void)
+{
+    size_t n = 0;
+    for (struct blk *b = heap; b && (uintptr_t)b < PSRAM_BASE; b = b->next)
+        if (b->free) n += b->size;
+    return n;
+}
+
+/* Add the PSRAM extent before scheduling. Keep internal SRAM first so
+ * ordinary thread stacks and synchronization objects stay on chip. */
+void kheap_add_psram(size_t bytes)
+{
+    struct blk *last = heap;
+    while (last->next)
+        last = last->next;
+    struct blk *ext = (void *)PSRAM_BASE;
+    *ext = (struct blk){ .size = bytes - sizeof(*ext), .free = 1, .magic = BLK_MAGIC };
+    last->next = ext;
+    external_size = bytes;
+}
+#endif
+
 void *kmalloc(size_t n)
 {
+    if (n > SIZE_MAX - 15)
+        return 0;
     n = ALIGN16(n ? n : 1);
     for (struct blk *b = heap; b; b = b->next) {
         if (!b->free || b->size < n)
@@ -58,7 +85,8 @@ void kfree(void *p)
     }
     b->free = 1;
     for (b = heap; b; b = b->next)                          /* coalesce */
-        while (b->free && b->next && b->next->free) {
+        while (b->free && b->next && b->next->free &&
+               (uintptr_t)(b + 1) + b->size == (uintptr_t)b->next) {
             b->size += sizeof(struct blk) + b->next->size;
             b->next = b->next->next;
         }
@@ -75,5 +103,9 @@ size_t kheap_free(void)
 
 size_t kheap_size(void)
 {
-    return (size_t)(__heap_end - __heap_start);
+    size_t size = (size_t)(__heap_end - __heap_start);
+#ifdef NSK_RV32
+    size += external_size;
+#endif
+    return size;
 }

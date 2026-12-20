@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef NSK_RV32
+#define MAX_CPUS 2
+#else
 #define MAX_CPUS 4
+#endif
 #define KSTACK_SHIFT 14
 #define RESCHED_SGI 1
 
@@ -22,9 +26,15 @@ extern unsigned online_cpus;         /* runmask, fixed before the scheduler star
 
 static inline unsigned cpu_id(void)
 {
+#ifdef NSK_RV32
+    unsigned id;
+    __asm__ volatile("csrr %0, mhartid" : "=r"(id));
+    return id;
+#else
     uint64_t id;
     __asm__ volatile("mrs %0, tpidr_el1" : "=r"(id));
     return (unsigned)id;
+#endif
 }
 
 static inline struct cpu *this_cpu(void) { return &cpus[cpu_id()]; }

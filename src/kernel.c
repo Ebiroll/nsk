@@ -25,13 +25,19 @@ void kernel_lock(void)
 {
     unsigned ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_RELAXED);
     while (__atomic_load_n(&serving, __ATOMIC_ACQUIRE) != ticket)
+#ifdef NSK_RV32
+        __asm__ volatile("nop");
+#else
         __asm__ volatile("wfe");
+#endif
 }
 
 void kernel_unlock(void)
 {
     __atomic_store_n(&serving, __atomic_load_n(&serving, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+#ifndef NSK_RV32
     __asm__ volatile("dsb ish; sev" ::: "memory");
+#endif
 }
 
 volatile uint64_t ticks;
@@ -52,9 +58,11 @@ static struct sigevent irq_events[MAX_IRQS];
 static uint8_t irq_unsent[MAX_IRQS];
 static int irq_unsent_n;
 static struct process *irq_owner[MAX_IRQS];
+#ifndef NSK_RV32
 static void release_process(struct process *p);
-static void timers_tick(void);
 static void timers_release(struct process *p);
+#endif
+static void timers_tick(void);
 static void timeout_after_call(struct thread *t);
 static struct { char path[NAME_LEN]; int chid; } names[MAX_NAMES];      /* path manager */
 
@@ -277,6 +285,14 @@ static void reschedule(void)
 
 /* ---------------------------------------------------------------- per-thread CPU state */
 
+#ifdef NSK_RV32
+static void arch_switch(struct thread *old)
+{
+    if (old != current)
+        ctx_switches++;
+}
+
+#else
 static void set_fp(int on)
 {
     uint64_t v = on ? (3UL << 20) : 0;
@@ -331,6 +347,7 @@ static void quiesce_process(struct process *p)
     }
 }
 
+#endif
 /* ---------------------------------------------------------------- threads */
 
 static void thread_trampoline_exit(void *status)
@@ -354,6 +371,12 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     size_t ssize = at && at->__stacksize ? at->__stacksize : DEFAULT_STACK;
     uint8_t *base = at ? at->__stackaddr : 0;
     int flags = at ? at->__flags : 0;
+#ifdef NSK_RV32
+    if (flags & NSK_THREAD_FPU)
+        return -ENOSYS;
+    if (!fn || ssize > UINTPTR_MAX - (uintptr_t)base || (!base && ssize > kheap_size()))
+        return -EINVAL;
+#endif
 
     if (prio < 0 || prio >= NPRIO || (policy != SCHED_FIFO && policy != SCHED_RR))
         return -EINVAL;
@@ -377,11 +400,17 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     int owned = !base;
     uint8_t *raw = 0, *guard = 0;
     if (owned) {
+#ifdef NSK_RV32
+        base = raw = kmalloc(ssize);
+        if (!base)
+            return -ENOMEM;
+#else
         /* page-aligned stack with an unmapped guard page below it */
         if (!(raw = kmalloc(ssize + 2 * PAGE_SIZE)))
             return -ENOMEM;
         guard = (uint8_t *)(((uintptr_t)raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
         base = guard + PAGE_SIZE;
+#endif
     }
     struct fpctx *fp = 0;
     if (flags & NSK_THREAD_FPU) {
@@ -411,9 +440,11 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     tls->__tid = tid;
     tls->__stackaddr = base;
     *(uint64_t *)base = STACK_MAGIC;
+#ifndef NSK_RV32
     if (guard)
         mmu_guard(guard, 1);
 
+#endif
     memset(t, 0, sizeof(*t));
     struct frame *f = &t->frame;
     f->x[0] = (uint64_t)arg;
@@ -421,8 +452,12 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     f->x[30] = (uint64_t)(tls->__exitfunc ? tls->__exitfunc : thread_trampoline_exit);
     f->sp_el0 = (uint64_t)tp;                   /* the thread's own stack */
     f->elr = (uint64_t)fn;
+#ifdef NSK_RV32
+    f->x[28] = (uintptr_t)(tp + 16);    /* RISC-V tp addresses the TLS image */
+#else
     f->spsr = 0x4;                              /* EL1t: EL1 on SP_EL0, interrupts enabled */
 
+#endif
     t->ctx = f;
     t->tid = tid;
     t->prio = t->base_prio = t->run_prio = (uint8_t)prio;
@@ -430,6 +465,9 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     t->stack_base = base;
     t->stack_size = ssize;
     t->stack_owned = owned;
+#ifdef NSK_RV32
+    t->detached = !!(flags & PTHREAD_CREATE_DETACHED);
+#endif
     t->stack_raw = raw;
     t->guard = guard;
     t->tpidr = (uint64_t)tp;
@@ -440,6 +478,7 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     return tid;
 }
 
+#ifndef NSK_RV32
 /* A thread at EL0 in process p. Its stack and TLS live in the process and
  * are set up by proc_thread_create(). */
 int uthread_create(struct process *p, const struct uthread_args *a)
@@ -481,6 +520,7 @@ int uthread_create(struct process *p, const struct uthread_args *a)
     return t->tid;
 }
 
+#endif
 static struct thread *thread_by_id(long tid)
 {
     if (tid < 1 || tid > MAX_THREADS || threads[tid - 1].state == STATE_DEAD)
@@ -532,6 +572,10 @@ static void thread_kill(struct thread *t)
 
     kfree(t->fp);
     t->fp = 0;
+#ifdef NSK_RV32
+    if (!joined && !t->detached)
+        t->state = STATE_ZOMBIE;
+#else
     if (t->proc) {                              /* frees the process with its last thread */
         struct process *p = t->proc;
         t->proc = 0;
@@ -542,18 +586,24 @@ static void thread_kill(struct thread *t)
             t->zproc = p;
         }
     }
+#endif
     if (t->stack_owned) {                       /* the kernel has its own stack, so */
+#ifndef NSK_RV32
         mmu_guard(t->guard, 0);                 /* this is safe even for `current` */
+#endif
         kfree(t->stack_raw);
     }
 }
 
 /* ---- debugging: stopping a process, and who is told ---------------------- */
 
+#ifndef NSK_RV32
 static int dumper_coid, dumper_pid;     /* told of faults in processes without a debugger */
+#endif
 static struct channel *chan_by_coid(long coid);
 static long pulse_send(struct channel *ch, int prio, int code, int value);
 
+#ifndef NSK_RV32
 static void debug_pulse(int coid, int code, int pid)
 {
     struct channel *ch = coid ? chan_by_coid(coid) : 0;
@@ -599,6 +649,7 @@ static void kill_process(struct process *p)
             thread_kill(&threads[i]);
 }
 
+#endif
 static long k_thread_join(long tid, void **status)
 {
     struct thread *t = thread_by_id(tid);
@@ -608,6 +659,10 @@ static long k_thread_join(long tid, void **status)
         return -EDEADLK;
     if (status && !user_ok(current, status, sizeof(*status), 1))
         return -EFAULT;
+#ifdef NSK_RV32
+    if (t->detached)
+        return -EINVAL;
+#endif
     if (t->state == STATE_ZOMBIE) {             /* already ended: collect and free the slot */
         if (status)
             xcopy(current, status, 0, &t->exit_status, sizeof(void *));
@@ -644,17 +699,36 @@ static void irq_resend(void);
 
 static void tick(void)
 {
+    unsigned elapsed = 1;
+#ifdef NSK_RV32
+    /* Both comparators use unit 0. Account elapsed milliseconds once,
+     * even if a pending level is sampled again or ticks coalesce. */
+    timer_rearm();
+    uint64_t now = timer_ticks();
+    struct cpu *cpu = this_cpu();
+    if (now == cpu->timer_compare)
+        return;
+    elapsed = (unsigned)(now - cpu->timer_compare);
+    cpu->timer_compare = now;
+    if (cpu_id() == 0)
+        ticks = now;
+#else
     ticks = timer_ticks();
     timer_rearm();
+#endif
     if (irq_unsent_n)
         irq_resend();
     if (current) {
-        current->cpu_ticks++;
-        if (current->policy == SCHED_RR && --current->slice <= 0) {
+        current->cpu_ticks += elapsed;
+        if (current->policy == SCHED_RR && (current->slice -= (int)elapsed) <= 0) {
             current->slice = 0;
             current->yield = 1;                 /* timeslice used: to the tail */
         }
     }
+#ifdef NSK_RV32
+    if (cpu_id() != 0)
+        return;                         /* core 0 owns global deadlines */
+#endif
     while (sleep_list && sleep_list->wake_tick <= ticks) {
         struct thread *t = sleep_list;
         sleep_list = t->wnext;
@@ -728,17 +802,17 @@ static void channel_destroy(struct channel *ch)
     int chid = (int)(ch - channels) + 1;
     for (struct thread *t = ch->send_q, *n; t; t = n) {     /* clients not yet received */
         n = t->wnext;
-        t->ctx->x[0] = (uint64_t)-ESRCH;
+        t->ctx->x[0] = (uintptr_t)-ESRCH;
         make_ready(t);
     }
     for (struct thread *t = ch->recv_q, *n; t; t = n) {     /* servers waiting on it */
         n = t->wnext;
-        t->ctx->x[0] = (uint64_t)-ESRCH;
+        t->ctx->x[0] = (uintptr_t)-ESRCH;
         make_ready(t);
     }
     for (int i = 0; i < MAX_THREADS; i++)                   /* clients waiting for a reply */
         if (threads[i].state == STATE_REPLY && threads[i].chan == ch) {
-            threads[i].ctx->x[0] = (uint64_t)-ESRCH;
+            threads[i].ctx->x[0] = (uintptr_t)-ESRCH;
             make_ready(&threads[i]);
         }
     for (int i = 0; i < MAX_CONNECTS; i++)
@@ -828,6 +902,7 @@ static long k_path_open(const char *upath)
 
 /* ---- a look inside, for ps ---------------------------------------------------- */
 
+#ifndef NSK_RV32
 static struct thread *thread_of(struct process *p, int tid)
 {
     for (int i = 0; i < MAX_THREADS; i++)
@@ -994,7 +1069,8 @@ static long k_info(long kind, long index, void *ubuf)
     return xcopy(current, ubuf, 0, &u, size);
 }
 
-/* Copy a client's message into a server's receive buffer and wake the server. */
+#endif
+
 /* The rcvid a server gets: the client's thread and which of its sends this
  * is. (MAX_THREADS is below 256.) */
 static long rcvid_of(const struct thread *client)
@@ -1002,6 +1078,7 @@ static long rcvid_of(const struct thread *client)
     return (long)client->tid | ((long)client->send_seq << 8);
 }
 
+/* Copy a client's message into a server's receive buffer and wake the server. */
 static int deliver(struct thread *server, struct thread *client)
 {
     size_t n = client->sbytes < server->rbuf_len ? client->sbytes : server->rbuf_len;
@@ -1047,7 +1124,7 @@ static long k_msg_send(long coid, const void *smsg, size_t sbytes, void *rmsg, s
         struct thread *s = ch->recv_q;
         ch->recv_q = s->wnext;
         if (deliver(s, c)) {                /* the server gives up on this message too */
-            s->ctx->x[0] = (uint64_t)-EFAULT;
+            s->ctx->x[0] = (uintptr_t)-EFAULT;
             make_ready(s);
             return -EFAULT;
         }
@@ -1092,7 +1169,7 @@ static long k_msg_receive(long chid, void *msg, size_t bytes, struct _msg_info *
         struct thread *c = ch->send_q;
         ch->send_q = c->wnext;
         if (deliver(s, c)) {
-            c->ctx->x[0] = (uint64_t)-EFAULT;
+            c->ctx->x[0] = (uintptr_t)-EFAULT;
             make_ready(c);
             return -EFAULT;
         }
@@ -1199,7 +1276,11 @@ static struct thread *sync_first(int state, struct process *p, uint64_t addr)
 static unsigned *mutex_word(struct thread *t, uint64_t addr)
 {
     addr += offsetof(sync_t, __owner);
+#ifdef NSK_RV32
+    return (unsigned *)(uintptr_t)addr;
+#else
     return t->proc ? mmu_user_ptr(t->proc, addr, 1) : (unsigned *)addr;
+#endif
 }
 
 /* Return 1 when acquired, 0 when queued, or a negative error. */
@@ -1493,6 +1574,7 @@ static long k_timer_info(long pid, long id, unsigned long flags, struct _timer_i
     return id;
 }
 
+#ifndef NSK_RV32
 static long k_timer_alarm(long clockid, const struct _itimer *uit, struct _itimer *uold)
 {
     struct ktimer *k = 0;
@@ -1528,12 +1610,14 @@ static long k_timer_alarm(long clockid, const struct _itimer *uit, struct _itime
     return 0;
 }
 
+#endif
 /* It has expired: deliver its event, and set it for the next time or stop it.
  * now: on the timer's clock. */
 static void timer_fire(struct ktimer *k, uint64_t now)
 {
     unsigned missed = 0;
 
+#ifndef NSK_RV32
     if (k->ev.sigev_notify == SIGEV_NSK_ALARM) {
         struct process *p = k->owner;
         timer_stop(k);
@@ -1542,6 +1626,7 @@ static void timer_fire(struct ktimer *k, uint64_t now)
         kill_process(p);                        /* SIGALRM's default action */
         return;
     }
+#endif
     if (k->ev.sigev_notify == SIGEV_PULSE) {
         struct channel *ch = chan_by_coid(k->ev.sigev_coid);
         if (!ch || pulse_send(ch, k->ev.sigev_priority, k->ev.sigev_code, k->ev.sigev_value.sival_int))
@@ -1599,6 +1684,7 @@ static void timers_tick(void)
     }
 }
 
+#ifndef NSK_RV32
 /* A process has ended: its timers go with it */
 static void timers_release(struct process *p)
 {
@@ -1609,6 +1695,7 @@ static void timers_release(struct process *p)
         }
 }
 
+#endif
 /* ---- TimerTimeout ---- */
 
 #define TIMEOUT_STATES  ((1u << STATE_SEND) | (1u << STATE_REPLY) | (1u << STATE_RECEIVE) | \
@@ -1701,7 +1788,7 @@ static void timeout_fire(struct thread *t)
     default:
         return;
     }
-    t->ctx->x[0] = (uint64_t)-ETIMEDOUT;
+    t->ctx->x[0] = (uintptr_t)-ETIMEDOUT;
     make_ready(t);
 }
 
@@ -1742,10 +1829,17 @@ static long k_interrupt_attach_event(long intr, const struct sigevent *uev, long
         return -EBUSY;
     if (!chan_by_coid(ev.sigev_coid))
         return -ESRCH;
+#ifdef NSK_RV32
+    int err = rv_attach(intr, flags & NSK_INTR_FLAGS_EDGE);
+    if (err)
+        return err;
+#endif
     irq_events[intr] = ev;
     irq_owner[intr] = current->proc;
+#ifndef NSK_RV32
     gic_set_edge((int)intr, (flags & NSK_INTR_FLAGS_EDGE) != 0);
     gic_enable((int)intr);
+#endif
     return intr;                                /* id */
 }
 
@@ -1784,6 +1878,8 @@ static void irq_resend(void)
 static void irq_detach(int intr)
 {
     gic_disable(intr);
+    if (irq_unsent[intr])
+        irq_unsent[intr] = 0, irq_unsent_n--;
     irq_events[intr].sigev_notify = 0;
     irq_owner[intr] = 0;
 }
@@ -1796,6 +1892,7 @@ static long k_interrupt_detach(long intr)
     return 0;
 }
 
+#ifndef NSK_RV32
 /* A process has ended: give back what it held in the kernel. */
 static void release_process(struct process *p)
 {
@@ -1820,6 +1917,7 @@ static void release_process(struct process *p)
             threads[i].state = STATE_DEAD;
 }
 
+#endif
 /* ---------------------------------------------------------------- debug */
 
 static void dump_threads(void)
@@ -1832,7 +1930,7 @@ static void dump_threads(void)
         char pid[8] = "  -";
         if (t->proc)
             ksnprintf(pid, sizeof(pid), "%3d", t->proc->pid);
-        kprintf("  %3d %s %-16s %3d%c %-4s %-9s %5luK %-2s %8lu\n", t->tid, pid, t->name, t->prio,
+        kprintf("  %3d %s %-16s %3d%c %-4s %-9s %5luK %-2s %8llu\n", t->tid, pid, t->name, t->prio,
                 t->prio != t->base_prio ? '*' : ' ',
                 t->policy == SCHED_FIFO ? "FIFO" : "RR",
                 state_names[t->state],
@@ -1848,10 +1946,10 @@ static void dump_threads(void)
             else
                 kprintf("a kernel thread\n");
         }
-    kprintf("  switches: %lu thread, %lu with FP save/restore; heap %lu of %lu KiB free; "
-            "%lu pages free\n",
+    kprintf("  switches: %llu thread, %llu with FP save/restore; heap %lu of %lu KiB free; "
+            "%zu pages free\n",
             ctx_switches, fp_switches, kheap_free() / 1024, kheap_size() / 1024,
-            (uint64_t)page_free_count());
+            page_free_count());
 }
 
 /* ---------------------------------------------------------------- dispatch */
@@ -1861,8 +1959,13 @@ static long kernel_call(struct frame *f)
     long a0 = (long)f->x[0], a1 = (long)f->x[1], a2 = (long)f->x[2];
     long a3 = (long)f->x[3], a4 = (long)f->x[4];
 
+#ifdef NSK_RV32
+    switch (f->x[7]) {
+#else
     switch (f->x[8]) {
+#endif
     case __KER_THREAD_CREATE:
+#ifndef NSK_RV32
         if (current->proc) {                    /* a new EL0 thread in the caller's process */
             struct _thread_attr at;
             char name[THREAD_NAME_LEN];
@@ -1874,14 +1977,17 @@ static long kernel_call(struct frame *f)
                                       current->base_prio, current->policy,
                                       a3 ? name : current->name);
         }
+#endif
         return kthread_create((void *(*)(void *))a0, (void *)a1,
                               (const struct _thread_attr *)a2,
                               current->base_prio, current->policy, (const char *)a3);
     case __KER_THREAD_DESTROY:
         current->exit_status = (void *)a2;
+#ifndef NSK_RV32
         if (a0 == -1 && current->proc)
             kill_process(current->proc);        /* process exit */
         else
+#endif
             thread_kill(current);
         return 0;
     case __KER_THREAD_JOIN:
@@ -1902,8 +2008,10 @@ static long kernel_call(struct frame *f)
     }
     case __KER_NSK_CPU:
         return cpu_id();
+#ifndef NSK_RV32
     case __KER_NSK_POWER:
         return psci_power((int)a0);
+#endif
     case __KER_NSK_RUNMASK: {
         unsigned old = current->runmask;
         if ((unsigned long)a0 & ~(unsigned long)online_cpus)
@@ -1947,9 +2055,16 @@ static long kernel_call(struct frame *f)
     case __KER_SYNC_SEM_POST:
         return k_sem_post((uint64_t)a0);
     case __KER_NANOSLEEP:
+#ifdef NSK_RV32
+        return k_nanosleep((uint32_t)a0 | ((uint64_t)(uint32_t)a1 << 32));
+    case __KER_CLOCK_TIME:
+        *(uint64_t *)a0 = timer_ns();
+        return 0;
+#else
         return k_nanosleep((uint64_t)a0);
     case __KER_CLOCK_TIME:
         return (long)timer_ns();
+#endif
     case __KER_TIMER_CREATE:
         return k_timer_create(a0, (const struct sigevent *)a1);
     case __KER_TIMER_DESTROY:
@@ -1958,11 +2073,22 @@ static long kernel_call(struct frame *f)
         return k_timer_settime(a0, (unsigned long)a1, (const struct _itimer *)a2, (struct _itimer *)a3);
     case __KER_TIMER_INFO:
         return k_timer_info(a0, a1, (unsigned long)a2, (struct _timer_info *)a3);
+#ifndef NSK_RV32
     case __KER_TIMER_ALARM:
         return k_timer_alarm(a0, (const struct _itimer *)a1, (struct _itimer *)a2);
+#endif
     case __KER_TIMER_TIMEOUT:
         return k_timer_timeout(a0, (unsigned long)a1, (const struct sigevent *)a2, (const uint64_t *)a3, (uint64_t *)a4);
     case __KER_CLOCK_REALTIME: {
+#ifdef NSK_RV32
+        uint64_t value = a0 ? *(uint64_t *)a0 : 0;
+        if (value > INT64_MAX)
+            return -EINVAL;
+        if (a1)
+            *(uint64_t *)a1 = realtime_now();
+        if (a0)
+            realtime_offset = (int64_t)value - (int64_t)timer_ns();
+#else
         /* The real-time clock is the time since boot plus a difference that
          * changes when someone sets the clock. a0: 0 read, 1 set to a1. */
         if (!a0)
@@ -1972,6 +2098,7 @@ static long kernel_call(struct frame *f)
         if (a1 < 0)
             return -EINVAL;
         realtime_offset = (int64_t)a1 - (int64_t)timer_ns();
+#endif
         return 0;
     }
     case __KER_CHANNEL_CREATE:
@@ -1986,6 +2113,7 @@ static long kernel_call(struct frame *f)
         return k_msg_reply(a0, a1, (const void *)a2, (size_t)a3);
     case __KER_MSG_SEND_PULSE:
         return k_msg_send_pulse(a0, a1, a2, a3);
+#ifndef NSK_RV32
     case __KER_NSK_RUN: {
         char path[CMDLINE_LEN], stdio[NAME_LEN] = "/dev/ser1";      /* the path, and arguments if any */
         if (copy_in_str(current, path, (const char *)a0, sizeof(path)) < 0)
@@ -2039,6 +2167,7 @@ static long kernel_call(struct frame *f)
         kill_process(p);                        /* may be the caller's own */
         return 0;
     }
+#endif
     case __KER_NSK_LOG: {
         char tmp[256];
         size_t len = (size_t)a3 < sizeof(tmp) ? (size_t)a3 : sizeof(tmp);
@@ -2057,6 +2186,7 @@ static long kernel_call(struct frame *f)
             return -EFAULT;
         return n;
     }
+#ifndef NSK_RV32
     case __KER_NSK_DEBUG:
         return k_debug((int)a0, (int)a1, a2, a3, a4);
     case __KER_NSK_STDIO: {
@@ -2090,12 +2220,15 @@ static long kernel_call(struct frame *f)
     }
     case __KER_NSK_DMA_FREE:
         return proc_munmap_dma(current->proc, (uint64_t)a0, (size_t)a1);
+#endif
     case __KER_INTERRUPT_ATTACH_EVENT:
         return k_interrupt_attach_event(a0, (const struct sigevent *)a1, a2);
     case __KER_INTERRUPT_DETACH:
         return k_interrupt_detach(a0);
+#ifndef NSK_RV32
     case __KER_MMAP_DEVICE:
         return proc_mmap_device(current->proc, (uint64_t)a0, (size_t)a1);
+#endif
     case __KER_CHANNEL_DESTROY:
         return k_channel_destroy(a0);
     case __KER_CONNECT_DETACH:
@@ -2109,13 +2242,16 @@ static long kernel_call(struct frame *f)
     case __KER_DEBUG_THREADS:
         dump_threads();
         return 0;
+#ifndef NSK_RV32
     case __KER_NSK_TRACE:
         return k_trace(current, a0, a1, a2, a3);
+#endif
     default:
         return -ENOSYS;
     }
 }
 
+#ifndef NSK_RV32
 static const char *ec_name(unsigned ec)
 {
     switch (ec) {
@@ -2279,6 +2415,7 @@ static void enter(struct frame *f, int svc)
           svc == 1 ? 1 + f->x[8] : svc ? 0xffff : 0, 0);
 }
 
+#endif
 static struct frame *leave(void)
 {
     struct thread *c = current;
@@ -2298,6 +2435,7 @@ static struct frame *leave(void)
     arch_switch(c);
     if (!this_cpu()->quiet)
         notify_peers();
+#ifndef NSK_RV32
     /* Single-step for a debugger: MDSCR_EL1.SS, with the PSTATE.SS that
      * NSK_DBG_CONT put in the saved state, makes the thread take a debug
      * exception after one instruction. */
@@ -2308,12 +2446,45 @@ static struct frame *leave(void)
         md = current->step ? md | 1 : md & ~1UL;
         __asm__ volatile("msr mdscr_el1, %0; isb" :: "r"(md));
     }
+#endif
     struct frame *next = current->ctx;
     TRACE(TRACE_KERNEL_UNLOCK, current, 0, 0, 0);
     kernel_unlock();
     return next;
 }
 
+#ifdef NSK_RV32
+struct frame *rv_trap(struct frame *f, uint32_t cause)
+{
+    kernel_lock();
+    /* CLIC also encodes the previous privilege and interrupt level in mcause. */
+    if ((cause & 0x80000fff) == 11) {          /* ECALL from machine mode */
+        f->elr += 4;
+        struct thread *t = current;
+        unsigned call = f->x[7];
+        f->x[0] = kernel_call(f);
+        if (t->tmo_flags && call != __KER_TIMER_TIMEOUT)
+            timeout_after_call(t);
+    } else if ((cause >> 31) && (cause & 0xfff) == TIMER_IRQ) {
+        tick();
+    } else if ((cause & 0x80000fff) == (0x80000000u | IPI_IRQ)) {
+        rv_ack_ipi();
+    } else {
+        int irq = (cause >> 31) ? rv_mask_irq(cause & 0xfff) : 0;
+        if (irq < 0)
+            return leave();             /* detached while the interrupt was pending */
+        if (irq) {
+            if (irq_pulse(irq) == -EAGAIN && !irq_unsent[irq])
+                irq_unsent[irq] = 1, irq_unsent_n++;
+            return leave();
+        }
+        kprintf("trap %08x pc %08x\n", cause, f->elr);
+        for (;;) __asm__ volatile("wfi");
+    }
+    return leave();
+}
+
+#else
 struct frame *exc_sync(struct frame *f)
 {
     uint64_t esr;
@@ -2378,8 +2549,9 @@ void exc_kernel(struct frame *f)
             esr, ec_name((unsigned)(esr >> 26)), f->elr, far, current ? current->tid : 0);
 }
 
-/* ---------------------------------------------------------------- startup */
+#endif
 
+/* ---------------------------------------------------------------- startup */
 static void *idle_main(void *arg)
 {
     (void)arg;

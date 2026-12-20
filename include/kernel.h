@@ -49,6 +49,13 @@ extern uint64_t kva_off;                        /* 0 until the MMU is on, then K
 #define FP_STRICT 0
 #endif
 
+#ifdef NSK_RV32
+/* start.S saves a0-a7, t0-t6, s0-s11, gp, tp, padding, ra, sp, mepc. */
+struct frame {
+    uint32_t x[31], sp_el0, elr;
+};
+_Static_assert(sizeof(struct frame) == 132, "RV32 frame layout");
+#else
 /* Saved general-purpose state; layout must match vectors.S (272 bytes). */
 struct frame {
     uint64_t x[31];
@@ -57,6 +64,8 @@ struct frame {
     uint64_t spsr;
 };
 _Static_assert(sizeof(struct frame) == 272, "frame layout");
+
+#endif
 
 /* Saved FP/SIMD state; layout must match fpu.S (528 bytes). */
 struct fpctx {
@@ -354,10 +363,22 @@ int   strcmp(const char *a, const char *b);
 int   strncmp(const char *a, const char *b, size_t n);
 long  strtol_simple(const char *s, const char **end);
 
+#ifdef NSK_RV32
+static inline uint64_t irq_save(void)
+{
+    unsigned prev;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(prev) :: "memory");
+    return prev & 8;
+}
+static inline void irq_restore(uint64_t d)
+{ __asm__ volatile("csrs mstatus, %0" :: "r"((unsigned)d) : "memory"); }
+#else
 static inline uint64_t irq_save(void)
 { uint64_t d; __asm__ volatile("mrs %0, daif; msr daifset, #3" : "=r"(d) :: "memory"); return d; }
 static inline void irq_restore(uint64_t d)
 { __asm__ volatile("msr daif, %0" :: "r"(d) : "memory"); }
+
+#endif
 
 /* device registers are given as physical addresses */
 #define mmio_w32(a, v)  (*(volatile uint32_t *)((uintptr_t)(a) + kva_off) = (v))

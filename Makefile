@@ -3,6 +3,9 @@
 #   CC=aarch64-none-elf-gcc LD=aarch64-none-elf-ld OBJCOPY=aarch64-none-elf-objcopy TARGET=
 
 BOARD   ?= virt
+ifeq ($(BOARD),esp32s31)
+include src/rv32/build.mk
+else
 # FP_STRICT=1: only threads created with NSK_THREAD_FPU may use FP/SIMD
 FP_STRICT ?= 0
 TARGET  ?= --target=aarch64-none-elf
@@ -431,3 +434,4 @@ clean:
 	rm -rf build
 
 .PHONY: all run debug clean sdcard host-net_run
+endif
