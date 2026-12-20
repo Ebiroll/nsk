@@ -122,6 +122,12 @@ int services_start(void)
     int tid = ThreadCreate(0, server, (void *)ch, 0);
     if (tid < 1) return -1;
     pthread_setname_np(tid, "io-ifs");
+#ifdef MIC_DIN
+    if (mic_start()) return -1;
+#endif
+#ifdef CAM_DATA
+    if (camera_start()) return -1;
+#endif
     return 0;
 }
 
@@ -146,6 +152,14 @@ int io_read(int coid, void *data, unsigned len)
     return MsgSend(coid, &q, sizeof(q), data, len);
 }
 
+int io_close(int coid)
+{
+    struct _io_close close = { .type = _IO_CLOSE };
+    int rc = MsgSend(coid, &close, sizeof(close), 0, 0);
+    ConnectDetach(coid);
+    return rc;
+}
+
 static int file_io(const char *path, const void *data, unsigned len, unsigned xtype)
 {
     struct request q = {0};
@@ -163,9 +177,7 @@ static int file_io(const char *path, const void *data, unsigned len, unsigned xt
             for (int i = 0; i < rc; ++i) uart_putc(q.data[i]);
         } while (rc > 0 && strcmp(path, "/dev/zero"));
     }
-    struct _io_close close = { .type = _IO_CLOSE };
-    MsgSend(coid, &close, sizeof(close), 0, 0);
-    ConnectDetach(coid);
+    io_close(coid);
     return rc;
 }
 
@@ -174,6 +186,12 @@ static void list(const char *path)
     if (!strcmp(path, "/dev") || !strcmp(path, "/dev/")) {
         for (unsigned i = SERIAL; i < sizeof(devices)/sizeof(*devices); ++i)
             kprintf("%s\n", devices[i]);
+#ifdef MIC_DIN
+        kprintf("/dev/mic\n");
+#endif
+#ifdef CAM_DATA
+        kprintf("/dev/camera\n");
+#endif
         return;
     }
     while (*path == '/') ++path;
@@ -204,6 +222,17 @@ static char *split(char *line)
     return p;
 }
 
+#ifdef MIC_DIN
+/* An optional count from 1 to max. */
+static int number(const char *arg, int max)
+{
+    const char *end;
+    if (!*arg) return 1;
+    long value = strlen(arg) <= 5 ? strtol_simple(arg, &end) : -1;
+    return value < 1 || value > max || *end ? -EINVAL : (int)value;
+}
+#endif
+
 void shell_command(char *line)
 {
     char *arg = split(line);
@@ -233,6 +262,24 @@ void shell_command(char *line)
     else if (!strcmp(line, "cat")) rc = file_io(arg, 0, 0, 0);
     else if (!strcmp(line, "write")) rc = file_io(arg, text, strlen(text), 0);
     else if (!strcmp(line, "echo")) kprintf("%s%s%s\n", arg, *text ? " " : "", text);
+#ifdef MIC_DIN
+    else if (!strcmp(line, "mic")) {
+        rc = number(arg, 60);
+        if (rc > 0) rc = mic_command(rc);
+    }
+#endif
+#if defined(MIC_DIN) && defined(NSK_TFLM)
+    else if (!strcmp(line, "speech")) {
+        rc = number(arg, 3600);
+        if (rc > 0) rc = speech_command(*arg ? rc : 10);
+    }
+#endif
+#ifdef CAM_DATA
+    else if (!strcmp(line, "camera")) {
+        rc = number(arg, 1000);
+        if (rc > 0) rc = camera_command(rc);
+    }
+#endif
 #ifdef LCD_RESET
     else if (!strcmp(line, "fill")) {
         const char *end;
@@ -248,11 +295,20 @@ void shell_command(char *line)
 #ifdef LCD_RESET
                  " fill"
 #endif
+#ifdef MIC_DIN
+                 " mic"
+#endif
+#ifdef CAM_DATA
+                 " camera"
+#endif
 #ifdef ESP32SIM_RAW_PSRAM
                  " wifi"
 #endif
 #ifdef NSK_TFLM
                  " digits"
+#ifdef MIC_DIN
+                 " speech"
+#endif
 #endif
                  "\n");
     if (rc < 0) kprintf("error %d\n", rc);

@@ -68,12 +68,21 @@ static int execute(const struct job *j)
 
 #ifdef NSK_TFLM
 extern int run_digits(void);
+extern int run_speech(const int16_t *pcm, unsigned count, uint8_t *scores);
 
 int accel_digits(void)
 {
     struct job j = { .width = 0 };
     return MsgSend(connection, &j, sizeof(j), 0, 0);
 }
+
+#ifdef MIC_DIN
+int accel_speech(const int16_t *pcm, unsigned count, uint8_t scores[4])
+{
+    struct job j = { .input = pcm, .weights = scores, .rows = 1, .columns = count };
+    return MsgSend(connection, &j, sizeof(j), 0, 0);
+}
+#endif
 #endif
 
 static void *worker(void *arg)
@@ -89,7 +98,12 @@ static void *worker(void *arg)
             /* ESP-NN uses both XespV and hardware loops. No interrupt
              * handler or other thread may use either extension. */
             __asm__ volatile("csrwi 0x7f2,1; csrwi 0x7f1,1" ::: "memory");
-            int status = run_digits();
+            int status;
+#ifdef MIC_DIN
+            if (j.rows) status = run_speech(j.input, j.columns, (uint8_t *)j.weights);
+            else
+#endif
+                status = run_digits();
             __asm__ volatile("csrwi 0x7f1,0; csrwi 0x7f2,0" ::: "memory");
             MsgReply(id, status, 0, 0);
             continue;

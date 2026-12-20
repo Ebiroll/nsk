@@ -207,6 +207,34 @@ void rv_end_flashboot(void)
     REG(0x20580064) = 0;
 }
 
+/* The ROM leaves the CPU on the 40 MHz crystal. Go to 320 MHz, memory 160,
+ * system 107 and peripheral bus 53 MHz, as ESP-IDF and Espressif's S31 SPL
+ * do. UART, timers and SPI stay on the crystal. Returns MHz. */
+unsigned rv_cpu_320mhz(void)
+{
+    REG(0x207040f4) |= (1 << 19) | (1 << 23) | (1 << 27);  /* CPLL power */
+    REG(0x20589000) |= 1 << 29;
+    REG(0x2070401c) |= (1 << 23) | (1 << 27);
+    REG(0x2010f018) |= 1 << 2;                     /* analog I2C clock */
+    REG(0x2070104c) = (REG(0x2070104c) & ~0xfffu) | (8 << 4) | 1;
+    REG(0x20587174) &= ~(1u << 3);                 /* calibrate */
+    /* The system timer is not set up yet. Each register read takes at
+     * least a few 40 MHz cycles. */
+    for (unsigned i = 0; !(REG(0x20587174) & (1 << 2)); ++i)
+        if (i == 100000)
+            return 40;
+    for (volatile unsigned i = 0; i < 200; ++i) {}  /* 10 us */
+    REG(0x20587174) |= 1 << 3;
+    REG(0x20587004) &= ~0xffu;                     /* CPU / 1 */
+    REG(0x20587008) |= 1;                          /* memory / 2 */
+    REG(0x2058700c) = (REG(0x2058700c) & ~0xffu) | 2;
+    REG(0x20587010) = (REG(0x20587010) & ~0xffu) | 1;
+    REG(0x20587000) = (REG(0x20587000) & ~3u) | 1;
+    REG(0x20587014) |= 1;
+    while (REG(0x20587014) & 1) {}
+    return 320;
+}
+
 void rv_uart_rx_enable(void)
 {
     REG(UART0 + 0x24) = (REG(UART0 + 0x24) & ~0xffu) | 1;

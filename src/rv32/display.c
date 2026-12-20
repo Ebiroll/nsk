@@ -2,22 +2,9 @@
 
 #ifdef LCD_RESET
 #include "../../user/fbfont.h"
+#include "s31_media.h"
 /* Mosaico CO5300, 8-bit opcode, 24-bit address, quad RGB565 payload. */
-#define REG(a) (*(volatile uint32_t *)(a))
 #define SPI(off) REG(0x2038f000u + (off))
-#define GPIO(off) REG(0x20583000u + (off))
-
-static void output(unsigned pin, unsigned signal)
-{
-    REG(0x20582000 + pin * 4) = (1 << 12) | (2 << 10);
-    GPIO(0xaf4 + pin * 4) = signal | (signal == 256 ? 1 << 10 : 0);
-    GPIO(pin < 32 ? 0x38 : 0x44) = 1u << (pin % 32);
-}
-
-static void level(unsigned pin, int high)
-{
-    GPIO((pin < 32 ? 8 : 0x14) + (high ? 0 : 4)) = 1u << (pin % 32);
-}
 
 static int launch(unsigned bit)
 {
@@ -46,18 +33,18 @@ static int send(unsigned cmd, const uint8_t *bytes, unsigned count)
 static int init(void)
 {
     REG(0x2058706c) |= 3;
-    output(LCD_CLK, 53);
-    output(LCD_CS, 62);
-    output(LCD_D0, 55);
-    output(LCD_D1, 54);
-    output(LCD_D2, 57);
-    output(LCD_D3, 56);
-    level(LCD_POWER_N, 0);
-    output(LCD_POWER_N, 256);
-    level(LCD_RESET, 0);
-    output(LCD_RESET, 256);
+    pin_output(LCD_CLK, 53);
+    pin_output(LCD_CS, 62);
+    pin_output(LCD_D0, 55);
+    pin_output(LCD_D1, 54);
+    pin_output(LCD_D2, 57);
+    pin_output(LCD_D3, 56);
+    pin_level(LCD_POWER_N, 0);
+    pin_output(LCD_POWER_N, SIG_GPIO);
+    pin_level(LCD_RESET, 0);
+    pin_output(LCD_RESET, SIG_GPIO);
     delay(20);
-    level(LCD_RESET, 1);
+    pin_level(LCD_RESET, 1);
     delay(120);
     SPI(0xc) = (3 << 12) | (1 << 6) | 3;
     SPI(0x20) = 0x3e;
@@ -67,15 +54,32 @@ static int init(void)
            send(0x51, (uint8_t[]){0x90}, 1) || send(0x29, 0, 0);
 }
 
-/* A text write replaces the screen. Scale the existing NSK font to
- * 24x24 cells with four pixels of leading. No full frame buffer needed. */
-int panel_draw(unsigned rgb, const char *text, unsigned len)
+/* Select the whole panel. Then send 480 rows, top to bottom. */
+static unsigned rows;
+
+int panel_begin(void)
 {
     static int ready;
     if (!ready && init()) return -1;
     ready = 1;
+    rows = 0;
     const uint8_t range[] = {0, 0, 1, 223};
-    if (send(0x2a, range, 4) || send(0x2b, range, 4)) return -1;
+    return send(0x2a, range, 4) || send(0x2b, range, 4) ? -1 : 0;
+}
+
+int panel_row(const uint8_t *rgb565be)
+{
+    for (unsigned i = 0; i < 960; i += 64)
+        if (send(rows || i ? 0x3c : 0x2c, rgb565be + i, 64)) return -1;
+    rows++;
+    return 0;
+}
+
+/* A text write replaces the screen. Scale the existing NSK font to
+ * 24x24 cells with four pixels of leading. No full frame buffer needed. */
+int panel_draw(unsigned rgb, const char *text, unsigned len)
+{
+    if (panel_begin()) return -1;
     uint8_t cells[16][18] = {0};
     unsigned row = 0, col = 0;
     for (unsigned i = 0; i < len && row < 16; ++i) {
@@ -88,7 +92,7 @@ int panel_draw(unsigned rgb, const char *text, unsigned len)
             if (col == 18) { row++; col = 0; }
         }
     }
-    uint8_t data[64];
+    uint8_t data[960];
     for (unsigned y = 0; y < 480; ++y) {
         for (unsigned x = 0; x < 480; ++x) {
             unsigned pixel = rgb;
@@ -96,12 +100,10 @@ int panel_draw(unsigned rgb, const char *text, unsigned len)
                 unsigned c = cells[(y-16)/28][(x-24)/24];
                 if (fb_font[c][(y-16)%28/3] & (1 << ((x-24)%24/3))) pixel = 0xffff;
             }
-            unsigned i = (x % 32) * 2;
-            data[i] = pixel >> 8;
-            data[i+1] = pixel;
-            if (i == 62 && send(y || x > 31 ? 0x3c : 0x2c, data, sizeof(data)))
-                return -1;
+            data[2*x] = pixel >> 8;
+            data[2*x+1] = pixel;
         }
+        if (panel_row(data)) return -1;
     }
     return 0;
 }

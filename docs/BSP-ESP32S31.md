@@ -26,6 +26,8 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test-both` | Both emulator tests, including UART0 command injection and response checks. |
 | `report` | Run esp-emu, report heap availability and calculate the raw NOR space above the image for profiles with a known capacity. |
 | `test-ai` | Run the [optional TFLite Micro digit classifier](../ai-tools/README.md) on esp-emu after `ai-tools/setup.sh`. |
+| `test-media` | Microphone in both emulators, both camera sensors in esp-emu, and the errors without codec or camera module. |
+| `test-speech` | Run [micro_speech](../ai-tools/README.md#micro_speech) on recorded words through the microphone driver in esp-emu. |
 | `test-panel` | Exercise virtual Wi-Fi and the Mosaico display in esp32sim. Save the captured frame in `build/esp32s31/panel.png`. |
 | `test-sd` | Build the SD host profile, write a file on a fresh 64 MiB FAT32 card, check the FSInfo free count and filesystem, then reboot read-only and read the file. Requires dosfstools. |
 
@@ -46,6 +48,8 @@ free
 threads
 uptime
 ```
+
+On Mosaico, `mic` and `camera` also work. See [microphone and camera](#microphone-and-camera).
 
 All profiles provide `/dev/ser1`, `/dev/null` and `/dev/zero`. Select a kit with `make BOARD=esp32s31 KIT=generic run` or add a header in `boards/s31/` with a kit name and the relevant peripherals. Each additional kit builds in `build/esp32s31-<kit>`.
 
@@ -97,11 +101,35 @@ Use 16-byte aligned inputs and pad weight rows to a multiple of 16 bytes for vec
 
 Boot checks both cores as clients and places one client's data in PSRAM when available. `make BOARD=esp32s31 test-both` exercises both backends, including negative values, a padded dense layer, a scalar tail and a sum exceeding 40 bits. Emulator results establish functional behavior only. Measure performance on the physical board, especially for short requests where IPC may dominate.
 
-## Optional inference and audio
+## Microphone and camera
 
-The [INT8 image test](../ai-tools/README.md) uses `AI_DEMO=1` and the `digits` command. It adds TensorFlow Lite Micro and ESP-NN to a separate image in `build/esp32s31-ai/`. All models and inputs stay outside the IFS.
+| Command | Result |
+| --- | --- |
+| `mic [seconds]` | Record and print sample count, time, peak, RMS, mean and overruns |
+| `camera [frames]` | Capture frames, show the middle 480 columns on the LCD and print the sensor and brightness range |
 
-The [Mosaico V1.0 guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/user_guide_v1.0.html) lists an onboard LMA2718B331-OE1 microphone connected to the ES8311 codec at I2C address 0x19. Audio capture needs codec configuration and I2S receive support. Neither is implemented yet.
+`/dev/mic` and `/dev/camera` are served by the `io-mic` and `io-cam` threads. Each has one client at a time, and a second open returns `-EBUSY`. The hardware is set up on the first open.
+
+- **Microphone** — `/dev/mic` gives 16 kHz mono signed 16-bit samples. The ES8311 is an I2S target on I2S0 with a 4.096 MHz MCLK. AHB DMA fills a ring of sixteen 20 ms blocks in SRAM. A read returns at most the rest of one block and waits for new audio. A reader that falls 300 ms behind continues with the newest block and the overrun is counted. The speaker amplifier stays off.
+- **Camera** — each open of `/dev/camera` captures a new 640 × 480 UYVY frame of 614,400 bytes, then reads return it in order. The driver probes for the OV3640 (module V1.2) and the SC101IOT (V1.4) and loads [Espressif's register table](../third_party/esp-cam-sensor/README.nsk.md). AXI DMA writes the frame to PSRAM, so the camera needs PSRAM. The module belongs in the left slot. Its D2 line shares a pad with USB Serial/JTAG, which is disconnected when the camera is first opened.
+
+Pins are in `boards/s31/mosaico.h` and follow CoreBoard V1.2. The drivers refuse a board whose eFuse says V1.0, because its codec pins differ. The [Linux BSP](https://github.com/espressif/esp-linux-bsp) contains image packaging only. The drivers follow ESP-IDF, [esp-mosaico-bsp](https://github.com/esp-mosaico/esp-mosaico-bsp), esp_codec_dev and esp-video-components.
+
+`make -j4 BOARD=esp32s31 test-media` plays a 1 kHz tone and a brightness ramp. In esp-emu the codec and sensors are only register files, so the tests confirm chip IDs, DMA and data layout, not register settings. esp32sim models the ES8311 but not the camera module. Microphone gain, exposure, colours and pixel clock timing need a real board.
+
+## Run in a browser
+
+Nothing is uploaded by either page. Neither has been tried with NSK yet.
+
+- [Espressif's player](https://espressif.github.io/esp-emulator/): choose ESP32-S31, drop `build/esp32s31/flash.bin` on the Firmware box and press Run. Type in the UART0 console. The page has no codec, camera or LCD, so `mic` and `camera` report that no device was found. Its [Mosaico page](https://espressif.github.io/esp-emulator/mosaico/) runs Espressif's own firmware and documents no way to load another.
+- [esp32sim](https://mikroverk.github.io/esp32sim/run.html): choose the `mosaico` board and give `build/esp32s31/esp32sim.bin` as the bootloader. It shows the LCD. Build the file with `make BOARD=esp32s31 build/esp32s31/esp32sim.bin`.
+
+## Optional inference
+
+
+The [INT8 image test](../ai-tools/README.md) uses `AI_DEMO=1` and the `digits` command. The `speech` command listens for yes and no. They add TensorFlow Lite Micro and ESP-NN to a separate image in `build/esp32s31-ai/`. All models and inputs stay outside the IFS.
+
+This image alone raises the CPU from the ROM's 40 MHz to 320 MHz, with the register sequence of Espressif's S31 SPL. It stays at 40 MHz if the PLL does not calibrate. The boot log shows the result.
 
 ## Before testing a board
 

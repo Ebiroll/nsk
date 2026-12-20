@@ -291,6 +291,9 @@ void rv_boot(void)
 {
     rv_end_flashboot();
     kprintf("NSK " NSK_VERSION " RV32 " BOARD_NAME "\n");
+#ifdef NSK_TFLM
+    kprintf("CPU %u MHz\n", rv_cpu_320mhz());
+#endif
     ram_bytes = rv_psram_init();
     kprintf("PSRAM %u MiB\n", ram_bytes >> 20);
     kernel_lock();

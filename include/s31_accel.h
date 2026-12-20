@@ -13,3 +13,9 @@ int s31_dot_i16(const int16_t *a, const int16_t *b, unsigned n, int64_t *sum);
  * out[r] = dot(input, weights + r * stride, columns). */
 int s31_dense_i8(const int8_t *input, const int8_t *weights, unsigned rows,
                  unsigned columns, unsigned stride, int64_t *out);
+
+#ifdef NSK_TFLM
+/* micro_speech on the worker. A null pcm starts a new stream. Returns 1
+ * with silence, unknown, yes and no scores (0..255) after an inference. */
+int accel_speech(const int16_t *pcm, unsigned count, uint8_t scores[4]);
+#endif

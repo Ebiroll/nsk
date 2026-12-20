@@ -128,3 +128,51 @@ report: test-esp-emu
 .PHONY: test-ai
 test-ai:
 	$(MAKE) BOARD=esp32s31 AI_DEMO=1 digits-test
+
+# Microphone and camera module, with synthetic input through esp-emu's I2S and
+# DVP models. The I2C devices are register files, not codec or sensor models.
+MIC_ARGS = --i2c-dev 0:0x19,reg=0xfd=0x83,reg=0xfe=0x11 --i2s-wav-in
+CAM_ARGS = --camera-frames $(OUT)/ramp.uyvy --camera-format uyvy --camera-size 640x480
+OV3640 := 1:0x3c,width=2,reg=0x300A=0x36,reg=0x300B=0x4C
+SC101IOT := 1:0x68,reg=0xf7=0xda,reg=0xf8=0x4a
+LEVEL := peak 8000, rms 56[0-9][0-9], mean -?[0-3], overruns 0
+.PHONY: test-media test-mic test-mic-sim test-ov3640 test-sc101iot test-no-media
+test-media: test-mic test-mic-sim test-ov3640 test-sc101iot test-no-media
+
+$(OUT)/tone.wav: tools/s31media.py
+	mkdir -p $(OUT)
+	python3 $< tone $@
+$(OUT)/ramp.uyvy: tools/s31media.py
+	mkdir -p $(OUT)
+	python3 $< ramp $@
+
+test-mic: $(OUT)/flash.bin $(OUT)/tone.wav
+	@$(ESP_EMU) $(EMU_ARGS) --timeout 6s --inject-on 'nsk> ' --inject 'mic\nmic 2\nuptime\n' \
+	    --exit-on 'uptime ' $(MIC_ARGS) $(OUT)/tone.wav >$(OUT)/mic.log 2>&1 || { cat $(OUT)/mic.log; exit 1; }
+	@grep '^mic ' $(OUT)/mic.log
+	@grep -Eq '^mic 16000 samples in (9[89][0-9]|10[01][0-9]) ms, $(LEVEL)' $(OUT)/mic.log
+	@grep -Eq '^mic 32000 samples in (19[89][0-9]|20[01][0-9]) ms, $(LEVEL)' $(OUT)/mic.log
+
+# esp32sim has its own ES8311 and board model.
+test-mic-sim: $(OUT)/esp32sim.bin $(OUT)/tone.wav
+	@$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) --bootloader $< \
+	    --console uart0 --max-seconds 1.4 --mic-wav $(OUT)/tone.wav --script src/rv32/mic.script \
+	    >$(OUT)/mic-sim.log 2>&1 || { cat $(OUT)/mic-sim.log; exit 1; }
+	@grep '^mic ' $(OUT)/mic-sim.log
+	@grep -Eq '^mic 16000 samples in (9[89][0-9]|10[01][0-9]) ms, $(LEVEL)' $(OUT)/mic-sim.log
+
+test-ov3640 test-sc101iot: test-%: $(OUT)/flash.bin $(OUT)/ramp.uyvy
+	@$(ESP_EMU) $(EMU_ARGS) --timeout 12s --inject-on 'nsk> ' --inject 'camera 2\nuptime\n' \
+	    --exit-on 'uptime ' --i2c-dev $(if $(filter ov3640,$*),$(OV3640),$(SC101IOT)) $(CAM_ARGS) \
+	    --camera-fps $(if $(filter ov3640,$*),30,15) >$(OUT)/$*.log 2>&1 || { cat $(OUT)/$*.log; exit 1; }
+	@grep -i '^camera $* 640x480 UYVY, 2 frames in .* luma 16..235 mean 125' $(OUT)/$*.log
+
+test-no-media: $(OUT)/flash.bin
+	@$(ESP_EMU) $(EMU_ARGS) --timeout 4s --inject-on 'nsk> ' --inject 'camera\nmic\nls /dev\nuptime\n' \
+	    --exit-on 'uptime ' >$(OUT)/no-media.log 2>&1 || { cat $(OUT)/no-media.log; exit 1; }
+	@grep '^No camera module' $(OUT)/no-media.log
+	@grep '^ES8311 not found' $(OUT)/no-media.log
+
+.PHONY: test-speech
+test-speech:
+	$(MAKE) BOARD=esp32s31 AI_DEMO=1 speech-test

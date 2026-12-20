@@ -12,6 +12,7 @@ void rv_psram_access(void);
 int rv_start_secondary(void);
 void rv_ack_ipi(void);
 void rv_end_flashboot(void);
+unsigned rv_cpu_320mhz(void);
 void rv_uart_rx_enable(void);
 int rv_uart_read(void);
 void rv_test_alarm(int enable);
@@ -22,10 +23,17 @@ int rv_mask_irq(unsigned id);
 int wifi_join(const char *ssid);
 int io_open(const char *path);
 int io_read(int coid, void *data, unsigned len);
+int io_close(int coid);
+int mic_start(void);
+int mic_command(unsigned seconds);
+extern unsigned mic_overruns;
+int camera_start(void);
+int camera_command(unsigned frames);
 int accel_start(void);
 int accel_test(void);
 #ifdef NSK_TFLM
 int accel_digits(void);
+int speech_command(unsigned seconds);
 #endif
 int services_start(void);
 void shell_command(char *line);
