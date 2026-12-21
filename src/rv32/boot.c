@@ -170,7 +170,8 @@ static void monitor(void)
                 uart_putc(c);
             }
         }
-        CHECK(count == 0);
+        if (count < 0)                  /* the console must survive its server saying no */
+            kprintf("monitor: reading /dev/ser1 failed (%d)\n", count);
         CHECK(InterruptUnmask(irq, irq) == 0);
     }
 }
@@ -339,7 +340,15 @@ void rv_boot(void)
     ram_bytes = rv_psram_bytes = rv_psram_init();
     kprintf("PSRAM %u MiB\n", ram_bytes >> 20);
     unsigned reserved = PROGRAM_SIZE + (net ? NET_SIZE : 0);
-    if (ram_bytes) ram_bytes -= reserved;
+    /* PSRAM too small for the program areas is no PSRAM: "ram_bytes -= reserved" would wrap, and the heap
+     * and the programs would be put past its end. */
+    if (ram_bytes <= reserved) {
+        if (ram_bytes)
+            kprintf("PSRAM smaller than the %u KiB set aside for programs: not used\n", reserved >> 10);
+        ram_bytes = rv_psram_bytes = 0;
+    } else {
+        ram_bytes -= reserved;
+    }
     kernel_lock();
     kernel_init();
     if (ram_bytes) {

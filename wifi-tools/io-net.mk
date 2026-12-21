@@ -103,7 +103,7 @@ $(ESP_OBJS): $(WIFI_OUT)/nsk/%.o: user/wifi/esp/%.c wifi-tools/sdkconfig.h wifi-
 # NSK's part: the C library, io-net, lwIP. Built like programs, but for
 # the floating-point convention of Espressif's libraries.
 NET_FLAGS := $(filter-out -march=% -mabi=%,$(USER_FLAGS)) -march=rv32imafc_zicsr -mabi=ilp32f -Os -MMD -MP \
-             -DWL_ESP -Iuser/net -Iuser/wifi -Ithird_party/lwip/src/include
+             -DWL_ESP -DSO_REUSE=1 -Iuser/net -Iuser/wifi -Ithird_party/lwip/src/include
 NET_SRC := $(patsubst %,user/lib/%.c,atexit crt0 malloc posix pthread scanf stdio stdlib string strtod time unistd) \
            $(addprefix user/net/,main.c sock.c wifi.c) user/wifi/esp/os.c \
            $(addprefix third_party/lwip/src/,$(addprefix core/,init.c def.c dns.c inet_chksum.c ip.c mem.c memp.c \

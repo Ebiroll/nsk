@@ -45,7 +45,7 @@ park:
 .balign 64
 trap:
     csrrw sp, mscratch, sp
-    beqz sp, park           /* fault during boot or in the trap handler */
+    beqz sp, kfault         /* fault during boot or in the trap handler */
     context sw
     csrr t0, mscratch
     sw t0, 124(sp)
@@ -58,7 +58,7 @@ trap:
     csrr t0, mhartid
     beqz t0, 1f
     la sp, __trap_top1
-1:  call rv_trap
+1:  call rv_trap             /* returns the frame to go on with, and falls into exc_return */
 
 .global exc_return
 exc_return:
@@ -71,3 +71,20 @@ exc_return:
     context lw
     lw sp, 124(sp)
     mret
+
+/* The kernel itself has faulted: mscratch was 0, so there is no frame to
+ * save into, and sp went into mscratch. Say where, then stop this hart.
+ * The trap stack is started afresh: nothing returns from here. mscratch
+ * goes back to 0, so a fault in the report comes here again, where
+ * rv_kernel_fault() sees that it is the second time. */
+kfault:
+    csrrw a3, mscratch, zero    /* the sp at the fault */
+    csrr a0, mcause
+    csrr a1, mepc
+    csrr a2, mtval
+    la sp, __trap_top
+    csrr t0, mhartid
+    beqz t0, 1f
+    la sp, __trap_top1
+1:  call rv_kernel_fault
+    j park

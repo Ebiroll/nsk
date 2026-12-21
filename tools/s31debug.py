@@ -6,6 +6,8 @@ s31debug.py -- test the ESP32-S31 gdb server with a real gdb.
 
 Starts esp-emu with UART1 on a TCP port and drives gdb as a user would.
 user-dir holds demo and demo.elf. The console and gdb output go to the log.
+The trace commands are tested as far as esp-emu goes: it has the CPU's
+triggers but no trace encoder, so a capture is empty.
 """
 import os
 import re
@@ -56,6 +58,74 @@ class Process:
         self.p.wait()
 
 
+def traces(emu, gdb, do, port, capture):
+    """monitor trace: triggers, what may be read when, and a capture saved for esp-riscv-trace."""
+    fired = r"1: .*fired\n2: .*fired\n"
+    gdb.send("source " + os.path.join(os.path.dirname(os.path.abspath(__file__)), "s31trace.py"))
+    gdb.send("set args")
+    # A name the server cannot look up: gdb is asked for it when it connects to the program.
+    emu.send("trace on-enter square")
+    emu.expect("address not known yet")
+    emu.send("debug demo")
+    emu.expect("demo is stopped")
+    gdb.send("break main")
+    do(f"target extended-remote 127.0.0.1:{port}", "in _start|_start \\(")
+    emu.send("trace triggers")
+    emu.expect(r"1: start when square \(0x5\w+\) is entered: hardware trigger 0, armed")
+    do("continue", r"Breakpoint \d+, main")
+    do("nsk-trace stop-on-exit work", r"2: stop when work \(0x5\w+\) returns: hardware trigger 1, armed")
+    do("monitor trace on-at demo.c:20", "nsk-trace on-at demo.c:20")        # it says how
+    buffer = do("monitor trace info", r"trace: ready.*cpu0: buffer (0x\w+) to").group(1)
+    do(f"x/2xw {buffer}", "Cannot access memory")       # an encoder could be writing there
+    gdb.send("break square")
+    do("continue", r"Breakpoint \d+, square")
+    do("monitor trace status", "trace: paused")         # started by the trigger, paused by the breakpoint
+    do(f"x/2xw {buffer}", r":\s+0x0+\s+0x0+")
+    do("stepi", STEPPED)
+    do("monitor trace status", "trace: paused")
+    gdb.send("delete")
+    do("continue", "exited normally")
+    emu.expect("sum of squares 385")
+    do("monitor trace triggers", fired)
+    do("monitor trace status", "trace: stopped")
+    # The program has ended, so gdb reads no memory: the script asks the server.
+    do(f"nsk-trace dump {capture}", "Next: esp-riscv-trace", 30)
+    with open(capture, "rb") as f:
+        data = f.read()
+    assert data[:8] == b"ESPT\x01\x00\x64\x00" and data[8:12] == b"RVTS" and len(data) == 100 + 2 * (8 + 36 + 8 + 16384) + 12
+
+    # The same with breakpoint instructions, which the server answers without telling gdb.
+    do("monitor trace clear", "")
+    do("monitor trace mode soft", "")
+    gdb.send("break main")
+    do("run", r"Breakpoint \d+, main")
+    do("nsk-trace on-enter square", "breakpoint instruction, armed")
+    do("nsk-trace stop-on-exit work", "breakpoint instruction, armed")
+    do("nsk-trace on-at demo.c:20", r"3: start at demo.c:20 \(0x5\w+\): breakpoint instruction, armed")
+    gdb.send("delete")
+    do("continue", "exited normally")
+    emu.expect("sum of squares 385")
+    do("monitor trace triggers", fired + "3: .*fired\n")
+    do("monitor trace status", "trace: stopped")
+    # While the program is stopped a capture is paused and can be saved, read as memory.
+    do("monitor trace clear", "")
+    do("monitor trace mode auto", "")
+    gdb.send("break square")
+    do("run", r"Breakpoint \d+, square")
+    do("monitor trace start nonloop", "starts when the program goes on")
+    do("continue", r"Breakpoint \d+, square")
+    do(f"nsk-trace dump {capture}", "Next: esp-riscv-trace", 30)
+    do("monitor trace status", "trace: paused")
+    do("kill", "killed")
+    do("monitor trace off", "")
+    do("monitor trace status", "trace: off")
+    do("monitor transport", "Debug port: UART1")
+    do("monitor transport tcp", "No network process.*stays: UART1")        # no Wi-Fi in this build
+    do("print 6 * 7", "= 42")
+    gdb.send("delete")
+    gdb.send("disconnect")
+
+
 def main():
     user, log_name, dash, *emulator = sys.argv[1:]
     assert dash == "--"
@@ -80,7 +150,7 @@ def main():
         # A file over the debug port, then run it.
         do(f"remote put {user}/demo sent", "Successfully sent")
         gdb.send("break square")
-        do("run", r"Breakpoint 1, square \(n=n@entry=1\)")
+        do("run", r"Breakpoint 1, square \(n=(n@entry=)?1\)")      # gdb versions differ
         do("backtrace", r"#0  square .*#1  0x5\w+ in work .*#2  main ")
         do("info threads", r"sent STOPPED.*thread STOPPED")
         do("finish", "Value returned is .* = 1\n")
@@ -139,6 +209,8 @@ def main():
         do(f"target extended-remote 127.0.0.1:{port}", r"main \(\)")
         do("next", STEPPED)
         do("kill", "killed")
+        gdb.send("disconnect")
+        traces(emu, gdb, do, port, log_name + ".esptrace")
         emu.send("run demo spin")       # Ctrl-C on the console
         time.sleep(0.3)
         emu.p.stdin.write(b"\x03")
@@ -154,6 +226,7 @@ def main():
         gdb.stop()
         emu.stop()
     print("gdb over UART1: upload, breakpoints, steps, threads, faults, Ctrl-C and reattach OK")
+    print("trace: triggers by hardware and by breakpoint, symbols from gdb, pause at stops, dump OK (no encoder in esp-emu)")
 
 
 if __name__ == "__main__":

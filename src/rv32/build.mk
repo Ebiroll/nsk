@@ -50,10 +50,13 @@ endif
 PROGRAM_NAMES := $(notdir $(basename $(PROGRAMS)))
 USER_FLAGS := --target=riscv32-none-elf -march=rv32imac_zicsr -mabi=ilp32 -msmall-data-limit=0 \
               -ffreestanding -std=gnu11 -g -Wall -ffunction-sections -fdata-sections -Iuser/include -Iinclude
-USER_LIB := $(patsubst %,$(OUT)/user/lib/%.o,atexit crt0 malloc net posix pthread scanf socket stdio string strtod time unistd div64)
+USER_LIB := $(patsubst %,$(OUT)/user/lib/%.o,atexit crt0 malloc posix pthread scanf stdio string strtod time unistd div64)
+# The socket calls are a library of their own, as on QNX: -lsocket. They are
+# messages to io-net (include/sockmsg.h); a program that uses none carries none.
+LIBSOCKET := $(OUT)/user/lib/libsocket.a
 vpath %.c $(sort $(dir $(PROGRAMS)))
 .PHONY: programs
-.SECONDARY: $(USER_LIB) $(PROGRAM_NAMES:%=$(OUT)/user/%.elf)
+.SECONDARY: $(USER_LIB) $(LIBSOCKET) $(PROGRAM_NAMES:%=$(OUT)/user/%.elf)
 programs: $(PROGRAM_NAMES:%=$(OUT)/user/%)
 
 $(OUT)/user/lib/%.o: user/lib/%.c $(wildcard user/include/*.h user/include/*/*.h include/*.h)
@@ -62,10 +65,13 @@ $(OUT)/user/lib/%.o: user/lib/%.c $(wildcard user/include/*.h user/include/*/*.h
 $(OUT)/user/lib/%.o: user/rv32/%.c
 	@mkdir -p $(@D)
 	@clang $(USER_FLAGS) -Os -c $< -o $@
-$(OUT)/user/%.elf: %.c $(USER_LIB) user/rv32/user.ld
+$(LIBSOCKET): $(OUT)/user/lib/socket.o $(OUT)/user/lib/net.o
+	@rm -f $@
+	@llvm-ar rcs $@ $^
+$(OUT)/user/%.elf: %.c $(USER_LIB) $(LIBSOCKET) user/rv32/user.ld
 	@mkdir -p $(@D)
 	clang -fuse-ld=lld $(USER_FLAGS) -Og -nostdlib -Wl,--gc-sections,--no-relax,-z,max-page-size=16,-T,user/rv32/user.ld \
-	    $< $(USER_LIB) -o $@
+	    $< $(USER_LIB) -L$(OUT)/user/lib -lsocket -o $@
 $(OUT)/user/%: $(OUT)/user/%.elf
 	@llvm-strip -o $@ $<
 
@@ -146,6 +152,16 @@ test-run: $(OUT)/flash.bin
 # The gdb server on UART1, with a real gdb that knows RISC-V.
 test-debug: $(OUT)/flash.bin
 	@python3 tools/s31debug.py $(OUT)/user $(OUT)/debug.log -- $(ESP_EMU) $(EMU_ARGS) --timeout 100s
+
+# The same server on a TCP port of the Wi-Fi network, and its changes of port.
+.PHONY: test-debug-tcp
+ifeq ($(WIFI),1)
+test-debug-tcp: $(OUT)/flash.bin
+	@python3 tools/s31tcp.py $(OUT)/user $(OUT)/debug-tcp.log -- $(ESP_EMU) $(EMU_ARGS) --timeout 200s
+else
+test-debug-tcp:
+	$(MAKE) BOARD=esp32s31 WIFI=1 test-debug-tcp
+endif
 
 test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \

@@ -157,14 +157,20 @@ int kprintf(const char *fmt, ...)
     return r;
 }
 
-int ksnprintf(char *buf, size_t n, const char *fmt, ...)
+int kvsnprintf(char *buf, size_t n, const char *fmt, va_list ap)
 {
     struct out o = { buf, n, 0 };
-    va_list ap;
-    va_start(ap, fmt);
     int r = format(&o, fmt, ap);
-    va_end(ap);
     if (n)
         buf[o.pos < n ? o.pos : n - 1] = 0;
+    return r;
+}
+
+int ksnprintf(char *buf, size_t n, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int r = kvsnprintf(buf, n, fmt, ap);
+    va_end(ap);
     return r;
 }

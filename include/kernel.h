@@ -60,6 +60,12 @@ struct frame {
     uint32_t x[31], sp_el0, elr;
 };
 _Static_assert(sizeof(struct frame) == 132, "RV32 frame layout");
+/* The places start.S (context, trap, exc_return) and k_debug()'s register table count on. */
+_Static_assert(__builtin_offsetof(struct frame, x[7]) == 28, "a7, the kernel call number");
+_Static_assert(__builtin_offsetof(struct frame, x[28]) == 112, "tp");
+_Static_assert(__builtin_offsetof(struct frame, x[30]) == 120, "ra");
+_Static_assert(__builtin_offsetof(struct frame, sp_el0) == 124, "sp");
+_Static_assert(__builtin_offsetof(struct frame, elr) == 128, "mepc");
 #else
 /* Saved general-purpose state; layout must match vectors.S (272 bytes). */
 struct frame {
@@ -370,6 +376,7 @@ void trace_proc_end(uint32_t pid);
 int   kprintf(const char *fmt, ...);
 int   kvprintf(const char *fmt, va_list ap);
 int   ksnprintf(char *buf, size_t n, const char *fmt, ...);
+int   kvsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 void *memcpy(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 int   memcmp(const void *a, const void *b, size_t n);

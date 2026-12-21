@@ -62,10 +62,12 @@ int program_running(void);                              /* the pid, or 0 */
 int program_wait(int pid);
 void program_result(int *code, int *signal);
 const char *program_last(void);
+int program_symbol(const char *name, unsigned *address);    /* a function's, if the file has symbols */
 int program_store(const char *name, void *image, unsigned size);    /* takes a kmalloc block */
 void program_list(void);
 int debug_start(void);
-int debug_command(const char *cmdline);
+int debug_command(const char *cmdline);                 /* debug [-t serial|tcp[:port]] [program [arguments]] */
+int debug_trace(const char *command);                   /* trace ...: see tracecmd.c */
 void shell_command(char *line);
 int sd_command(const char *op, const char *path, const char *value);
 int panel_draw(unsigned rgb, const char *text, unsigned len);

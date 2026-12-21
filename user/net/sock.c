@@ -631,6 +631,12 @@ void sock_message(int rcvid, const struct _msg_info *info, void *msg)
 
     switch (m->op) {
     case SOCK_OP_BIND:
+#if SO_REUSE
+        /* A server gets its port again while connections it accepted there are
+         * still closing: lwIP keeps those for two minutes. Two cannot listen
+         * on one port even so. A build without SO_REUSE is as it was. */
+        if (s->tcp) ip_set_option(s->tcp, SOF_REUSEADDR);
+#endif
         e = s->tcp ? tcp_bind(s->tcp, &ip, lwip_ntohs(m->port))
                    : udp_bind(s->udp, &ip, lwip_ntohs(m->port));
         break;

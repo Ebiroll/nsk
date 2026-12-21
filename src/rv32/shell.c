@@ -233,7 +233,7 @@ static int number(const char *arg, int max)
 }
 #endif
 
-/* run [program [arguments] [&]], debug [program [arguments]] */
+/* run [program [arguments] [&]], debug [-t serial|tcp[:port]] [program [arguments]] */
 static int program_command(const char *op, const char *name, const char *args)
 {
     char full[CMDLINE_LEN];
@@ -281,6 +281,11 @@ void shell_command(char *line)
     else if (!strcmp(line, "cat")) rc = file_io(arg, 0, 0, 0);
     else if (!strcmp(line, "write")) rc = file_io(arg, text, strlen(text), 0);
     else if (!strcmp(line, "run") || !strcmp(line, "debug")) rc = program_command(line, arg, text);
+    else if (!strcmp(line, "trace")) {
+        char full[CMDLINE_LEN];
+        ksnprintf(full, sizeof(full), "%s%s%s", arg, *text ? " " : "", text);
+        rc = debug_trace(full);
+    }
     else if (!strcmp(line, "kill")) {
         int pid = program_running();
         rc = pid ? nsk_kill(pid) : -ESRCH;
@@ -315,7 +320,7 @@ void shell_command(char *line)
         }
     }
 #endif
-    else kprintf("commands: ls cat echo write accel free threads uptime run debug kill help"
+    else kprintf("commands: ls cat echo write accel free threads uptime run debug trace kill help"
 #ifdef LCD_RESET
                  " fill"
 #endif

@@ -26,6 +26,25 @@ void gic_resched(unsigned targets)
             IPI(i) = 1;
 }
 
+/* From start.S: a trap while the kernel ran (in the handler, or at boot before the first thread). It cannot
+ * be handled. Without kprintf(): its lock may be held by the code that faulted. The other hart keeps going
+ * until it wants the kernel lock, if this one held it. */
+void rv_kernel_fault(uint32_t cause, uint32_t pc, uint32_t addr, uint32_t sp)
+{
+    static uint8_t again[MAX_CPUS];
+    static const char *const name[] = { "\n*** kernel fault on CPU ", ": mcause ", " mepc ", " mtval ", " sp " };
+    const uint32_t value[] = { cpu_id(), cause, pc, addr, sp };
+    if (again[cpu_id() % MAX_CPUS]++)
+        return;                         /* start.S parks the hart */
+    for (unsigned i = 0; i < 5; i++) {
+        for (const char *s = name[i]; *s; s++)
+            uart_putc(*s);
+        for (int shift = i ? 28 : 0; shift >= 0; shift -= 4)
+            uart_putc("0123456789abcdef"[value[i] >> shift & 15]);
+    }
+    uart_putc('\n');
+}
+
 /* Only the owning hart can write its local CLIC. If a driver migrates,
  * send any unmask/detach work back to the original hart under the lock. */
 struct input {
@@ -159,8 +178,12 @@ void gic_disable(int irq) { update_irq(irq, 1); }
 
 int rv_mask_irq(unsigned id)
 {
-    if (id < 18 || id >= 48 || inputs[id].hart != cpu_id())
+    if (id < 18 || id >= 48 || inputs[id].hart != cpu_id()) {
+        /* Not one this hart attached. Turn it off here, or a level interrupt comes again at once. */
+        if (id < 48 && id != IPI_IRQ && id != TIMER_IRQ)
+            CLIC(id) &= ~(1u << 8);
         return 0;
+    }
     CLIC(id) &= ~(1u << 8);
     if (CLIC(id) & (1u << 17)) {
         /* Non-vectored edges require explicit acknowledgement. Also

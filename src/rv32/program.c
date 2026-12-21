@@ -274,6 +274,42 @@ void program_result(int *code, int *signal)
 
 const char *program_last(void) { return last; }
 
+/* The address of a function of the program that ran or was stored last,
+ * from its file's symbol table. The programs in the image have none: they
+ * are stripped. A file sent with gdb's "remote put" may have. */
+int program_symbol(const char *name, unsigned *address)
+{
+    struct section { uint32_t name, type, flags, addr, offset, size, link, info, align, entsize; };
+    struct symbol { uint32_t name, value, size; uint8_t info, other; uint16_t section; };
+    const uint8_t *image;
+    unsigned size;
+    if (!*last || find(last, &image, &size))
+        return -ENOENT;
+    const struct elf *e = (const void *)image;
+    if (size < sizeof(*e) || memcmp(image, "\177ELF\1\1", 6) || e->shentsize != sizeof(struct section) ||
+        (e->shoff & 3) || ((uintptr_t)image & 3) || e->shoff > size ||
+        e->shnum > (size - e->shoff) / sizeof(struct section))
+        return -ENOENT;
+    const struct section *sec = (const void *)(image + e->shoff);
+    for (unsigned i = 0; i < e->shnum; ++i) {
+        if (sec[i].type != 2 || sec[i].link >= e->shnum)            /* a symbol table, with its names */
+            continue;
+        const struct section *names = &sec[sec[i].link];
+        if ((sec[i].offset & 3) || sec[i].offset > size || sec[i].size > size - sec[i].offset ||
+            names->offset > size || names->size > size - names->offset || !names->size ||
+            image[names->offset + names->size - 1])
+            continue;
+        const struct symbol *sym = (const void *)(image + sec[i].offset);
+        for (unsigned k = 0; k < sec[i].size / sizeof(*sym); ++k)
+            if ((sym[k].info & 15) == 2 && sym[k].name < names->size &&     /* a function */
+                !strcmp((const char *)image + names->offset + sym[k].name, name)) {
+                *address = sym[k].value & ~1u;
+                return 0;
+            }
+    }
+    return -ENOENT;
+}
+
 /* Until it ends. Ctrl-C on the console ends it. */
 int program_wait(int pid)
 {

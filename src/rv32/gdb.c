@@ -1,53 +1,85 @@
 /*
- * A gdb server on UART1, so that the console stays free. It starts and
- * debugs the running program (program.c) and receives program files:
- *     target extended-remote /dev/ttyUSB0
+ * A gdb server, so that the console stays free. It starts and debugs the
+ * running program (program.c) and receives program files:
+ *     target extended-remote /dev/ttyUSB0          or <address>:2345
  *     remote put hello hello
  *     run
  * The hardware has no single step the kernel could use. A step is a
  * temporary breakpoint at each address the instruction may go to.
  * user/pdebug.c is the AArch64 counterpart.
+ *
+ * gdb is on UART1 or on a TCP port, chosen as the system runs:
+ *     debug -t tcp[:port]      on the console; debug -t serial, debug -t
+ *     monitor transport tcp    from gdb
+ * Both are a struct transport below; packets and commands do not know
+ * which one carries them. The choice is not changed while the program runs
+ * under gdb or a packet is half received, and the new one is set up before
+ * the old one is given up, so a network that is not there leaves the
+ * serial port in use.
+ *
+ * One thread, "gdb", owns all of this file's state. The console's commands
+ * (debug, trace) are messages to it. A second thread, "gdb-net", only
+ * waits for the sockets to have something, which the network process
+ * cannot tell by a pulse, and then sends a message too.
+ *
+ * "monitor trace ..." is in tracecmd.c.
  */
 #include "kernel.h"
+#include "s31_trace.h"
 
-/* esp32sim has no UART1. */
-#if defined(DEBUG_TX) && !defined(ESP32SIM_RAW_PSRAM)
+#ifdef NSK_DEBUG_SERVER
 #include "s31_media.h"
 
-#define UART(off) REG(0x2038b000u + (off))
-#define SIG_UART1 13u
-#define IRQ_UART1 (32 + 10)
-#define BAUD 115200u
-#define XTAL 40000000u
-
 #define PACKET 1024u
+#define NOTE 2048u
 #define PULSE_RX 1
 #define BREAKPOINTS 32
+#define SOFT 8
 #define EBREAK 0x9002u          /* c.ebreak, also in place of a 4-byte instruction */
+#define TCP_PORT 2345u
 
 struct breakpoint { uint32_t at; uint16_t saved; };
+
+struct transport {
+    const char *name;
+    int (*init)(unsigned port);                     /* also to change the port. On failure nothing has changed. */
+    int (*poll_recv)(uint8_t *to, unsigned max);    /* what has arrived. 0: nothing more for now */
+    void (*send)(const char *p, unsigned n);
+    void (*close)(void);
+};
+
+/* What other threads of the kernel image ask the server. */
+enum { ASK_DEBUG = 1, ASK_TRACE, ASK_NET };
+struct ask {
+    uint16_t type;
+    int32_t ready[2];           /* ASK_NET: sockets with something to read, or -1 */
+    char text[CMDLINE_LEN];     /* ASK_DEBUG: debug's arguments. ASK_TRACE: the command */
+};
 
 /* In PSRAM, as programs need that anyway. */
 static struct state {
     char in[PACKET + 1], out[PACKET + 8];
-    uint8_t data[2 * PACKET];
+    uint8_t data[2 * PACKET], rx[256];
+    char note[NOTE];            /* the text a command answers with */
+    unsigned note_len;
+    int to_gdb;                 /* that text goes to gdb, not to the console */
     int len, tail;              /* len -1: between packets. tail: checksum digits to come */
     unsigned out_len;
     uint8_t sum, want;
     int running;                /* gdb waits for the program to stop */
     int thread;                 /* for registers and steps */
-    int stepping;
+    int stepping, only;         /* as it was last let run: see go() */
     int started;                /* by gdb: it ends with the session */
-    struct breakpoint bp[BREAKPOINTS], temp[2];
-    unsigned nbp, ntemp, inserted;
+    struct breakpoint bp[BREAKPOINTS], temp[2], soft[SOFT];
+    unsigned nbp, ntemp, nsoft, inserted;
+    const struct transport *next;   /* gdb asked for it: after the answer */
     uint8_t *file;
     unsigned file_size;
     char file_name[NAME_LEN];
 } *g;
-static int coid;
-static volatile int target;     /* pid, or 0 */
-
-/* ---- the serial port ---- */
+static volatile int coid;       /* to the server's channel. Other threads send on it. */
+static int target;              /* pid, or 0 */
+static const struct transport *link;
 
 static void *psram_alloc(unsigned n)
 {
@@ -58,6 +90,33 @@ static void *psram_alloc(unsigned n)
     irq_restore(flags);
     return p;
 }
+
+static void give_back(void *p)
+{
+    uint64_t flags = irq_save();
+    kernel_lock();
+    kfree(p);
+    kernel_unlock();
+    irq_restore(flags);
+}
+
+static void between_packets(void)
+{
+    g->len = -1;
+    g->tail = 0;
+    g->out_len = 0;
+}
+
+/* ---- the serial port ---- */
+
+#ifdef DEBUG_TX
+#define UART(off) REG(0x2038b000u + (off))
+#define SIG_UART1 13u
+#define IRQ_UART1 (32 + 10)
+#define BAUD 115200u
+#define XTAL 40000000u
+
+static int serial_irq = -1, serial_masked;
 
 static void update(void)
 {
@@ -80,17 +139,157 @@ static void uart1_init(void)
     pin_output(DEBUG_TX, SIG_UART1);
     pin_input(DEBUG_RX, SIG_UART1, 0);
     IO_MUX(DEBUG_RX) |= PIN_PULLUP;                     /* quiet with nothing connected */
-    UART(0x10) = ~0u;
-    UART(0x0c) = 1;
 }
 
-static void put(const char *p, unsigned n)
+static int serial_init(unsigned port)
+{
+    if (serial_irq < 0) {
+        struct sigevent ev;
+        SIGEV_PULSE_INIT(&ev, coid, 20, PULSE_RX, 0);
+        int irq = InterruptAttachEvent(IRQ_UART1, &ev, 0);
+        if (irq < 0) return irq;
+        serial_irq = irq;
+        uart1_init();
+    }
+    while (UART(0x1c) & 0xff) (void)UART(0);            /* what came while nobody listened */
+    UART(0x10) = ~0u;
+    UART(0x0c) = 1;
+    if (serial_masked) InterruptUnmask(serial_irq, serial_irq);
+    serial_masked = 0;
+    return 0;
+}
+
+static int serial_poll_recv(uint8_t *to, unsigned max)
+{
+    unsigned n = 0;
+    while (n < max && (UART(0x1c) & 0xff)) to[n++] = UART(0) & 0xff;
+    return n;
+}
+
+static void serial_send(const char *p, unsigned n)
 {
     while (n) {
         while (((UART(0x1c) >> 16) & 0xff) >= 120) delay(1);
         for (unsigned room = 120 - ((UART(0x1c) >> 16) & 0xff); room && n; --room, --n)
             UART(0) = (uint8_t)*p++;
     }
+}
+
+static void serial_close(void)
+{
+    UART(0x0c) = 0;                                     /* no more interrupts */
+}
+
+static const struct transport serial = { "serial", serial_init, serial_poll_recv, serial_send, serial_close };
+#endif
+
+/* ---- a TCP port ---- */
+
+static int listener = -1, client = -1, tcp_ready;
+static unsigned tcp_port;
+static volatile int watched[2] = { -1, -1 };            /* for the gdb-net thread */
+
+static void watch(void)
+{
+    __atomic_store_n(&watched[0], listener, __ATOMIC_RELEASE);
+    __atomic_store_n(&watched[1], client, __ATOMIC_RELEASE);
+}
+
+static void tcp_drop(void)
+{
+    int fd = client;
+    client = -1;
+    tcp_ready = 0;
+    watch();
+    if (fd >= 0) io_close(fd);
+}
+
+static int tcp_init(unsigned port)
+{
+    if (listener >= 0 && port == tcp_port) return 0;
+    int fd = ksock_listen(port);
+    if (fd < 0) return fd;
+    int old = listener;
+    listener = fd;                                      /* a gdb that is connected stays */
+    tcp_port = port;
+    watch();
+    if (old >= 0) io_close(old);
+    return 0;
+}
+
+/* One read for each time gdb-net said that there is something. */
+static int tcp_poll_recv(uint8_t *to, unsigned max)
+{
+    if (client < 0 || !tcp_ready) return 0;
+    tcp_ready = 0;
+    int n = ksock_recv(client, to, max);
+    if (n <= 0) tcp_drop();                             /* gdb closed it. The port stays open for the next. */
+    return n > 0 ? n : 0;
+}
+
+static void tcp_send(const char *p, unsigned n)
+{
+    if (client >= 0 && ksock_send(client, p, n) < 0) tcp_drop();
+}
+
+static void tcp_close(void)
+{
+    int fd = listener;
+    tcp_drop();
+    listener = -1;
+    watch();
+    if (fd >= 0) io_close(fd);
+}
+
+static const struct transport tcp = { "tcp", tcp_init, tcp_poll_recv, tcp_send, tcp_close };
+
+/* The newest connection is the one: a gdb that went away without closing
+ * must not keep the port. */
+static void tcp_accept(void)
+{
+    int fd = ksock_accept(listener);
+    if (fd < 0) return;
+    tcp_drop();
+    client = fd;
+    watch();
+    ksock_nodelay(fd);
+    if (link == &tcp) between_packets();
+}
+
+/* The network process answers a wait for readable sockets by a reply, so a
+ * thread has to do the waiting. It tells the server and looks again when
+ * that has read. Sockets are the server's to open and close: a wait on one
+ * that has gone ends by itself. */
+static void *watcher(void *arg)
+{
+    int via = -1;
+    for (;;) {
+        struct ask a = { .type = ASK_NET, .ready = { -1, -1 } };
+        int fds[2], n = 0;
+        for (int i = 0; i < 2; ++i) {
+            int fd = __atomic_load_n(&watched[i], __ATOMIC_ACQUIRE);
+            if (fd >= 0) fds[n++] = fd;
+        }
+        if (n && via < 0) via = ksock_open();
+        int ready = n && via >= 0 ? ksock_wait(via, fds, n, 2000) : -EAGAIN;
+        if (ready < 0) {
+            if (via >= 0 && ready != -EAGAIN && ready != -EBADF) {
+                ConnectDetach(via);                     /* the network process may be a new one */
+                via = -1;
+            }
+            delay(250);
+            continue;
+        }
+        for (int i = 0; i < n; ++i)
+            if (ready & 1 << i) a.ready[i] = fds[i];
+        if (ready) MsgSend(coid, &a, sizeof(a), 0, 0);
+    }
+    return 0;
+}
+
+static void put(const char *p, unsigned n)
+{
+    if (link) link->send(p, n);
 }
 
 /* ---- packets ---- */
@@ -160,12 +359,28 @@ static void send(void)
 
 #define REPLY(...) (ksnprintf(g->out + 1, PACKET, __VA_ARGS__), send())
 
+/* What a command has to say, to whoever gave it: gdb gets it when the
+ * command is done (monitor()), the console at once. */
+void debug_say(const char *format, ...)
+{
+    va_list ap;
+    va_start(ap, format);
+    unsigned at = g->to_gdb ? g->note_len : 0;
+    if (at < NOTE - 1) {
+        kvsnprintf(g->note + at, NOTE - at, format, ap);
+        if (g->to_gdb) g->note_len = at + strlen(g->note + at);
+        else kprintf("%s", g->note);
+    }
+    va_end(ap);
+}
+
 /* ---- the program's memory ---- */
 
 static int readable(uint32_t a, uint32_t n)
 {
     static const struct { uint32_t start, size; } area[] = {
         { 0x2f000000, 0x80000 }, { 0x2f800000, 0x50000 } };     /* SRAM, ROM */
+    if (!trace_reading(a, n)) return 0;                         /* a trace buffer that is being written */
     for (int i = 0; i < 2; ++i)
         if (a - area[i].start <= area[i].size && n <= area[i].size - (a - area[i].start)) return 1;
     return a - PSRAM_BASE <= rv_psram_bytes && n <= rv_psram_bytes - (a - PSRAM_BASE);
@@ -184,25 +399,38 @@ static void patch(uint32_t a, uint16_t value)
     if (a >= PSRAM_BASE) rv_sync_code((void *)a, 2);
 }
 
+/* gdb's breakpoints, a step's, and trace triggers that are breakpoints. */
+static struct breakpoint *patched(unsigned i)
+{
+    return i < g->nbp ? &g->bp[i] : i < g->nbp + g->ntemp ? &g->temp[i - g->nbp] :
+           &g->soft[i - g->nbp - g->ntemp];
+}
+
 /* Breakpoints are in memory only while the program runs. */
 static void insert(void)
 {
-    for (unsigned i = 0; i < g->nbp + g->ntemp; ++i) {
-        struct breakpoint *b = i < g->nbp ? &g->bp[i] : &g->temp[i - g->nbp];
+    uint32_t at[SOFT];
+    unsigned n = trace_soft(at, SOFT);
+    g->nsoft = 0;
+    for (unsigned i = 0; i < n; ++i)
+        if (writable(at[i], 2)) g->soft[g->nsoft++].at = at[i];
+    for (unsigned i = 0; i < g->nbp + g->ntemp + g->nsoft; ++i) {
+        struct breakpoint *b = patched(i);
         b->saved = half(b->at);
         patch(b->at, EBREAK);
     }
     g->inserted = 1;
 }
 
+/* In the opposite order, for two at one address. */
 static void restore(void)
 {
     if (!g->inserted) return;
-    for (unsigned i = g->nbp + g->ntemp; i--;) {
-        struct breakpoint *b = i < g->nbp ? &g->bp[i] : &g->temp[i - g->nbp];
+    for (unsigned i = g->nbp + g->ntemp + g->nsoft; i--;) {
+        struct breakpoint *b = patched(i);
         patch(b->at, b->saved);
     }
-    g->inserted = g->ntemp = 0;
+    g->inserted = g->ntemp = g->nsoft = 0;
 }
 
 /* ---- stepping ---- */
@@ -293,7 +521,7 @@ static void ended(void)
 {
     int code, sig;
     program_result(&code, &sig);
-    target = g->running = g->inserted = g->ntemp = 0;
+    target = g->running = g->inserted = g->ntemp = g->nsoft = 0;
     if (sig) REPLY("X%02x", sig);
     else REPLY("W%02x", code & 0xff);
 }
@@ -318,27 +546,39 @@ static void report(void)
     REPLY("T%02xthread:%x;", st.signal, tid);
 }
 
+/* The trace is frozen before the program's code is touched, and the
+ * kernel has frozen it where the program stopped: what the server does is
+ * not in a capture. */
 static void halt(void)
 {
     if (target) nsk_debug(NSK_DBG_STOP, target, 0, 0, 0);
     g->running = 0;
+    trace_stopped();
     restore();
 }
 
-/* Answered by the next stop. step: this thread steps. only: no other runs. */
-static void resume(int step, int only)
+/* step: this thread steps. only: no other runs. */
+static int go(int step, int only)
 {
     struct nsk_dbg_regs r;
-    if (!target) {
-        REPLY("E01");
-        return;
-    }
     g->stepping = step;
+    g->only = only;
     g->ntemp = 0;
     if (step && !nsk_debug(NSK_DBG_GETREGS, target, step, (long)&r, 0)) predict(&r);
     insert();
     g->running = 1;
-    if (nsk_debug(NSK_DBG_CONT, target, only, 0, 0)) {
+    trace_resumed();
+    return nsk_debug(NSK_DBG_CONT, target, only, 0, 0);
+}
+
+/* Answered by the next stop. */
+static void resume(int step, int only)
+{
+    if (!target) {
+        REPLY("E01");
+        return;
+    }
+    if (go(step, only)) {
         if (program_running() == target) {
             halt();
             report();
@@ -348,10 +588,25 @@ static void resume(int step, int only)
     }
 }
 
+/* The program has stopped by itself. */
+static void stopped(const struct nsk_dbg_status *st)
+{
+    uint32_t at = st->addr;
+    int ours = 0;
+    g->running = 0;
+    trace_stopped();
+    for (unsigned i = 0; i < g->nbp + g->ntemp; ++i) ours |= patched(i)->at == at;
+    int trigger = st->signal == 5 && st->tid && trace_soft_hit(target, st->tid, at);
+    restore();
+    /* A trace trigger alone is nothing gdb asked for: on it goes, as it was going. */
+    if (trigger && !ours && !go(g->stepping, g->only)) return;
+    report();
+}
+
 static void attach(int pid)
 {
     target = pid;
-    g->nbp = g->ntemp = g->inserted = g->stepping = 0;
+    g->nbp = g->ntemp = g->nsoft = g->inserted = g->stepping = 0;
     g->thread = next_thread(0);
 }
 
@@ -455,9 +710,9 @@ static void file_packet(const char *s, unsigned n)
         if (exact) {
             memcpy(exact, g->file, g->file_size);
             rc = program_store(g->file_name, exact, g->file_size);
-            if (rc) media_free(exact);
+            if (rc) give_back(exact);
         }
-        media_free(g->file);
+        give_back(g->file);
         g->file = 0;
         if (rc) REPLY("F-1,%x", -rc);
         else REPLY("F0");
@@ -489,9 +744,149 @@ static void target_xml(const char *s)
     send();
 }
 
+static char *skip(char *s)
+{
+    while (*s == ' ') ++s;
+    return s;
+}
+
+/* Is s this word, alone or with more after a space? Then that is *rest. */
+static int word(char *s, const char *name, char **rest)
+{
+    unsigned n = strlen(name);
+    if (strncmp(s, name, n) || (s[n] && s[n] != ' ')) return 0;
+    *rest = skip(s + n);
+    return 1;
+}
+
+static void port_text(void)
+{
+    if (link == &tcp) {
+        uint32_t a = ksock_address();
+        debug_say("TCP port %u, address %u.%u.%u.%u, %s\n", tcp_port, a & 255, (a >> 8) & 255, (a >> 16) & 255,
+                  a >> 24, client >= 0 ? "a gdb is connected" : "no gdb connected");
+    }
+#ifdef DEBUG_TX
+    else if (link == &serial)
+        debug_say("UART1, TX GPIO%d, RX GPIO%d, %d baud\n", DEBUG_TX, DEBUG_RX, BAUD);
+#endif
+    else
+        debug_say("none. With the network up: debug -t tcp[:port]\n");
+}
+
+static void use(const struct transport *t)
+{
+    if (link && link != t) link->close();
+    link = t;
+    g->next = 0;
+    between_packets();
+}
+
+/* "", serial, tcp or tcp:<port>. gdb's own request takes effect when it
+ * has its answer, on the port it asked on. */
+static int transport_command(char *arg, int from_gdb)
+{
+    const struct transport *t = 0;
+    unsigned port = TCP_PORT;
+    if (!*arg) {
+        debug_say("Debug port: ");
+        port_text();
+        return 0;
+    }
+#ifdef DEBUG_TX
+    if (!strcmp(arg, "serial")) t = &serial;
+#endif
+    if (!strncmp(arg, "tcp", 3) && (!arg[3] || arg[3] == ':')) {
+        const char *end = arg + 3;
+        long value = arg[3] ? strtol_simple(arg + 4, &end) : TCP_PORT;
+        if (*end || value < 1 || value > 65535) arg = "";
+        else t = &tcp, port = value;
+    }
+    if (!t) {
+        debug_say(strcmp(arg, "serial") ? "The debug port is serial or tcp[:port]\n" :
+                  "This kit has no pins for a serial debug port\n");
+        return -EINVAL;
+    }
+    /* Not under a session that waits for the program, nor inside a packet. */
+    if (g->running || (!from_gdb && (g->len >= 0 || g->tail))) {
+        debug_say("gdb is busy with the program on the present port. Stop it there first (Ctrl-C), or here: debug\n");
+        return -EBUSY;
+    }
+    int rc = t->init(port);
+    if (rc) {
+        debug_say(rc == -ENOSYS ? "No network process: join a network first (wifi join ...). " :
+                  "The %s port cannot be used: error %d. ", t->name, rc);
+        debug_say("The debug port stays: ");
+        port_text();
+        return rc;
+    }
+    if (from_gdb && t != link) g->next = t;
+    else use(t);
+    if (g->next) debug_say("After this answer the debug port is %s%s\n", t->name,
+                           t == &tcp ? ": connect there" : "");
+    else {
+        debug_say("Debug port: ");
+        port_text();
+    }
+    return 0;
+}
+
+/* gdb's "monitor ...". The text of the answer goes first, as console
+ * output packets. */
+static void monitor(const char *s)
+{
+    char *text = (char *)g->data, *rest;
+    text[get_hex(&s, text, CMDLINE_LEN - 1)] = 0;
+    text = skip(text);
+    g->to_gdb = 1;
+    g->note_len = 0;
+    if (word(text, "trace", &rest)) trace_command(rest, target && !g->running);
+    else if (word(text, "transport", &rest)) transport_command(rest, 1);
+    else debug_say("monitor trace ...                       instruction traces: monitor trace help\n"
+                   "monitor transport [serial|tcp[:port]]   where gdb connects\n");
+    g->to_gdb = 0;
+    for (unsigned at = 0; at < g->note_len;) {
+        unsigned n = g->note_len - at;
+        if (n > (PACKET - 8) / 2) n = (PACKET - 8) / 2;
+        g->out[1] = 'O';
+        put_hex(g->out + 2, g->note + at, n);
+        send();
+        at += n;
+    }
+    REPLY("OK");
+    if (g->next) use(g->next);
+}
+
+/* gdb offers to look up symbols. The trace triggers may want some. */
+static void symbols(const char *s)
+{
+    int first = s[0] == ':' && !s[1];           /* "qSymbol::". An answer is value:name, the value empty if unknown */
+    if (!first) {
+        char name[40];
+        uint32_t value = 0;
+        int found = hex(*s) >= 0;
+        for (; hex(*s) >= 0; ++s) value = value << 4 | hex(*s);
+        if (*s == ':') ++s;
+        name[get_hex(&s, name, sizeof(name) - 1)] = 0;
+        trace_symbol(name, value, found);
+    }
+    const char *want = trace_symbol_wanted(first);
+    if (!want) {
+        REPLY("OK");
+        return;
+    }
+    char *out = g->out + 1 + ksnprintf(g->out + 1, PACKET, "qSymbol:");
+    put_hex(out, want, strlen(want));
+    send();
+}
+
 static void query(const char *s)
 {
-    if (!strncmp(s, "qSupported", 10)) {
+    if (!strncmp(s, "qRcmd,", 6)) {
+        monitor(s + 6);
+    } else if (!strncmp(s, "qSymbol:", 8)) {
+        symbols(s + 8);
+    } else if (!strncmp(s, "qSupported", 10)) {
         REPLY("PacketSize=%x;vContSupported+;qXfer:features:read+", PACKET);
     } else if (!strncmp(s, "qXfer:features:read:target.xml:", 31)) {
         target_xml(s + 20);
@@ -627,6 +1022,7 @@ static void command(char *p, unsigned n)
     case 'D':
         if (target) {
             nsk_debug(NSK_DBG_ATTACH, target, 0, 0, 0);
+            trace_resumed();
             nsk_debug(NSK_DBG_CONT, target, 0, 0, 0);
         }
         target = 0;
@@ -676,80 +1072,168 @@ static void input(int c)
     }
 }
 
+/* All that has arrived. */
+static void feed(void)
+{
+    const struct transport *from = link;
+    int n;
+    while (link == from && (n = link->poll_recv(g->rx, sizeof(g->rx))) > 0)
+        for (int i = 0; i < n && link == from; ++i)     /* after a change of port the rest is nobody's */
+            input(g->rx[i]);
+}
+
+static void where(void)
+{
+    if (link == &tcp) {
+        uint32_t a = ksock_address();
+        kprintf("%s is stopped. Debug port: TCP %u.%u.%u.%u:%u\n"
+                "  gdb <program>.elf -ex 'target extended-remote %u.%u.%u.%u:%u'\n", program_last(),
+                a & 255, (a >> 8) & 255, (a >> 16) & 255, a >> 24, tcp_port,
+                a & 255, (a >> 8) & 255, (a >> 16) & 255, a >> 24, tcp_port);
+        return;
+    }
+#ifdef DEBUG_TX
+    if (link == &serial) {
+        kprintf("%s is stopped. Debug port: UART1, TX GPIO%d, RX GPIO%d, %d baud\n"
+                "  gdb <program>.elf -ex 'target extended-remote <port>'\n", program_last(),
+                DEBUG_TX, DEBUG_RX, BAUD);
+        return;
+    }
+#endif
+    kprintf("%s is stopped. There is no debug port yet: debug -t tcp[:port]\n", program_last());
+}
+
+/* debug [-t serial|tcp[:port]] [program [arguments]]. Without a program:
+ * the one that runs. */
+static int console_debug(char *text)
+{
+    char *rest;
+    if (word(text, "-t", &rest)) {
+        char *more = rest;
+        while (*more && *more != ' ') ++more;
+        if (*more) *more++ = 0;
+        int rc = transport_command(rest, 0);
+        text = skip(more);
+        if (rc || !*text) return rc;
+    }
+    if (!*text && g->running) halt();   /* from a gdb that waits for it: its breakpoints come out */
+    int pid = *text ? program_start(text, 1) : program_running();
+    if (pid <= 0) return pid ? pid : -ESRCH;
+    int rc = nsk_debug(NSK_DBG_ATTACH, pid, coid, 0, 0);
+    if (rc) return rc;
+    if (!*text) nsk_debug(NSK_DBG_STOP, pid, 0, 0, 0);
+    g->started = 0;
+    attach(pid);
+    where();
+    return 0;
+}
+
 static void *server(void *arg)
 {
-    struct media_irq q;
-    if (media_irq_attach(&q, IRQ_UART1 - 32)) {
-        kprintf("gdb server: no interrupt\n");
+    union { struct _pulse pulse; struct ask ask; } in;
+    int chid = ChannelCreate(0);
+    coid = ConnectAttach(0, 0, chid, 0, 0);
+    if (chid < 1 || coid < 1) {
+        kprintf("gdb server: no channel\n");
         return 0;
     }
-    coid = ConnectAttach(0, 0, q.chid, 0, 0);
-    uart1_init();
+#ifdef DEBUG_TX
+    if (serial_init(0)) kprintf("gdb server: no interrupt for UART1\n");
+    else link = &serial;
+#endif
     for (;;) {
-        struct _pulse pulse;
+        struct _msg_info info;
         struct nsk_dbg_status st;
-        if (MsgReceive(q.chid, &pulse, sizeof(pulse), 0)) continue;
-        if (pulse.code == PULSE_RX) {
-            for (int more = 1; more;) {
-                while (UART(0x1c) & 0xff) input(UART(0) & 0xff);
+        int rcvid = MsgReceive(chid, &in, sizeof(in), &info);
+        if (rcvid < 0) continue;
+        if (rcvid) {
+            /* From the console's thread or gdb-net. A program has no business here. */
+            int rc = -EINVAL;
+            in.ask.text[sizeof(in.ask.text) - 1] = 0;
+            if (info.pid || info.msglen < (int)sizeof(in.ask)) rc = -EPERM;
+            else if (in.ask.type == ASK_DEBUG) rc = console_debug(in.ask.text);
+            else if (in.ask.type == ASK_TRACE) rc = trace_command(in.ask.text, target && !g->running);
+            else if (in.ask.type == ASK_NET) {
+                rc = 0;
+                for (int i = 0; i < 2; ++i) {
+                    int fd = in.ask.ready[i];
+                    if (fd < 0) continue;
+                    if (fd == listener) tcp_accept();
+                    else if (fd == client) tcp_ready = 1;
+                }
+                /* While the serial port is in use a gdb may connect, but is not heard:
+                 * what it sends is read and dropped, so that it sees the port is not dead. */
+                if (link == &tcp) feed();
+                else if (tcp_ready) tcp_poll_recv(g->rx, sizeof(g->rx));
+            }
+            MsgReply(rcvid, rc, 0, 0);
+        } else if (in.pulse.code == PULSE_RX) {
+#ifdef DEBUG_TX
+            for (int more = 1; more && link == &serial;) {
+                feed();
                 UART(0x10) = 1;
                 more = UART(0x1c) & 0xff;
             }
-            media_irq_rearm(&q);
-        } else if (pulse.value.sival_int != target || !g->running) {
+            if (link == &serial) InterruptUnmask(serial_irq, serial_irq);
+            else serial_masked = 1;                     /* until it is the port again */
+#endif
+        } else if (in.pulse.value.sival_int != target || !g->running) {
             /* Its stop was asked for or is known already. */
-            if (pulse.code == NSK_PULSE_EXITED && pulse.value.sival_int == target) target = 0;
-        } else if (pulse.code == NSK_PULSE_STOPPED) {
+            if (in.pulse.code == NSK_PULSE_EXITED && in.pulse.value.sival_int == target) target = 0;
+        } else if (in.pulse.code == NSK_PULSE_STOPPED) {
             if (nsk_debug(NSK_DBG_STATUS, target, (long)&st, 0, 0) || !st.stopped) continue;
-            g->running = 0;
-            restore();
-            report();
-        } else if (pulse.code == NSK_PULSE_EXITED) {
+            stopped(&st);
+        } else if (in.pulse.code == NSK_PULSE_EXITED) {
             ended();
         }
     }
+}
+
+static int thread(void *(*entry)(void *), const char *name)
+{
+    void *stack = psram_alloc(DEFAULT_STACK);
+    if (!stack) return -ENOMEM;
+    struct _thread_attr attr = { .__stackaddr = stack, .__stacksize = DEFAULT_STACK,
+                                 .__param.sched_priority = 20 };
+    int tid = ThreadCreate(0, entry, 0, &attr);
+    if (tid < 1) return -EAGAIN;
+    pthread_setname_np(tid, name);
+    return 0;
 }
 
 int debug_start(void)
 {
     if (!rv_psram_bytes) return 0;      /* and no programs */
     g = psram_alloc(sizeof(*g));
-    void *stack = psram_alloc(DEFAULT_STACK);
-    if (!g || !stack) return -ENOMEM;
+    if (!g) return -ENOMEM;
     memset(g, 0, sizeof(*g));
     g->len = -1;
-    struct _thread_attr attr = { .__stackaddr = stack, .__stacksize = DEFAULT_STACK,
-                                 .__param.sched_priority = 20 };
-    int tid = ThreadCreate(0, server, 0, &attr);
-    if (tid < 1) return -EAGAIN;
-    pthread_setname_np(tid, "gdb");
-    return 0;
+    int rc = thread(server, "gdb");
+    if (!rc) rc = thread(watcher, "gdb-net");
+    return rc;
 }
 
-/* debug <program> [arguments], or just debug for the one that runs. */
-int debug_command(const char *cmdline)
+/* The console's commands are done by the server's thread. */
+static int ask(int type, const char *text)
 {
-    if (!g) {
+    struct ask a = { .type = type };
+    if (!g || coid < 1) {
         kprintf("The debugger needs PSRAM\n");
         return -ENODEV;
     }
-    int pid = *cmdline ? program_start(cmdline, 1) : program_running();
-    if (pid <= 0) return pid ? pid : -ESRCH;
-    int rc = nsk_debug(NSK_DBG_ATTACH, pid, coid, 0, 0);
-    if (rc) return rc;
-    if (!*cmdline) nsk_debug(NSK_DBG_STOP, pid, 0, 0, 0);
-    g->started = 0;
-    attach(pid);
-    kprintf("%s is stopped. Debug port: UART1, TX GPIO%d, RX GPIO%d, %d baud\n"
-            "  gdb <program>.elf -ex 'target extended-remote <port>'\n", program_last(),
-            DEBUG_TX, DEBUG_RX, BAUD);
-    return 0;
+    if (strlen(text) >= sizeof(a.text)) return -EINVAL;
+    memcpy(a.text, text, strlen(text) + 1);
+    return MsgSend(coid, &a, sizeof(a), 0, 0);
 }
+
+int debug_command(const char *cmdline) { return ask(ASK_DEBUG, cmdline); }
+int debug_trace(const char *command) { return ask(ASK_TRACE, command); }
 #else
 int debug_start(void) { return 0; }
 int debug_command(const char *cmdline)
 {
-    kprintf("No debug port in this build\n");
+    kprintf("No debug server in this build\n");
     return -ENODEV;
 }
+int debug_trace(const char *command) { return debug_command(command); }
 #endif

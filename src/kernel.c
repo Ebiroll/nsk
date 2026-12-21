@@ -17,6 +17,9 @@
  */
 #include "kernel.h"
 #include "nskinfo.h"
+#ifdef NSK_RV32
+#include "s31_trace.h"
+#endif
 
 #define current (this_cpu()->running)
 static unsigned next_ticket, serving;
@@ -515,7 +518,7 @@ int kthread_create(void *(*fn)(void *), void *arg, const struct _thread_attr *at
     t->fp = fp;
     t->runmask = current ? current->runmask : online_cpus;
 #ifdef NSK_RV32
-    if (p && current->proc != p)
+    if (p && (!current || current->proc != p))
         t->runmask = online_cpus;               /* the first thread of a program */
 #endif
     set_name(t, name ? name : "thread");
@@ -995,6 +998,9 @@ static long k_debug(int op, int pid, long a, long b, long c)
         return 0;
     case NSK_DBG_STOP:
         if (!p->stopped || p->only) {
+#ifdef NSK_RV32
+            rv_debug_stopped();
+#endif
             proc_stop(p, 0, 2, 0);
             debug_pulse(p->debugger, NSK_PULSE_STOPPED, p->pid);
         }
@@ -1057,7 +1063,11 @@ static long k_debug(int op, int pid, long a, long b, long c)
     }
     case NSK_DBG_THREAD: {
         struct thread *t = thread_of(p, (int)a);
-        return t ? ksnprintf((char *)b, (size_t)c, "%s %s", t->name, state_names[t->state]) : -ESRCH;
+        if (!t)
+            return -ESRCH;
+        if (c <= 0 || !user_ok(current, (void *)b, (size_t)c, 1))
+            return -EFAULT;
+        return ksnprintf((char *)b, (size_t)c, "%s %s", t->name, state_names[t->state]);
     }
 #else
         if (op == NSK_DBG_GETREGS) {
@@ -2150,9 +2160,10 @@ static long kernel_call(struct frame *f)
     case __KER_NANOSLEEP:
 #ifdef NSK_RV32
         return k_nanosleep((uint32_t)a0 | ((uint64_t)(uint32_t)a1 << 32));
-    case __KER_CLOCK_TIME:
-        *(uint64_t *)a0 = timer_ns();
-        return 0;
+    case __KER_CLOCK_TIME: {            /* 64 bits do not fit a0: the caller gives a place for them */
+        uint64_t now = timer_ns();
+        return xcopy(current, (void *)a0, 0, &now, sizeof(now));
+    }
 #else
         return k_nanosleep((uint64_t)a0);
     case __KER_CLOCK_TIME:
@@ -2174,11 +2185,15 @@ static long kernel_call(struct frame *f)
         return k_timer_timeout(a0, (unsigned long)a1, (const struct sigevent *)a2, (const uint64_t *)a3, (uint64_t *)a4);
     case __KER_CLOCK_REALTIME: {
 #ifdef NSK_RV32
-        uint64_t value = a0 ? *(uint64_t *)a0 : 0;
+        /* a0: where the new time is, or 0 to leave the clock; a1: where the time before goes, or 0.
+         * Both are looked at before anything changes: a bad one must not fault in here, with the lock held. */
+        uint64_t value = 0, before = realtime_now();
+        if (a0 && xcopy(0, &value, current, (const void *)a0, sizeof(value)))
+            return -EFAULT;
         if (value > INT64_MAX)
             return -EINVAL;
-        if (a1)
-            *(uint64_t *)a1 = realtime_now();
+        if (a1 && xcopy(current, (void *)a1, 0, &before, sizeof(before)))
+            return -EFAULT;
         if (a0)
             realtime_offset = (int64_t)value - (int64_t)timer_ns();
 #else
@@ -2580,6 +2595,7 @@ static void rv_fault(struct frame *f, uint32_t cause)
                 code < 8 ? what[code] : "fault", current->tid, current->name, f->elr,
                 (uint32_t)f->x[30], addr);
     if (p->debugger) {
+        rv_debug_stopped();                     /* an instruction trace ends here: see src/rv32/tracecmd.c */
         proc_stop(p, current->tid, sig, f->elr);
         debug_pulse(p->debugger, NSK_PULSE_STOPPED, p->pid);
     } else {
@@ -2600,6 +2616,8 @@ struct frame *rv_trap(struct frame *f, uint32_t cause)
                 rv_fp_save(cpu->running->fp);
             __atomic_store_n(&cpu->quiesce, 0, __ATOMIC_RELEASE);
         }
+    if (rv_trig_seen[cpu - cpus] != rv_trig_wanted)
+        rv_trig_load();                 /* the debug server has changed the CPU's triggers */
     if (!current && !(cause >> 31))
         return leave();                 /* it repeats the instruction when it runs again */
     /* CLIC also encodes the previous privilege and interrupt level in mcause. */
@@ -2623,8 +2641,15 @@ struct frame *rv_trap(struct frame *f, uint32_t cause)
                 irq_unsent[irq] = 1, irq_unsent_n++;
             return leave();
         }
+        if (cause >> 31) {
+            /* An interrupt nobody attached. rv_mask_irq() has turned it off on this hart where it can.
+             * It is not a fault of the thread that happens to run: that one goes on. */
+            kprintf("unexpected interrupt %u on CPU %u\n", (unsigned)(cause & 0xfff), cpu_id());
+            return leave();
+        }
         if (current && current->proc) {
-            rv_fault(f, cause);
+            if ((cause & 0xfff) != 3 || !rv_debug_trap(f))      /* a trace trigger is no fault */
+                rv_fault(f, cause);
             return leave();
         }
         kprintf("trap %08x pc %08x\n", cause, f->elr);

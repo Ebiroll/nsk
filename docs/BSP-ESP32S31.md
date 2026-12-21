@@ -24,7 +24,8 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test-sizes` | Espressif emulator with 0, 4, 8, 16, 32 and 64 MiB in sequence. |
 | `test` | esp32sim's Mosaico model with a separate simulator image. Defaults to the interpreter. Set `SIM_FLAGS=` to allow JIT. |
 | `test-run` | Programs: threads, a fault, kill, and memory given back. |
-| `test-debug` | The gdb server on UART1, driven by a real gdb. Needs a host `gdb` that knows RISC-V. |
+| `test-debug` | The gdb server on UART1, driven by a real gdb, with the trace commands and triggers. Needs a host `gdb` that knows RISC-V. |
+| `test-debug-tcp` | The gdb server on a TCP port of the Wi-Fi image, and changes between the ports. |
 | `test-both` | Both emulator tests, including UART0 command injection and response checks, with `test-keys`, `test-run` and `test-debug`. |
 | `report` | Run esp-emu, report heap availability and calculate the raw NOR space above the image for profiles with a known capacity. |
 | `test-ai` | Run the [optional TFLite Micro digit classifier](../ai-tools/README.md) on esp-emu after `ai-tools/setup.sh`. |
@@ -98,6 +99,8 @@ A program is an RV32 ELF file that runs as a process. It uses the C library in `
 | `kill` | End the running program. |
 | `debug demo [arguments]` | Start it stopped, for gdb. |
 | `debug` | Stop the running program, for gdb. |
+| `debug -t tcp[:port]`, `debug -t serial`, `debug -t` | Where gdb connects: see [below](#over-the-network). |
+| `trace ...` | Instruction traces: see [below](#instruction-traces). |
 
 `demo` and `threads` are included. `demo crash` follows a null pointer and `demo spin` never ends. Add your own with `make BOARD=esp32s31 APPS=path/to/name.c`. The build writes `build/esp32s31/user/name.elf` with symbols for gdb and `build/esp32s31/user/name` without them, which goes to `/proc/boot`. A program can read its command line with `nsk_cmdline()`.
 
@@ -131,7 +134,7 @@ run get example.com/
 The emulator's network has the host's connection to the internet. Its gateway, 192.168.4.1, is the host's loopback: `run get 192.168.4.1:8000/` reads from `python3 -m http.server` there. Set another network with `WIFI_SSID` and `WIFI_PASSWORD` on the make command line.
 
 - **How it works** — `io-net`, NSK's network process with lwIP, is linked with Espressif's driver for the S31: libraries without source, plus the WPA supplicant and Mbed TLS from ESP-IDF v6.3, unchanged. `user/wifi/esp` gives them the FreeRTOS calls they expect. The kernel reads `io-net` from flash at 0x100000 when `wifi` is first used.
-- **Programs** — use the socket calls of `user/lib`: `socket`, `connect`, `bind`, `accept`, `select`, `getaddrinfo` and so on. `user/rv32/get.c` is an example.
+- **Programs** — use the socket calls: `socket`, `connect`, `bind`, `accept`, `select`, `getaddrinfo` and so on. They are a library of their own, `-lsocket` (`libsocket.a` in the build's `user/lib`), which every program is linked with. `user/rv32/get.c` is an example. A server can bind its port again while connections it accepted there are still closing.
 - **Memory** — 2 MiB of PSRAM and the 128 KiB of SRAM that the kernel leaves free. Wi-Fi needs PSRAM. `WIFI=1` builds in `build/esp32s31-wifi` and raises the CPU to 320 MHz. It does not fit together with `AI_DEMO=1`.
 - **Not there yet** — the network is not remembered after a reset. There is no access point mode, WPA Enterprise, Bluetooth or power saving. If `io-net` ends with an error, only a reset starts it again.
 - **On the board** — untested. The emulator models the radio at the level of frames, so it says nothing about calibration, range or clocks. Flash the whole `build/esp32s31-wifi/flash.bin`, and read [the warning below](#before-testing-a-board) first.
@@ -167,7 +170,82 @@ On the board, use a 3.3 V USB serial adapter at the right module slot's header. 
 | 8 | GPIO10, UART1 RX | TX |
 | 20 | Ground | GND |
 
-Then `target extended-remote /dev/ttyUSB0` after `set serial baud 115200`. An interaction module in that slot uses the same pins for its keys, so remove it. Other pins can be chosen in `boards/s31/mosaico.h`. Neither this wiring nor running code from PSRAM has been tested on hardware. esp32sim has no UART1, so that build runs programs but has no debug port.
+Then `target extended-remote /dev/ttyUSB0` after `set serial baud 115200`. An interaction module in that slot uses the same pins for its keys, so remove it, or use [the network](#over-the-network). Other pins can be chosen in `boards/s31/mosaico.h`. Neither this wiring nor running code from PSRAM has been tested on hardware. esp32sim has no UART1, so that build runs programs but has no debug port.
+
+### Over the network
+
+With the Wi-Fi image the server can use a TCP port instead, so no adapter is needed and the serial pins stay free. Choose it as the system runs:
+
+```text
+wifi join myssid mypassword
+debug -t tcp
+debug demo
+```
+
+```sh
+gdb build/esp32s31-wifi/user/demo.elf -ex 'target extended-remote 192.168.4.2:2345'
+```
+
+| Where | Command | Purpose |
+| --- | --- | --- |
+| Console | `debug -t tcp[:port]` | A TCP port, 2345 unless given. Also before the program: `debug -t tcp demo`. |
+| Console | `debug -t serial` | UART1 again. |
+| Console | `debug -t` | Which one it is, with the address. |
+| gdb | `monitor transport tcp[:port]`, `monitor transport serial`, `monitor transport` | The same. gdb gets its answer on the port it asked on, then connects to the other. |
+
+- **Default** — UART1. Without the network process, or if the port cannot be opened, the choice is refused and the present port stays. Kits without debug pins (`generic`, `sdhost`) have no port until `debug -t tcp`.
+- **A program stays where it is** — a stopped program survives the change: connect on the new port and continue. Another TCP port takes effect without ending the session.
+- **Not in the middle of things** — the port is not changed while gdb waits for a running program, or while a packet is half received. Interrupt the program first, or take it over with `debug` on the console.
+- **One gdb at a time** — a new connection replaces the old one, so a gdb that vanished does not block the port. There is no password: anyone on the network can connect, as with any gdb server.
+- **In the emulator** — forward a host port: `--net user,net=192.168.4.0/24,hostfwd=tcp:127.0.0.1:2345-:2345`, then `target extended-remote 127.0.0.1:2345`. `make BOARD=esp32s31 test-debug-tcp` does this.
+- **How it works** — packets and commands are the same for both. Each port is a `struct transport` in `src/rv32/gdb.c`: `init`, `poll_recv`, `send`, `close`. The kernel image has no C library, so `src/rv32/sock.c` sends the socket messages of `include/sockmsg.h` to `io-net` itself. One thread owns the server's state; the console's `debug` and `trace` are messages to it.
+
+### Instruction traces
+
+The S31 has a trace encoder for each CPU. It writes compressed E-Trace packets of what the CPU executes into memory, by itself and without slowing the program. The server controls it with `monitor trace ...` in gdb, or `trace ...` on the console:
+
+| Command | Purpose |
+| --- | --- |
+| `trace start [loop\|nonloop] [all]` | Capture now, or when a program stopped in gdb continues. `loop` keeps the newest and is the default; `nonloop` stops when the buffer is full. `all` takes every address, not only the program's. |
+| `trace stop` | End the capture. `trace off` also gives the buffers' memory back. |
+| `trace status`, `trace info` | The state. `info` adds the buffers' addresses, where the next byte would go, and how to save them. |
+| `trace on-enter <function>`, `trace stop-on-enter <function>` | Start or stop when the function is entered. |
+| `trace on-exit <function>`, `trace stop-on-exit <function>` | The same when it returns. |
+| `trace on-at <0xaddress>`, `trace stop-at <0xaddress>` | The same when this instruction is reached. |
+| `trace triggers`, `trace clear`, `trace arm` | List them, remove them, arm them again. A trigger fires once. |
+| `trace mode [auto\|trap\|soft\|sideband]` | How triggers are watched, and what each costs. |
+
+A session, with the script that looks up names and lines and saves the capture:
+
+```text
+(gdb) source tools/s31trace.py
+(gdb) nsk-trace on-enter work
+(gdb) nsk-trace stop-on-exit work
+(gdb) continue
+(gdb) nsk-trace dump work.esptrace
+```
+
+```sh
+pip install esp-riscv-trace
+esp-riscv-trace stats  --elf build/esp32s31/user/demo.elf work.esptrace
+esp-riscv-trace decode --elf build/esp32s31/user/demo.elf --core 0 work.esptrace
+```
+
+- **What is in a capture** — the program alone. The encoders are set to the program's address range, so the kernel, `io-net` and the server are left out. The capture also pauses while the program is stopped for gdb: the kernel freezes the encoders in the trap that stops the program, before the server runs or takes its breakpoints out of the code, and they go on when the program does. Each CPU has a buffer of 16 KiB of on-chip memory, allocated at the first capture.
+- **Reading it** — only when the capture is paused or stopped, after the encoder has written everything it had taken in. Until then the server refuses to read the buffers, over either port. `nsk-trace dump` stops a running capture first; a paused one it saves as it is.
+- **Functions and lines** — the server knows addresses only. `nsk-trace` asks gdb. Without the script: `eval "monitor trace on-enter 0x%x", &work` for a function, and for a line `info line demo.c:27` followed by `eval "monitor trace on-at 0x%x", $_`. A name given to the server directly (`trace on-enter work`) is looked up in the program's file if that has symbols (send the `.elf` with `remote put`; the included programs are stripped), and otherwise asked of gdb when it next connects to a program started with `debug`. Without gdb, `riscv32-esp-elf-nm demo.elf` gives a function's address and `riscv32-esp-elf-addr2line -e demo.elf 0x500000d4` the line of one.
+- **Triggers** — by the CPU's four hardware triggers. One raises a breakpoint exception, the kernel starts or stops the encoders and the program goes on, some microseconds later; its code is not changed, and the capture shows that exception. When the four are taken, or with `trace mode soft`, a trigger is a breakpoint instruction that the server answers itself, without telling gdb. That works only for a program under the server and stops all its threads for milliseconds. `trace mode sideband` lets the CPU's trigger signal the encoder directly, with no trap at all, if the CPU accepts that.
+- **Function exits** — found as the program runs: the trigger sits on the function's first instruction, reads the return address and moves there. So it is approximate. With recursion the innermost return fires it, after a tail call it fires when that function returns, another thread passing the same return address fires it early, and an inlined copy never does.
+- **The file** — `.esptrace` is the format of Espressif's OpenOCD, not the buffer alone: a header with a descriptor of the capture, then each CPU's descriptor and whole buffer. The descriptors say where the newest packet ends, which the buffer does not. The server keeps them in the layout of Espressif's `esp_riscv_trace` component; `tools/s31trace.py` has the details. Without Python in gdb, `monitor trace info` prints three `dump binary memory` commands, and `tools/s31trace.py pack snap.bin cpu0.bin cpu1.bin work.esptrace` makes the same file from their output.
+- **Not in gdb's own way** — gdb's tracepoint packets (`qTStatus`, `QTStart`) are for something else and are not offered.
+
+None of this has run on hardware. esp-emu and esp32sim have no trace encoder, so there a capture is empty: commands, triggers, the pausing and the file are tested, and Espressif's decoder accepts the file, but no packet has been written or decoded. The registers and the order of the steps are from ESP-IDF v6.3. To be found out on a board:
+
+- Whether a paused encoder continues where it stopped, as assumed, or starts from the beginning of the buffer.
+- Whether the address filter takes the range the way ESP-IDF's example suggests, and what the capture shows around a trigger's exception.
+- The triggers: whether `tcontrol` behaves as on other Espressif CPUs, and whether a JTAG debugger that uses them leaves any. `trace mode sideband` is a guess at how trigger actions 2 and 3 and the encoder's `DM_TRIGGER_ENA` work together; esp-emu's CPU refuses those actions.
+- The chip revision in the file's header is 0, and the program's SHA-256 is left out. The decoder accepts both.
+- A buffer in PSRAM would allow more than 16 KiB. The encoder can reach it, with other bus settings; this is not done.
 
 ## AI and DSP acceleration
 
