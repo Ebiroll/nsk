@@ -23,7 +23,7 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test-esp-emu` | Normal firmware in Espressif's emulator with 16 MiB PSRAM by default. Override with `PSRAM_MB=32` for example. |
 | `test-sizes` | Espressif emulator with 0, 4, 8, 16, 32 and 64 MiB in sequence. |
 | `test` | esp32sim's Mosaico model with a separate simulator image. Defaults to the interpreter. Set `SIM_FLAGS=` to allow JIT. |
-| `test-run` | Programs: threads, a fault, kill, and memory given back. |
+| `test-run` | Programs: threads, a fault, `slay`, and memory given back. |
 | `test-debug` | The gdb server on UART1, driven by a real gdb, with the trace commands and triggers. Needs a host `gdb` that knows RISC-V. |
 | `test-debug-tcp` | The gdb server on a TCP port of the Wi-Fi image, and changes between the ports. |
 | `test-both` | Both emulator tests, including UART0 command injection and response checks, with `test-keys`, `test-run` and `test-debug`. |
@@ -32,7 +32,8 @@ The interactive target connects esp-emu to UART0. At `nsk>`, enter `help` for th
 | `test-media` | Microphone in both emulators, both camera sensors in esp-emu, and the errors without codec or camera module. |
 | `test-speech` | Run [micro_speech](../ai-tools/README.md#micro_speech) on recorded words through the microphone driver in esp-emu. |
 | `test-wifi` | [Wi-Fi](#wi-fi) in esp-emu after `wifi-tools/setup.sh`: WPA3, WPA2 and open networks, wrong passphrases, and files from a web server on the host. |
-| `test-panel` | Exercise esp32sim's virtual Wi-Fi and the Mosaico display in esp32sim. Save the captured frame in `build/esp32s31/panel.png`. |
+| `test-wifi-auto` | An image built with `WIFI_JOIN=1`: the network is joined before the first prompt. |
+| `test-panel` | Exercise esp32sim's virtual Wi-Fi and the Mosaico display in esp32sim: the startup script's two frames and one more. Save the captured frame in `build/esp32s31/panel.png`. |
 | `test-sd` | Build the SD host profile, write a file on a fresh 64 MiB FAT32 card, check the FSInfo free count and filesystem, then reboot read-only and read the file. Requires dosfstools. |
 
 Set `ESPTOOL`, `ESP_EMU`, `ESP32SIM` and `ROM` to override the executables and the path to `esp32s31_rev0_rom.elf`. Logs are in `build/esp32s31/esp-emu.log` and `build/esp32s31/test.log`. Use `make BOARD=esp32s31 clean` to remove only this board's output.
@@ -49,15 +50,28 @@ write /dev/ser1 hello
 write /dev/null discarded
 accel
 free
-threads
+ps
 uptime
+use write
+send hello
+bench
 ```
+
+`ps` lists the threads, as on the other boards. The earlier name `threads` still works.
+
+`use` lists the commands with their first form, and `use write` shows all the forms of one, with examples.
+
+`send <text>` and `bench` are the message test of the other boards. A server at `/dev/echo` answers a message with its text in capitals: `send hello` prints `reply (5): HELLO`, and `bench` prints the time of one of 1000 round trips. The first of them starts the server, a thread named `echo-server` with a 4 KiB stack, which then stays.
+
+### The startup script
+
+`/etc/init.sh` of the image is run as the system starts, after the [network of `/etc/wifi.conf`](#joining-as-the-system-starts) is joined and before the first prompt: one console command a line, and `#` begins a comment. Each command is shown as it runs. It is the kit's own, `boards/s31/<kit>.init.sh` in the sources, as `boards/<board>.init.sh` is on the other boards. A kit without that file has no script.
 
 On Mosaico, `mic` and `camera` also work. See [microphone and camera](#microphone-and-camera).
 
 All profiles provide `/dev/ser1`, `/dev/null` and `/dev/zero`. Select a kit with `make BOARD=esp32s31 KIT=generic run` or add a header in `boards/s31/` with a kit name and the relevant peripherals. Each additional kit builds in `build/esp32s31-<kit>`.
 
-- `mosaico` is the default. Use `fill 63488` for a red RGB565 frame and `write /dev/lcd NSK on Mosaico` for text on the 480 × 480 CO5300 QSPI panel. Touch input and the separate SPI NAND are unsupported.
+- `mosaico` is the default. Use `fill 63488` for a red RGB565 frame, `write /dev/lcd NSK on Mosaico` for text and `line 0 0 479 479 2016` for a line on the 480 × 480 CO5300 QSPI panel. A text takes the place of the one before it, up to eight lines stay with it, and `fill` removes both. Its `init.sh` shows `Hello from NSK` over a line as the system starts. The panel is driven as Espressif's `esp_lcd` drives it: the four bytes that open a frame (`02` or `32`, `00`, the command, `00`) go out as data with chip select held, then the pixels on four lines. Sent as the SPI controller's command and address phases instead, the wire carries the same, but the screen of Espressif's Mosaico page stays dark. Touch input and the separate SPI NAND are unsupported.
 - `generic` leaves display and SD pins alone and makes no assumption about NOR size.
 - `sdhost` targets a separate fixture with a native one-bit SDMMC connection on slot 0. Mosaico has no built-in SD socket. Use `make BOARD=esp32s31 KIT=sdhost run SD_IMAGE=card.img` with a disposable FAT32 image. Try `ls /sd`, `write /sd/check.txt hello` and `cat /sd/check.txt`. Writing replaces the file. Only the shell accesses FatFs, with a fixed date of January 1, 2026 until a wall clock is available. The driver uses an internal SRAM DMA buffer. The repo's FatFs R0.15a includes the [upstream FAT32 FSInfo correction](https://elm-chan.org/fsw/ff/updates.html) at offset 508. The R0.16 directory iteration fix addresses a regression introduced in R0.15b.
 
@@ -96,7 +110,7 @@ A program is an RV32 ELF file that runs as a process. It uses the C library in `
 | `run` | List the programs. |
 | `run demo [arguments]` | Run one and wait. Ctrl-C ends it. |
 | `run demo &` | Run it in the background. |
-| `kill` | End the running program. |
+| `slay [name\|pid]` | End the running program, as on the other boards. The earlier name `kill` still works. |
 | `debug demo [arguments]` | Start it stopped, for gdb. |
 | `debug` | Stop the running program, for gdb. |
 | `debug -t tcp[:port]`, `debug -t serial`, `debug -t` | Where gdb connects: see [below](#over-the-network). |
@@ -132,6 +146,26 @@ run get example.com/
 | `wifi <COMMAND>` | A command of the WPA control interface, such as `STATUS-VERBOSE` or `LEVEL DEBUG`. |
 
 The emulator's network has the host's connection to the internet. Its gateway, 192.168.4.1, is the host's loopback: `run get 192.168.4.1:8000/` reads from `python3 -m http.server` there. Set another network with `WIFI_SSID` and `WIFI_PASSWORD` on the make command line.
+
+### Joining as the system starts
+
+```sh
+make BOARD=esp32s31 WIFI=1 WIFI_JOIN=1 run
+make BOARD=esp32s31 WIFI=1 WIFI_JOIN=1 WIFI_SSID="My network" WIFI_PASSWORD=secret build/esp32s31-wifi-join/flash.bin
+```
+
+`WIFI_JOIN=1` puts `WIFI_SSID` and `WIFI_PASSWORD` in the image as `/etc/wifi.conf`, with an `ssid=` and a `psk=` line: the form of `/sd/wifi.conf` on the [other boards](WIFI.md). The system joins that network before the first prompt, and Ctrl-C leaves it. An empty `WIFI_PASSWORD=` is an open network. The image is built in `build/esp32s31-wifi-join`.
+
+```text
+Wi-Fi: the network of /etc/wifi.conf; Ctrl-C leaves it
+joining myssid ...
+connected, address 192.168.4.2
+nsk>
+```
+
+Espressif's [Mosaico page](https://espressif.github.io/esp-emulator/mosaico/) has an open network named `myssid`, and its console shows output only. Build with `WIFI_PASSWORD=` for it: an image with a passphrase does not join an open network, and says `not joined: the network wants another kind of security (210)`. That page's eFuses are blank, so the address of the radio reads 00:00:00:00:00:00 there.
+
+The passphrase is in the clear in `flash.bin` and in `build/esp32s31-wifi-join/wifi.conf`. A file on the SD card is not read: only the `sdhost` kit has a card. For gdb over the network without typing, put `debug -t tcp` in the kit's [startup script](#the-startup-script).
 
 - **How it works** — `io-net`, NSK's network process with lwIP, is linked with Espressif's driver for the S31: libraries without source, plus the WPA supplicant and Mbed TLS from ESP-IDF v6.3, unchanged. `user/wifi/esp` gives them the FreeRTOS calls they expect. The kernel reads `io-net` from flash at 0x100000 when `wifi` is first used.
 - **Programs** — use the socket calls: `socket`, `connect`, `bind`, `accept`, `select`, `getaddrinfo` and so on. They are a library of their own, `-lsocket` (`libsocket.a` in the build's `user/lib`), which every program is linked with. `user/rv32/get.c` is an example. A server can bind its port again while connections it accepted there are still closing.

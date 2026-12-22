@@ -17,6 +17,18 @@ $(error AI_DEMO=1 and WIFI=1 do not fit in the on-chip memory together)
 endif
 OUT := $(OUT)-wifi
 endif
+# Also the name and passphrase of a network, which the system joins as it
+# starts: WIFI_SSID and WIFI_PASSWORD, in the clear in /etc/wifi.conf
+ifeq ($(WIFI_JOIN),1)
+ifneq ($(WIFI),1)
+$(error WIFI_JOIN=1 needs WIFI=1)
+endif
+OUT := $(OUT)-join
+endif
+WIFI_SSID ?= myssid
+WIFI_PASSWORD ?= mypassword
+export WIFI_SSID WIFI_PASSWORD
+WIFI_CONF := $(if $(filter 1,$(WIFI_JOIN)),$(OUT)/wifi.conf)
 PROFILE := boards/s31/$(KIT).h
 FAT := third_party/fatfs
 IFS ?= $(OUT)/nsk.ifs
@@ -79,11 +91,26 @@ ifeq ($(WIFI),1)
 include wifi-tools/io-net.mk
 endif
 
-$(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print) $(PROGRAM_NAMES:%=$(OUT)/user/%) src/rv32/build.mk
+# Written again only when the network changes. The values come from the
+# environment, so that the shell does not read their characters.
+.PHONY: wifi-conf-check
+$(OUT)/wifi.conf: wifi-conf-check
+	@mkdir -p $(OUT)
+	@{ printf 'ssid=%s\n' "$$WIFI_SSID"; [ -z "$$WIFI_PASSWORD" ] || printf 'psk=%s\n' "$$WIFI_PASSWORD"; } >$@.new
+	@if cmp -s $@.new $@; then rm $@.new; else mv $@.new $@; fi
+
+# /etc/init.sh, the commands run as the system starts, is the kit's own:
+# boards/s31/<kit>.init.sh, if the kit has one.
+INIT_SH := $(wildcard boards/s31/$(KIT).init.sh)
+
+$(OUT)/nsk.ifs: tools/mkifs.py $(shell find ifs -print) $(PROGRAM_NAMES:%=$(OUT)/user/%) src/rv32/build.mk $(WIFI_CONF) $(INIT_SH)
 	@mkdir -p $(OUT)/ifs
 	@rm -rf -- "$(OUT)/ifs/proc/boot"
+	@rm -f -- "$(OUT)/ifs/etc/init.sh"
 	cp -r ifs/. $(OUT)/ifs
 	cp $(PROGRAM_NAMES:%=$(OUT)/user/%) $(OUT)/ifs/proc/boot
+	$(if $(WIFI_CONF),@cp $(WIFI_CONF) $(OUT)/ifs/etc/wifi.conf)
+	$(if $(INIT_SH),@cp $(INIT_SH) $(OUT)/ifs/etc/init.sh)
 	python3 tools/mkifs.py -n -a 4 -o $@ $(OUT)/ifs
 
 $(OUT)/esp32sim.elf: FLAGS += -DESP32SIM_RAW_PSRAM
@@ -100,8 +127,6 @@ $(OUT)/flash.bin: $(OUT)/nsk.bin $(IO_NET)
 
 EMU_ARGS = --chip esp32s31 --firmware $(OUT)/flash.bin --console uart0 \
            --psram-size $(if $(filter 0,$(PSRAM_MB)),0,$(PSRAM_MB)M)
-WIFI_SSID ?= myssid
-WIFI_PASSWORD ?= mypassword
 EMU_NET = $(if $(filter 1,$(WIFI)),--net user --wifi-ssid "$(WIFI_SSID)" --wifi-password "$(WIFI_PASSWORD)")
 run: $(OUT)/flash.bin
 	$(ESP_EMU) $(EMU_ARGS) $(EMU_NET) $(if $(SD_IMAGE),--sd $(SD_IMAGE)) $(if $(DEBUG_PORT),--uart1-tcp 127.0.0.1:$(DEBUG_PORT))
@@ -115,7 +140,7 @@ test-sizes:
 
 test-esp-emu: $(OUT)/flash.bin
 	$(ESP_EMU) $(EMU_ARGS) --timeout 2s \
-	    --inject-on 'nsk> ' --inject 'cat /etc/issue\nls /dev\nwrite /dev/ser1 serial-ok\naccel\nthreads\nuptime\n' --exit-on ' ms' \
+	    --inject-on 'nsk> ' --inject 'cat /etc/issue\nls /dev\nwrite /dev/ser1 serial-ok\naccel\nsend hello\nbench\nuse write\nps\nuptime\n' --exit-on ' ms' \
 	    >$(OUT)/esp-emu.log 2>&1 || { cat $(OUT)/esp-emu.log; exit 1; }
 	@cat $(OUT)/esp-emu.log
 	@test "$$(grep -c '^Welcome to NSK' $(OUT)/esp-emu.log)" -eq 2
@@ -125,6 +150,10 @@ test-esp-emu: $(OUT)/flash.bin
 	@grep -q '^2 CPUs online, shared memory OK' $(OUT)/esp-emu.log
 	@grep -q '^NSK ESP32-S31 PASS' $(OUT)/esp-emu.log
 	@grep -q 'monitor .*RUNNING' $(OUT)/esp-emu.log
+	@grep -q '^reply (5): HELLO' $(OUT)/esp-emu.log
+	@grep -Eq '^[0-9]+ ns per MsgSend round trip' $(OUT)/esp-emu.log
+	@grep -q 'echo-server .*RECEIVE' $(OUT)/esp-emu.log
+	@grep -q '^  write /dev/ser1 hello' $(OUT)/esp-emu.log
 	@grep -q '^Dual-core accelerator clients OK' $(OUT)/esp-emu.log
 	@test "$$(grep -c '^CPU1 XespV INT8 dense and INT16 DSP OK' $(OUT)/esp-emu.log)" -eq 2
 	@grep -Eq '^uptime [0-9]+ ms' $(OUT)/esp-emu.log
@@ -141,7 +170,7 @@ test-keys: $(OUT)/flash.bin
 .PHONY: test-run test-debug
 test-run: $(OUT)/flash.bin
 	@$(ESP_EMU) $(EMU_ARGS) --timeout 6s --inject-on 'nsk> ' \
-	    --inject 'free\nrun\nrun demo\nrun threads\nrun demo crash\nrun nothing\nrun demo spin &\nkill\nrun demo\nfree\nuptime\n' \
+	    --inject 'free\nrun\nrun demo\nrun threads\nrun demo crash\nrun nothing\nrun demo spin &\nslay demo\nrun demo\nfree\nuptime\n' \
 	    --exit-on 'uptime ' >$(OUT)/run.log 2>&1 || { cat $(OUT)/run.log; exit 1; }
 	@grep '^threads: counter 600 of 600, joins returned the right values' $(OUT)/run.log
 	@grep '^\*\*\* load access fault .*address 00000000' $(OUT)/run.log
@@ -165,7 +194,7 @@ endif
 
 test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \
-	    --bootloader $< --elf $(OUT)/esp32sim.elf --console uart0 --max-seconds 0.25 \
+	    --bootloader $< --elf $(OUT)/esp32sim.elf --console uart0 --max-seconds 1.15 \
 	    --script src/rv32/test.script $(SIM_FLAGS) >$(OUT)/test.log 2>&1 || { cat $(OUT)/test.log; exit 1; }
 	@cat $(OUT)/test.log
 	@grep -q '^PSRAM 16 MiB' $(OUT)/test.log
@@ -175,7 +204,7 @@ test: $(OUT)/esp32sim.bin $(OUT)/nsk.bin
 	@grep -q '^demo: .* sum of squares 385' $(OUT)/test.log
 	@grep -q '^Dual-core accelerator clients OK' $(OUT)/test.log
 	@test "$$(grep -c '^CPU1 scalar fallback INT8 dense and INT16 DSP OK' $(OUT)/test.log)" -eq 2
-	@grep -Eq '^uptime (9[0-9]|10[0-9]) ms' $(OUT)/test.log
+	@grep -Eq '^uptime (99[0-9]|100[0-9]) ms' $(OUT)/test.log
 	@! grep -Eq 'FAIL|^trap |stack overflow|[1-9][0-9]* (unmodelled peripheral registers|peripheral registers whose model refused)' $(OUT)/test.log
 
 clean:
@@ -203,11 +232,11 @@ sd-roundtrip: $(OUT)/flash.bin
 
 test-panel: $(OUT)/esp32sim.bin
 	$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) \
-	    --bootloader $< --console uart0 --max-seconds 0.8 --wifi ssid=nsk-test \
+	    --bootloader $< --console uart0 --max-seconds 1.2 --wifi ssid=nsk-test \
 	    --script src/rv32/panel.script --tft-png $(OUT)/panel.png >$(OUT)/panel.log 2>&1
 	@grep 'Wi-Fi associated with nsk-test' $(OUT)/panel.log
 	@grep 'ARP reply from 10.0.2.2' $(OUT)/panel.log
-	@grep 'CO5300 1 RAMWR, 230400 pixels.*0 transactions dropped' $(OUT)/panel.log
+	@grep 'CO5300 3 RAMWR, 691200 pixels.*0 transactions dropped' $(OUT)/panel.log
 
 report: test-esp-emu
 	@grep '^free SRAM' $(OUT)/esp-emu.log
@@ -246,7 +275,7 @@ test-mic: $(OUT)/flash.bin $(OUT)/tone.wav
 # esp32sim has its own ES8311 and board model.
 test-mic-sim: $(OUT)/esp32sim.bin $(OUT)/tone.wav
 	@$(ESP32SIM) --chip s31 --board mosaico --boot rom $(if $(ROM),--rom $(ROM)) --bootloader $< \
-	    --console uart0 --max-seconds 1.4 --mic-wav $(OUT)/tone.wav --script src/rv32/mic.script \
+	    --console uart0 --max-seconds 2.0 --mic-wav $(OUT)/tone.wav --script src/rv32/mic.script \
 	    >$(OUT)/mic-sim.log 2>&1 || { cat $(OUT)/mic-sim.log; exit 1; }
 	@grep '^mic ' $(OUT)/mic-sim.log
 	@grep -Eq '^mic 16000 samples in (9[89][0-9]|10[01][0-9]) ms, $(LEVEL)' $(OUT)/mic-sim.log
@@ -278,4 +307,14 @@ $(WIFI_CASES:%=test-wifi-%): test-wifi-%: $(OUT)/flash.bin
 else
 test-wifi:
 	$(MAKE) BOARD=esp32s31 WIFI=1 test-wifi
+endif
+
+# The network named in the image: joined before the first prompt.
+.PHONY: test-wifi-auto
+ifeq ($(WIFI)$(WIFI_JOIN),11)
+test-wifi-auto: $(OUT)/flash.bin
+	@python3 tools/s31wifi.py auto $(OUT)/wifi-auto.log -- $(ESP_EMU) $(EMU_ARGS)
+else
+test-wifi-auto:
+	$(MAKE) BOARD=esp32s31 WIFI=1 WIFI_JOIN=1 WIFI_SSID=myssid WIFI_PASSWORD=mypassword test-wifi-auto
 endif

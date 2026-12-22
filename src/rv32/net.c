@@ -206,15 +206,11 @@ static char *word(char **at)
     return w;
 }
 
-static int join(char *args)
+static int join_network(const char *ssid, const char *pass)
 {
     static const char *const ends[] = { WPA_EVENT_CONNECTED, WPA_EVENT_TEMP_DISABLED,
                                         WPA_EVENT_ASSOC_REJECT, WPA_EVENT_NETWORK_NOT_FOUND, 0 };
-    char *ssid = word(&args), *pass = word(&args), *text, id[4] = "0";
-    if (!*ssid) {
-        kprintf("wifi join <name> [passphrase]; a name with spaces in quotes\n");
-        return 0;
-    }
+    char *text, id[4] = "0";
     /* One network at a time: the new one takes the place of the old. */
     wpa("DISCONNECT", 0, 0);
     wpa("REMOVE_NETWORK all", 0, 0);
@@ -248,6 +244,62 @@ static int join(char *args)
     }
     kprintf("connected, but the network gave no address yet\n");
     return 0;
+}
+
+static int join(char *args)
+{
+    char *ssid = word(&args), *pass = word(&args);
+    if (!*ssid) {
+        kprintf("wifi join <name> [passphrase]; a name with spaces in quotes\n");
+        return 0;
+    }
+    return join_network(ssid, pass);
+}
+
+/* The value of a line of wifi.conf: quotes around it are optional. */
+static char *value(char *s)
+{
+    unsigned n = strlen(s);
+    if (n >= 2 && s[0] == '"' && s[n-1] == '"') {
+        s[n-1] = 0;
+        ++s;
+    }
+    return s;
+}
+
+/* As the system starts: joins the network that /etc/wifi.conf of the image
+ * names, with an ssid= line and, unless the network is open, a psk= line,
+ * the form of /sd/wifi.conf on the other boards. The build puts the file
+ * there with WIFI_JOIN=1. Without it nothing of Wi-Fi is started. */
+void wifi_auto(void)
+{
+    static const char path[] = "/etc/wifi.conf";
+    char text[160], *ssid = 0;
+    const char *pass = "";
+    struct ifs_entry e;
+    if (ifs_lookup(path, &e) || !S_ISREG(e.mode) || !e.size || e.size >= sizeof(text))
+        return;
+    memcpy(text, e.data, e.size);
+    text[e.size] = 0;
+    for (char *line = text; *line; ) {
+        char *end = line;
+        while (*end && *end != '\n') ++end;
+        char *next = *end ? end + 1 : end;
+        while (end > line && (end[-1] == '\r' || end[-1] == ' ')) --end;
+        *end = 0;
+        while (*line == ' ') ++line;
+        if (!strncmp(line, "ssid=", 5)) ssid = value(line + 5);
+        else if (!strncmp(line, "psk=", 4)) pass = value(line + 4);
+        line = next;
+    }
+    if (!ssid || !*ssid) {
+        kprintf("%s has no ssid= line\n", path);
+        return;
+    }
+    kprintf("Wi-Fi: the network of %s; Ctrl-C leaves it\n", path);
+    int rc = supplicant();
+    if (!rc) rc = join_network(ssid, pass);
+    if (rc < 0) kprintf("error %d\n", rc);
 }
 
 int wifi_command(const char *op, char *args)

@@ -118,6 +118,31 @@ static unsigned recall(char *line, unsigned n, const char *text)
     return n;
 }
 
+/* /etc/init.sh of the image, the kit's own (boards/s31/<kit>.init.sh), as
+ * on the other boards: one console command a line, and # at the start of
+ * a line or after a space begins a comment, unless it is in quotes. */
+static void run_script(const char *path)
+{
+    struct ifs_entry e;
+    if (ifs_lookup(path, &e) || !S_ISREG(e.mode)) return;
+    const char *s = (const char *)e.data, *end = s + e.size;
+    while (s < end) {
+        char line[LINE];
+        unsigned n = 0, quoted = 0, comment = 0;
+        for (; s < end && *s != '\n'; ++s) {
+            if (*s == '"') quoted = !quoted;
+            if (*s == '#' && !quoted && (!n || line[n-1] == ' ')) comment = 1;
+            if (!comment && *s != '\r' && n < LINE - 1 && (n || *s != ' ')) line[n++] = *s;
+        }
+        if (s < end) ++s;
+        while (n && line[n-1] == ' ') --n;
+        line[n] = 0;
+        if (!n) continue;
+        kprintf("%s: %s\n", path, line);         /* a screen without a keyboard shows how far it came */
+        shell_command(line);
+    }
+}
+
 /* A small UART monitor, using the same IRQ-to-pulse path as a driver. */
 static void monitor(void)
 {
@@ -320,6 +345,10 @@ static void *test(void *arg)
     shell_command(startup);
     kprintf("NSK ESP32-S31 PASS\n");
     shell_command("free");
+#if defined(NSK_WIFI) && !defined(ESP32SIM_RAW_PSRAM)
+    wifi_auto();
+#endif
+    run_script("/etc/init.sh");
     monitor();
     return 0;
 }

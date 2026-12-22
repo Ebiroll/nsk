@@ -266,6 +266,20 @@ int program_running(void)
     return pid;
 }
 
+/* The pid of the running program, if `which` is its name, its pid or
+ * empty; else 0. */
+int program_named(const char *which)
+{
+    const char *end;
+    uint64_t flags = lock();
+    int pid = procs[PROGRAM].used ? procs[PROGRAM].pid : 0;
+    if (pid && *which && strcmp(which, procs[PROGRAM].name) &&
+        (strtol_simple(which, &end) != pid || *end))
+        pid = 0;
+    unlock(flags);
+    return pid;
+}
+
 void program_result(int *code, int *signal)
 {
     *code = procs[PROGRAM].exit_code;

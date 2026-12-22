@@ -190,9 +190,9 @@ def main():
         do("continue", "Temporary breakpoint 4, ")
         do("print turns < 9", "= 1\n")
         do("detach", "detached")
-        emu.send("threads")
+        emu.send("ps")
         emu.expect(r"demo +10  RR +R[A-Z]+ +64K")
-        emu.send("kill")
+        emu.send("slay")
 
         # Started on the console, and a console program taken over.
         emu.send("debug demo")

@@ -4,7 +4,8 @@
 s31wifi.py <case> <log> -- <esp-emu and its arguments, without the network's>
 
 Cases: wpa3 wpa2 open (join, look, fetch a file from a web server here),
-wrong (a wrong passphrase, an unknown network, then the right ones).
+wrong (a wrong passphrase, an unknown network, then the right ones),
+auto (an image built with WIFI_JOIN=1: joined before the first prompt).
 """
 import http.server
 import re
@@ -32,7 +33,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"192.168.4.1:{server.server_port}"       # the gateway is the host's loopback
 
-    auth = {"wpa3": "wpa3-sae", "wpa2": "wpa2-psk", "open": "open", "wrong": "wpa2-wpa3"}[case]
+    auth = {"wpa3": "wpa3-sae", "wpa2": "wpa2-psk", "open": "open", "wrong": "wpa2-wpa3", "auto": "wpa2-wpa3"}[case]
     password = "" if case == "open" else "mypassword"
     join = f"wifi join myssid {password}".strip()
     if case == "wrong":
@@ -40,6 +41,11 @@ def main():
                     f"run get {url}/"]
         expect = [r"not joined: wrong passphrase", r"not joined: no such network in range",
                   r"A passphrase has 8 to 63 characters", r"connected, address 192\.168\.4\.2", r"hello from the host"]
+    elif case == "auto":                            # nothing typed until it is connected
+        commands = ["wifi", f"run get {url}/", "ps", "slay nothing"]
+        expect = [r"Wi-Fi: the network of /etc/wifi\.conf", r"joining myssid", r"connected, address 192\.168\.4\.2",
+                  r"^nsk> ", r"wpa_state=COMPLETED", r"hello from the host", r" io-net ",
+                  r"slay: no program 'nothing' is running"]
     else:
         flags = {"wpa3": r"\[WPA2-SAE-CCMP\]", "wpa2": r"\[WPA2-PSK-CCMP\]", "open": ""}[case]
         key = {"wpa3": "SAE", "wpa2": "WPA2-PSK", "open": "NONE"}[case]
@@ -63,7 +69,7 @@ def main():
             at = m.end()
         else:
             failed.append("missing: " + pattern)
-    if case != "wrong":
+    if case not in ("wrong", "auto"):
         files = re.findall(r"get: (\d+) bytes in \d+ ms, sum (\d+)", text)[1:]
         if files != [(str(len(HEAD + BODY)), str(sum(HEAD + BODY)))] * 2:
             failed.append(f"the file did not arrive whole twice: {files}")

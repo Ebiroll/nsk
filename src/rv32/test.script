@@ -1,4 +1,4 @@
-0.04 uart0 accel
-0.05 uart0 threads
-0.07 uart0 run demo
-0.10 uart0 uptime
+0.90 uart0 accel
+0.93 uart0 ps
+0.96 uart0 run demo
+1.00 uart0 uptime

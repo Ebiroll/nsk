@@ -36,6 +36,7 @@ int rv_mask_irq(unsigned id);
 #ifndef __ASSEMBLER__
 int wifi_join(const char *ssid);                        /* esp32sim's simulated network */
 int wifi_command(const char *op, char *args);
+void wifi_auto(void);                                   /* joins the network of /etc/wifi.conf, if there is one */
 int net_present(void);
 int io_open(const char *path);
 int io_read(int coid, void *data, unsigned len);
@@ -59,6 +60,7 @@ int rv_thread_create(struct process *p, void *(*fn)(void *), void *arg, const vo
 int program_start(const char *cmdline, int stopped);    /* the pid */
 int program_start_net(const void *image, unsigned size);
 int program_running(void);                              /* the pid, or 0 */
+int program_named(const char *which);                   /* the same, if that is its name or pid */
 int program_wait(int pid);
 void program_result(int *code, int *signal);
 const char *program_last(void);
@@ -71,4 +73,5 @@ int debug_trace(const char *command);                   /* trace ...: see tracec
 void shell_command(char *line);
 int sd_command(const char *op, const char *path, const char *value);
 int panel_draw(unsigned rgb, const char *text, unsigned len);
+int panel_line(unsigned x0, unsigned y0, unsigned x1, unsigned y1, unsigned rgb);
 #endif
